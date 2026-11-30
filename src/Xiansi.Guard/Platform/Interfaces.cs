@@ -1,0 +1,123 @@
+using Xiansi.Guard.Policy;
+
+namespace Xiansi.Guard.Platform;
+
+public sealed record DirEntry(string Name, bool IsDirectory, bool IsReparsePoint, long Size, DateTimeOffset LastWriteUtc);
+
+/// <summary>
+/// Guard 的文件系统适配层。所有会改动磁盘的操作都基于「已核验句柄」进行，防止检查与使用之间路径被偷换。
+/// 生产实现是 <see cref="Win32FileSystem"/>；契约测试、对抗测试、混沌测试直接在临时目录上跑这个实现。
+/// </summary>
+public interface IGuardFileSystem : IPathProbe
+{
+    IReadOnlyList<DirEntry> ListDir(string dir, int max, out bool truncated);
+
+    /// <summary>
+    /// 打开已存在的项并核验：最终路径必须等于 <paramref name="path"/>、文件 ID 必须等于 <paramref name="expectedFileId"/>
+    /// （为空则不比）、不能是重解析点、文件的硬链接数必须为 1。
+    /// </summary>
+    VerifiedHandle OpenVerified(string path, string? expectedFileId, HandleAccess access);
+
+    /// <summary>新建（目标已存在就失败），建好后立即核验最终路径；不一致就删除刚建的项并报 race。</summary>
+    VerifiedHandle CreateNew(string path, bool directory);
+
+    byte[] Read(VerifiedHandle h, int maxBytes, out bool truncated);
+
+    void Write(VerifiedHandle h, ReadOnlySpan<byte> data);
+
+    /// <summary>内容哈希：不超过 64 MB 时全量 SHA-256；更大的文件取首尾各 4 MB 加长度。</summary>
+    string HashContent(VerifiedHandle h);
+
+    /// <summary>文件夹清单哈希；内含重解析点或硬链接、条目过多时抛 <see cref="GuardIoException"/>。</summary>
+    string HashDirectoryManifest(string dir, int maxEntries);
+
+    /// <summary>经句柄改名到 <paramref name="newPath"/>（同卷），并核验改名后的最终路径。</summary>
+    void Rename(VerifiedHandle h, string newPath, bool replace);
+
+    /// <summary>标记删除；句柄关闭时生效。</summary>
+    void MarkDelete(VerifiedHandle h);
+
+    /// <summary>把已打开文件的内容复制到一个新建文件（快照用）。</summary>
+    void CopyTo(VerifiedHandle src, string newPath);
+
+    bool Exists(string path);
+}
+
+[Flags]
+public enum HandleAccess
+{
+    /// <summary>只读属性；共享读写删。</summary>
+    Attributes = 0,
+    /// <summary>读内容；不允许别人同时写或删（核对指纹时用）。</summary>
+    ReadExclusive = 1,
+    /// <summary>读内容；允许别人读写。</summary>
+    ReadShared = 2,
+    /// <summary>改名或删除所需的 DELETE 权限；不允许别人同时写或删。</summary>
+    Delete = 4,
+    Write = 8,
+}
+
+/// <summary>回收站。生产实现走 Shell；测试里用替身（不能碰真实回收站）。</summary>
+public interface IRecycleBin
+{
+    /// <summary>把文件或文件夹移入回收站。放不进（容量不够、该卷禁用回收站）时必须抛异常，绝不能退化为永久删除。</summary>
+    void Recycle(string path);
+
+    /// <summary>回收站里是否有该项；不能确定时返回 null。</summary>
+    bool? Contains(string originalPath);
+}
+
+/// <summary>游戏检查（流水线第 7 步）留接口：M2 接入 ADR-007 的判定。</summary>
+public interface IGameActivityProbe
+{
+    bool IsUserGaming();
+}
+
+public sealed class NoGameProbe : IGameActivityProbe
+{
+    public bool IsUserGaming() => false;
+}
+
+/// <summary>读内容的隐私策略（Z1 / Z2）留接口。返回 null 表示允许，否则返回拒绝代码。</summary>
+public interface IReadPrivacyPolicy
+{
+    string? CheckRead(string path, Zone zone);
+}
+
+public sealed class AllowAllReadPolicy : IReadPrivacyPolicy
+{
+    public string? CheckRead(string path, Zone zone) => null;
+}
+
+/// <summary>
+/// 语义审查（只拦不放，总方案 12.8）。审查只看「待审内容 + 红线」，不带大脑的对话历史。M1 用替身。
+/// </summary>
+public interface ISemanticReviewer
+{
+    bool IsConfigured { get; }
+
+    SemanticVerdict Review(SemanticReviewRequest request);
+}
+
+public sealed record SemanticReviewRequest(string Kind, string Path, string? Reason, string? InstructionText);
+
+/// <summary>M1 默认：没配置审查模型。</summary>
+public sealed class UnconfiguredReviewer : ISemanticReviewer
+{
+    public bool IsConfigured => false;
+
+    public SemanticVerdict Review(SemanticReviewRequest request) => SemanticVerdict.NotConfigured;
+}
+
+/// <summary>故障注入点（混沌测试用）。生产环境是空实现。</summary>
+public interface IFaultInjector
+{
+    void Hit(string point);
+}
+
+public sealed class NoFaults : IFaultInjector
+{
+    public void Hit(string point)
+    {
+    }
+}

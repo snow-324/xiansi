@@ -1,0 +1,407 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Xiansi.Guard.Policy;
+using Xiansi.Guard.Storage;
+
+namespace Xiansi.Guard.Engine;
+
+/// <summary>一个审批方法（只经审批管道，只接受 Shell）。</summary>
+public sealed record ApprovalDef(string Method, ArgSchema Schema, Func<GuardEngine, ToolArgs, ToolOutcome> Handler);
+
+public sealed partial class GuardEngine
+{
+    private const string ShellActor = ModeMachine.ShellActor;
+
+    private static ArgSpec Id(string name) => new(name, ArgType.String) { MinLength = 1, MaxLength = 64 };
+
+    public static IReadOnlyList<ApprovalDef> ApprovalMethods { get; } =
+    [
+        new("status", new ArgSchema(), (e, a) => e.ApStatus()),
+        new("cards.list", new ArgSchema(new ArgSpec("state", ArgType.String, false) { Enum = [.. Enum.GetNames<CardState>()] }, new ArgSpec("limit", ArgType.Integer, false) { Min = 1, Max = 1000 }),
+            (e, a) => e.ApListCards(a)),
+        new("cards.confirm", new ArgSchema(Id("card_id"), new ArgSpec("permanent", ArgType.Boolean, false)),
+            (e, a) => e.ApCard(a.Str("card_id"), a.OptBool("permanent") == true ? CardEvent.RequestPermanent : CardEvent.Confirm, null)),
+        new("cards.confirm_permanent", new ArgSchema(Id("card_id"), Id("nonce")),
+            (e, a) => e.ApCard(a.Str("card_id"), CardEvent.ConfirmPermanent, a.Str("nonce"))),
+        new("cards.cancel_permanent", new ArgSchema(Id("card_id")), (e, a) => e.ApCard(a.Str("card_id"), CardEvent.CancelPermanent, null)),
+        new("cards.reject", new ArgSchema(Id("card_id")), (e, a) => e.ApCard(a.Str("card_id"), CardEvent.Reject, null)),
+        new("cards.restore", new ArgSchema(Id("card_id")), (e, a) => e.ApCard(a.Str("card_id"), CardEvent.Restore, null)),
+        new("batches.confirm_all", new ArgSchema(Id("batch_id")), (e, a) => e.ApBatch(a.Str("batch_id"), CardEvent.Confirm)),
+        new("batches.reject_all", new ArgSchema(Id("batch_id")), (e, a) => e.ApBatch(a.Str("batch_id"), CardEvent.Reject)),
+        new("tickets.create", new ArgSchema(
+                new ArgSpec("source", ArgType.String) { Enum = ["console", "owner_qq"] },
+                new ArgSpec("text", ArgType.String) { MinLength = 1, MaxLength = 2000 },
+                new ArgSpec("scope_roots", ArgType.StringArray, false) { MaxItems = 16, MaxLength = 1024 },
+                new ArgSpec("extensions", ArgType.StringArray, false) { MaxItems = 32, MaxLength = 16 },
+                new ArgSpec("max_items", ArgType.Integer, false) { Min = 1, Max = 200 }),
+            (e, a) => e.ApCreateTicket(a)),
+        new("tickets.revoke", new ArgSchema(Id("ticket_id")), (e, a) => e.ApRevokeTicket(a.Str("ticket_id"))),
+        new("rules.create", new ArgSchema(
+                new ArgSpec("extensions", ArgType.StringArray, false) { MaxItems = 32, MaxLength = 16 },
+                new ArgSpec("min_age_days", ArgType.Integer, false) { Min = 0, Max = 3650 },
+                new ArgSpec("max_size_bytes", ArgType.Integer, false) { Min = 0, Max = long.MaxValue }),
+            (e, a) => e.ApCreateRule(a)),
+        new("rules.list", new ArgSchema(), (e, a) => e.ApListRules()),
+        new("rules.disable", new ArgSchema(Id("rule_id")), (e, a) => e.ApDisableRule(a.Str("rule_id"))),
+        new("mode.get", new ArgSchema(), (e, a) => e.ApModeGet()),
+        new("mode.set", new ArgSchema(new ArgSpec("mode", ArgType.String) { Enum = ["sandbox", "full_access"] }, new ArgSpec("hours", ArgType.Integer, false) { Min = 1, Max = 168 }),
+            (e, a) => e.ApModeSet(a)),
+        new("emergency.stop", new ArgSchema(), (e, a) => e.ApMode(new ModeCommand(ModeCommandKind.EmergencyStop, ShellActor))),
+        new("emergency.resume", new ArgSchema(), (e, a) => e.ApMode(new ModeCommand(ModeCommandKind.Resume, ShellActor))),
+        new("breakers.reset", new ArgSchema(new ArgSpec("name", ArgType.String) { Enum = [BreakerDeleteFlood, BreakerRepeatedError] }),
+            (e, a) => e.ApResetBreaker(a.Str("name"))),
+        new("settings.set_pre_quarantine", new ArgSchema(new ArgSpec("enabled", ArgType.Boolean)), (e, a) => e.ApPreQuarantine(a.OptBool("enabled") == true)),
+        new("integrity.verify", new ArgSchema(), (e, a) => e.ApIntegrityVerify()),
+        new("integrity.accept", new ArgSchema(), (e, a) => e.ApIntegrityAccept()),
+        new("decisions.list", new ArgSchema(new ArgSpec("limit", ArgType.Integer, false) { Min = 1, Max = 1000 }), (e, a) => e.ApDecisions(a)),
+        new("alerts.list", new ArgSchema(), (e, a) => e.ApAlerts()),
+        new("alerts.ack", new ArgSchema(new ArgSpec("alert_id", ArgType.Integer) { Min = 1 }), (e, a) => e.ApAckAlert(a.OptInt("alert_id")!.Value)),
+        new("maintenance.run", new ArgSchema(), (e, a) => e.ApMaintenance()),
+    ];
+
+    /// <summary>审批管道的唯一入口。调用方身份（Shell）由通道层核验。</summary>
+    public ToolOutcome Approve(string method, IReadOnlyDictionary<string, JsonElement>? args)
+    {
+        lock (_gate)
+        {
+            var def = ApprovalMethods.FirstOrDefault(d => d.Method == method);
+            ToolOutcome outcome;
+            if (def == null)
+            {
+                outcome = ToolOutcome.Denied("unknown_method");
+            }
+            else if (def.Schema.Validate(args) is { } err)
+            {
+                outcome = ToolOutcome.Denied("invalid_args", err);
+            }
+            else
+            {
+                try
+                {
+                    outcome = def.Handler(this, new ToolArgs(args));
+                }
+                catch (Platform.GuardIoException ex)
+                {
+                    outcome = ToolOutcome.Denied(ex.Code);
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException or Microsoft.Data.Sqlite.SqliteException)
+                {
+                    // 例如 integrity.accept 时配置文件不合法：拒绝，保持锁定
+                    outcome = ToolOutcome.Denied("internal_error", ex.GetType().Name + ": " + ex.Message);
+                }
+            }
+
+            AuditNow("approval", ShellActor, new { method, args = Summarize(args), ok = !outcome.IsError, code = outcome.Code });
+            return outcome;
+        }
+    }
+
+    private ToolOutcome ApStatus()
+    {
+        var s = ToolStatus().Body;
+        s["pre_quarantine"] = _db.GetMeta("pre_quarantine") == "1";
+        s["pending_cards"] = Convert.ToInt32(_db.Scalar("SELECT COUNT(*) FROM cards WHERE state IN ('Pending','AwaitingPermanentConfirm')"), CultureInfo.InvariantCulture);
+        s["open_alerts"] = Convert.ToInt32(_db.Scalar("SELECT COUNT(*) FROM alerts WHERE acknowledged=0"), CultureInfo.InvariantCulture);
+        s["reviewer_configured"] = _svc.Reviewer.IsConfigured;
+        return ToolOutcome.Ok(s);
+    }
+
+    private ToolOutcome ApListCards(ToolArgs a)
+    {
+        var limit = a.OptInt("limit") ?? 200;
+        var state = a.OptStr("state");
+        var cards = state == null
+            ? LoadCards("1=1", limit)
+            : LoadCards("state=$s", limit, ("$s", state));
+        return ToolOutcome.Ok(new JsonObject { ["cards"] = new JsonArray([.. cards.Select(c => (JsonNode)c.ToJson())]) });
+    }
+
+    private ToolOutcome ApCard(string id, CardEvent ev, string? nonce)
+    {
+        var card = LoadCard(id);
+        return card == null ? ToolOutcome.Denied("card_not_found") : ExecuteCard(card, ev, ShellActor, nonce);
+    }
+
+    private ToolOutcome ApBatch(string batchId, CardEvent ev)
+    {
+        var results = new JsonArray();
+        foreach (var c in LoadCards("batch_id=$b AND state='Pending'", ("$b", batchId)))
+        {
+            var r = ExecuteCard(c, ev, ShellActor + ":batch", null);
+            results.Add(new JsonObject { ["card_id"] = c.Id, ["ok"] = !r.IsError, ["status"] = r.Body["status"]?.DeepClone(), ["code"] = r.Code });
+        }
+
+        return ToolOutcome.Ok(new JsonObject { ["batch_id"] = batchId, ["results"] = results });
+    }
+
+    private ToolOutcome ApCreateTicket(ToolArgs a)
+    {
+        var roots = new List<string>();
+        foreach (var r in a.Arr("scope_roots"))
+        {
+            if (_norm.Resolve(r, false, out var rp) != null || !rp!.IsDirectory)
+            {
+                return ToolOutcome.Denied("bad_scope_root");
+            }
+
+            roots.Add(rp.FullPath);
+        }
+
+        var exts = a.Arr("extensions").Select(e => e.ToLowerInvariant()).ToList();
+        if (exts.Any(e => e.Length < 2 || e[0] != '.'))
+        {
+            return ToolOutcome.Denied("bad_extension");
+        }
+
+        var t = new InstructionTicket
+        {
+            Id = NewId("T"),
+            Source = a.Str("source") == "console" ? TicketSource.Console : TicketSource.OwnerQq,
+            IssuedAt = Now,
+            Text = a.Str("text"),
+            ScopeRoots = roots,
+            Extensions = exts,
+            MaxItems = (int)(a.OptInt("max_items") ?? 50),
+        };
+        _db.Exec("INSERT INTO tickets(id,source,issued_at,text,scope_json,max_items,used_count,revoked) VALUES($i,$s,$t,$x,$j,$m,0,0)", null,
+            ("$i", t.Id), ("$s", t.Source.ToString()), ("$t", GuardDb.Ts(t.IssuedAt)), ("$x", t.Text),
+            ("$j", JsonSerializer.Serialize(new { roots = t.ScopeRoots, exts = t.Extensions })), ("$m", t.MaxItems));
+        AuditNow("ticket_created", ShellActor, new { ticket_id = t.Id, source = t.Source.ToString(), text = t.Text, roots, exts });
+        return ToolOutcome.Ok(new JsonObject { ["ticket_id"] = t.Id, ["expires_at"] = (t.IssuedAt + TicketPolicy.Validity).ToString("O") });
+    }
+
+    private ToolOutcome ApRevokeTicket(string id)
+    {
+        _db.Exec("UPDATE tickets SET revoked=1 WHERE id=$i", null, ("$i", id));
+        return ToolOutcome.Ok(new JsonObject { ["ticket_id"] = id });
+    }
+
+    internal InstructionTicket? LoadTicket(string id) =>
+        _db.Query("SELECT id,source,issued_at,text,scope_json,max_items,used_count,revoked FROM tickets WHERE id=$i", r =>
+        {
+            using var scope = JsonDocument.Parse(r.GetString(4));
+            return new InstructionTicket
+            {
+                Id = r.GetString(0),
+                Source = Enum.TryParse<TicketSource>(r.GetString(1), out var s) ? s : TicketSource.Unknown,
+                IssuedAt = GuardDb.ParseTs(r.GetString(2)),
+                Text = r.GetString(3),
+                ScopeRoots = [.. scope.RootElement.GetProperty("roots").EnumerateArray().Select(x => x.GetString()!)],
+                Extensions = [.. scope.RootElement.GetProperty("exts").EnumerateArray().Select(x => x.GetString()!)],
+                MaxItems = r.GetInt32(5),
+                UsedCount = r.GetInt32(6),
+                Revoked = r.GetInt64(7) != 0,
+            };
+        }, null, ("$i", id)).FirstOrDefault();
+
+    private ToolOutcome ApCreateRule(ToolArgs a)
+    {
+        var rule = new AutoRule
+        {
+            Id = NewId("R"),
+            Extensions = [.. a.Arr("extensions").Select(e => e.ToLowerInvariant())],
+            MinAgeDays = (int)(a.OptInt("min_age_days") ?? 0),
+            MaxSizeBytes = a.OptInt("max_size_bytes"),
+        };
+        if (AutoRulePolicy.Validate(rule) is { } err)
+        {
+            return ToolOutcome.Denied(err);
+        }
+
+        _db.Exec("INSERT INTO auto_rules(id,json,created_at,enabled) VALUES($i,$j,$t,1)", null,
+            ("$i", rule.Id), ("$j", JsonSerializer.Serialize(rule)), ("$t", GuardDb.Ts(Now)));
+        AuditNow("rule_created", ShellActor, rule);
+        return ToolOutcome.Ok(new JsonObject { ["rule_id"] = rule.Id, ["result"] = "recycle_bin" });
+    }
+
+    internal List<AutoRule> LoadRules() =>
+        _db.Query("SELECT json FROM auto_rules WHERE enabled=1 ORDER BY created_at", r => JsonSerializer.Deserialize<AutoRule>(r.GetString(0))!);
+
+    private ToolOutcome ApListRules() =>
+        ToolOutcome.Ok(new JsonObject { ["rules"] = JsonSerializer.SerializeToNode(LoadRules()) });
+
+    private ToolOutcome ApDisableRule(string id)
+    {
+        _db.Exec("UPDATE auto_rules SET enabled=0 WHERE id=$i", null, ("$i", id));
+        return ToolOutcome.Ok(new JsonObject { ["rule_id"] = id });
+    }
+
+    private ToolOutcome ApModeGet()
+    {
+        var m = TickMode();
+        return ToolOutcome.Ok(new JsonObject
+        {
+            ["mode"] = m.Mode.ToString(),
+            ["expires_at"] = m.ExpiresAt?.ToString("O"),
+            ["emergency_stopped"] = m.EmergencyStopped,
+            ["integrity_locked"] = m.IntegrityLocked,
+            ["lock_reason"] = m.LockReason,
+        });
+    }
+
+    private ToolOutcome ApModeSet(ToolArgs a)
+    {
+        var full = a.Str("mode") == "full_access";
+        var hours = a.OptInt("hours");
+        var cmd = full
+            ? new ModeCommand(ModeCommandKind.SetFullAccess, ShellActor, hours is { } h ? TimeSpan.FromHours(h) : null)
+            : new ModeCommand(ModeCommandKind.SetSandbox, ShellActor);
+        return ApMode(cmd);
+    }
+
+    private ToolOutcome ApMode(ModeCommand cmd)
+    {
+        var before = LoadMode(null);
+        var t = ModeMachine.Apply(before, cmd, Now, _svc.Reviewer.IsConfigured);
+        if (!t.Ok)
+        {
+            return ToolOutcome.Denied(t.Code);
+        }
+
+        using var tx = _db.Begin();
+        SaveMode(t.State, tx);
+        _audit.Append(tx, "mode_changed", cmd.Actor, new { command = cmd.Kind.ToString(), from = before.Mode.ToString(), to = t.State.Mode.ToString(), expires_at = t.State.ExpiresAt });
+        tx.Commit();
+        _audit.FlushAnchor();
+        return ApModeGet();
+    }
+
+    private ToolOutcome ApResetBreaker(string name)
+    {
+        _db.Exec("DELETE FROM breakers WHERE name=$n", null, ("$n", name));
+        if (name == BreakerRepeatedError)
+        {
+            _errors.Clear();
+        }
+
+        return ToolOutcome.Ok(new JsonObject { ["name"] = name });
+    }
+
+    private ToolOutcome ApPreQuarantine(bool enabled)
+    {
+        _db.SetMeta("pre_quarantine", enabled ? "1" : "0");
+        return ToolOutcome.Ok(new JsonObject { ["pre_quarantine"] = enabled });
+    }
+
+    private ToolOutcome ApIntegrityVerify()
+    {
+        var (_, hash) = GuardConfigFile.Load(_settings.ConfigPath);
+        return ToolOutcome.Ok(new JsonObject
+        {
+            ["audit"] = _audit.Verify(AuditFrom()) ?? "ok",
+            ["config"] = hash == _db.GetMeta("config_hash") ? "ok" : "config_hash_mismatch",
+        });
+    }
+
+    /// <summary>
+    /// 你在控制台确认完整性问题后：以当前配置文件重新登记哈希，链断处写一条「重新锚定」记录后解锁。
+    /// 断链不会被修复，只会被标注，事后仍可取证。
+    /// </summary>
+    private ToolOutcome ApIntegrityAccept()
+    {
+        var (cfg, hash) = GuardConfigFile.Load(_settings.ConfigPath);
+        var t = ModeMachine.Apply(LoadMode(null), new ModeCommand(ModeCommandKind.IntegrityAccepted, ShellActor), Now, _svc.Reviewer.IsConfigured);
+        if (!t.Ok)
+        {
+            return ToolOutcome.Denied(t.Code);
+        }
+
+        var auditState = _audit.Verify(AuditFrom());
+        using var tx = _db.Begin();
+        _db.SetMeta("config_hash", hash, tx);
+        SaveMode(t.State, tx);
+        var seq = _audit.Append(tx, "integrity_accepted", ShellActor, new { config_hash = hash, audit = auditState ?? "ok" });
+        if (auditState != null)
+        {
+            // 断链被你确认过：之后从这一条开始校验（旧的断链仍留在库里供取证）
+            _db.SetMeta("audit_rebase_seq", seq.ToString(CultureInfo.InvariantCulture), tx);
+        }
+
+        tx.Commit();
+        _audit.FlushAnchor();
+        _config = cfg;
+        _configHash = hash;
+        _zones = new ZoneMap(cfg.ToZoneConfig());
+        return ApModeGet();
+    }
+
+    private ToolOutcome ApDecisions(ToolArgs a)
+    {
+        var rows = _db.Query("SELECT id,card_id,decision,actor,at,details_json FROM decisions ORDER BY id DESC LIMIT $l", r => (JsonNode)new JsonObject
+        {
+            ["id"] = r.GetInt64(0),
+            ["card_id"] = r.GetString(1),
+            ["decision"] = r.GetString(2),
+            ["actor"] = r.GetString(3),
+            ["at"] = r.GetString(4),
+            ["details"] = JsonNode.Parse(r.GetString(5)),
+        }, null, ("$l", a.OptInt("limit") ?? 100));
+        return ToolOutcome.Ok(new JsonObject { ["decisions"] = new JsonArray([.. rows]) });
+    }
+
+    private ToolOutcome ApAlerts()
+    {
+        var rows = _db.Query("SELECT id,at,kind,message FROM alerts WHERE acknowledged=0 ORDER BY id", r => (JsonNode)new JsonObject
+        {
+            ["id"] = r.GetInt64(0),
+            ["at"] = r.GetString(1),
+            ["kind"] = r.GetString(2),
+            ["message"] = r.GetString(3),
+        });
+        return ToolOutcome.Ok(new JsonObject { ["alerts"] = new JsonArray([.. rows]) });
+    }
+
+    private ToolOutcome ApAckAlert(long id)
+    {
+        _db.Exec("UPDATE alerts SET acknowledged=1 WHERE id=$i", null, ("$i", id));
+        return ToolOutcome.Ok(new JsonObject { ["alert_id"] = id });
+    }
+
+    /// <summary>维护：14 天未处理的卡片提醒一次（卡片永远不会自动执行）；清理超过保留期的快照。</summary>
+    private ToolOutcome ApMaintenance()
+    {
+        var cutoff = GuardDb.Ts(Now - _settings.CardReminderAge);
+        var due = LoadCards("state IN ('Pending','AwaitingPermanentConfirm') AND reminded=0 AND created_at < $c", ("$c", cutoff));
+        foreach (var c in due)
+        {
+            using var tx = _db.Begin();
+            UpdateCard(tx, c with { Reminded = true });
+            AddAlert(tx, "card_reminder", $"{c.Id} {c.OriginalPath}");
+            tx.Commit();
+        }
+
+        var purged = PurgeSnapshots();
+        return ToolOutcome.Ok(new JsonObject { ["reminded"] = due.Count, ["snapshots_purged"] = purged });
+    }
+
+    private int PurgeSnapshots()
+    {
+        var cutoff = Now - _settings.SnapshotRetention;
+        var purged = 0;
+        foreach (var dayDir in Directory.EnumerateDirectories(_config.SnapshotRoot))
+        {
+            var name = Path.GetFileName(dayDir);
+            if (!DateTime.TryParseExact(name, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var day)
+                || day.AddDays(1) > cutoff.UtcDateTime)
+            {
+                continue;
+            }
+
+            try
+            {
+                // 快照区在禁区里；仍先确认里面没有重解析点再整目录删除
+                _svc.Fs.HashDirectoryManifest(dayDir, int.MaxValue);
+                Directory.Delete(Platform.Win32.Long(dayDir), recursive: true);
+                _db.Exec("UPDATE snapshots SET purged=1 WHERE snapshot_path LIKE $p", null, ("$p", dayDir + "\\%"));
+                purged++;
+            }
+            catch (Exception ex) when (ex is Platform.GuardIoException or IOException or UnauthorizedAccessException)
+            {
+                AddAlert(null, "snapshot_purge_failed", dayDir + ": " + ex.Message);
+            }
+        }
+
+        return purged;
+    }
+}

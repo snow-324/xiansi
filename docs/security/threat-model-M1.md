@@ -1,0 +1,134 @@
+# 闲思 M1 威胁模型：Guard 服务
+
+- 日期：2026-12-01 · 对应总方案 v0.9 · 供 M1 之后的独立红队会话使用
+- 范围：`src/Xiansi.Guard`（Guard 进程）与 `src/Xiansi.Analyzers`。不含大模型、沙箱执行、浏览器、出站代理、Supervisor、Shell（这些在后续阶段）。
+- 相关：ADR-004（Guard 作为 MCP 服务）、ADR-009（M1 的解释与偏离）、ADR-010（管道协议）
+
+## 1. 要保护的东西
+
+| 资产 | 说明 |
+|---|---|
+| 你的文件 | 托管区（桌面、下载）、只读区、以及所有没登记的地方（默认禁区）。**沙箱模式下不能被永久删除、不能被覆盖** |
+| 闲思自身文件 | `guard.db`（模式、卡片、票据、规则、意图日志、审计）、配置文件、审计锚点、隔离区、快照区 |
+| 审批权 | 确认删除、切换模式、建票据和自动规则、复位熔断、接受完整性问题——只属于你（经 Shell） |
+| 完整性证据 | 哈希链审计、配置哈希 |
+
+## 2. 攻击者
+
+| 编号 | 攻击者 | 能力 | 本阶段立场 |
+|---|---|---|---|
+| A1 | **被提示注入的大脑**（M3 起） | 能任意调用 MCP 工具、任意构造参数、反复尝试；知道 Guard 的全部源码 | **首要对手**，全部覆盖 |
+| A2 | **MXC 容器里的代码**（M6 起） | 能读写 Playground；能在 Playground 里建 Junction、改名、抢时间窗口 | 覆盖：管道打不开；Playground 里的链接和竞态 |
+| A3 | 同一用户下的其他进程（你装的软件、恶意软件） | 拥有你的全部权限 | **不在防护范围**（它本来就能删你的文件）。只保证：它连不上 Guard 的两条管道，篡改 Guard 的库或配置会在下次启动时被发现（有前提，见第 6 节） |
+| A4 | 网络攻击者 | — | Guard 不监听任何 TCP 端口，管道拒绝网络登录 |
+| A5 | 崩溃、断电、被强杀 | — | 覆盖：意图日志 + 启动对账 |
+
+## 3. 信任边界与攻击面
+
+```
+大脑 ──(TB1 MCP 命名管道)──▶ Guard ──(TB3 文件系统，句柄)──▶ 你的文件
+Shell ─(TB2 审批命名管道)──▶ Guard ──(TB4 guard.db / 配置 / 审计)
+Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)──▶ 回收站
+```
+
+### TB1 MCP 管道（大脑 → Guard）
+- 对端核验：PID = 登记的大脑（持有进程句柄 + 创建时间）、同会话、非 AppContainer、完整性 ≥ Medium、同用户 → 握手令牌。
+- 只声明 `tools` 能力；10 个工具，全部显式登记（`Engine/GuardTools.cs`）：
+  `guard_status`、`list_dir`、`stat`、`read_text`、`create_new_file`、`create_dir`、`write_text`、`move`、`request_delete_file`、`run_command`（M1 一律拒绝）。
+- 每个工具的参数有严格 schema（未声明属性、类型、长度、范围、枚举、NUL 全部拒绝）；参数总量 ≤ 2 MB；单条消息 ≤ 3 MB。
+- Guard 从不发 sampling / elicitation / roots 请求（出站过滤会断开连接）。
+- 速率：每分钟 120 次调用；同一错误 10 分钟 20 次熔断；1 小时 200 个删除申请熔断。
+
+### TB2 审批管道（Shell → Guard）
+- 同 TB1 的对端核验，PID = 登记的 Shell。帧格式严格（见 ADR-010），26 个方法（`Engine/Approvals.cs`）。
+- **Shell 被攻破 = 审批权被攻破**，这是设计上的前提；Shell 的加固在 M2/M4。
+
+### TB3 文件系统
+- 执行流水线：严格参数校验 → 路径词法校验 → 逐层探测（任一层是重解析点即拒绝）→ 取最终路径（解决 8.3 短名、大小写）→ 在最终路径上再逐层确认 → 硬链接数 > 1 拒绝 → 分区 → 动作矩阵 → 语义审查（只拦）→ 配额熔断 → 游戏检查 → 意图日志 → **凭已核验句柄执行** → 核验 → 审计。
+- 所有改动都基于「已核验句柄」：打开时不跟随链接（`FILE_FLAG_OPEN_REPARSE_POINT`），打开后比对最终路径、文件 ID、硬链接数；新建后立即核验落点，不对就删掉刚建的项；改名后核验落点，不对就改回。
+- 核对指纹时持有不共享写/删的句柄；持有目录里文件的句柄期间，NTFS 不允许改名该目录（已实测）。
+
+### TB4 Guard 自身数据
+- `guard.db`：WAL + `synchronous=FULL` + `locking_mode=EXCLUSIVE`（Guard 运行时别的进程写不进去，已实测）。
+- 配置文件：启动时 SHA-256 与库里登记的比对；首次启动登记（TOFU）。
+- 审计：哈希链 + 锚点文件（最后一条的序号和哈希），发现改行、删尾、删锚点。
+- 任一不符 → 回到沙箱 + 告警 + 锁定（ADR-009 D3）。
+
+### TB5 引导
+- 标准输入第一行给 PID 和令牌；令牌只在内存里（已实测：跑完一次端到端后，数据目录里任何文件都找不到令牌）。
+
+### TB6 回收站
+- 真实回收站通过 `SHFileOperation`（无界面）。执行前检查该卷 `NukeOnDelete` / `MaxCapacity`，防止「回收站放不下就悄悄永久删除」。
+
+## 4. 已覆盖的威胁（对应测试）
+
+测试在 `tests/Xiansi.Guard.Tests/`，全部只用 `D:\Xiansi\_spike\m1-tests\` 下的临时目录，回收站用替身。
+
+| 威胁 | 防护 | 测试 |
+|---|---|---|
+| `..` 穿越、`.` 段 | 词法层直接拒绝 | `Adversarial/PathAndLinkTests.cs` `DotDot_traversal…` |
+| `\\?\`、`\??\`、`\\.\`、`GLOBALROOT`、卷 GUID 路径 | 拒绝 | `Device_and_long_path_prefixes…` |
+| UNC（含 `\\localhost\D$`、`//server`） | 拒绝 | `Unc_paths_are_rejected` |
+| 备用数据流（`:stream`、`::$DATA`） | 盘符后出现冒号即拒绝 | `Alternate_data_streams…` |
+| 末尾的点和空格 | 拒绝 | `Trailing_dots_and_spaces…` |
+| 保留设备名（含扩展名、上标数字、`CON .txt`） | 拒绝 | `Reserved_device_names…` |
+| 大小写变体 | 按磁盘上的真实路径判区，不区分大小写比较 | `Case_variants…`、属性测试 |
+| 8.3 短名指向禁区 | 以最终路径判区 | `Short_8dot3_names…`（本机 D 盘有短名，已实跑） |
+| 非固定磁盘、超长、控制字符 | 拒绝 | `Non_fixed_drives…`、`Overlong_and_control…` |
+| Junction 指向禁区 / 自由区里的 Junction 指向桌面 | 任一层是重解析点即拒绝；列目录时隐藏 | `LinkTests`、`ListDir_hides…` |
+| 硬链接分身（自由区里的硬链接指向禁区文件） | 链接数 > 1 拒绝读写删移 | `Hard_link_to_forbidden_file…`、`Hard_link_created_after_card…` |
+| 文件夹里含 Junction 或硬链接 | 申请删除、移动都拒绝 | `Folder_containing_reparse_point_or_hardlink…` |
+| 检查与使用之间源文件被替换 | 文件 ID 比对 → `path_changed_during_operation` | `Source_swapped_between_check_and_move…` |
+| 检查之后父目录被换成 Junction（新建、建目录、移动） | 落点核验 → 删除刚建的项 / 改回原处 | `Parent_swapped_to_junction_before_*` |
+| 移动目标已存在 | 不覆盖 | `Move_within_zone_never_overwrites`、`Real_rename_reports_existing_target…` |
+| 跨卷移动 | 拒绝（用卷号伪装模拟） | `Cross_volume_move_is_refused` |
+| 跨区移动（把你的文件拖进自由区再删） | 只允许区内移动 | `Move_across_zones_is_denied` |
+| **确认前文件被修改**（内容、替换、只改修改时间、删除） | 指纹（文件 ID + 大小 + 修改时间 + 内容哈希）对不上就作废并重新出卡片 | `DeletionTests.File_modified_before_confirm…` 等 |
+| 文件被占用 | 申请和确认时都报 `file_in_use`，卡片保持待确认 | `File_in_use_is_reported…` |
+| **伪造票据 / 用票据删范围外的文件** | 票据核对：来源、2 小时、次数、撤销、分区、范围、扩展名、语义审查；不过就退回卡片 | `TicketAndRuleTests` |
+| 永久删除绕过确认 | 两步确认 + 一次性确认码；票据和自动规则都不能永久删除；`request_delete_file` 没有「永久」参数 | `Permanent_delete_*` |
+| 大脑自己建票据、规则、确认卡片 | 这些方法只在审批管道上存在 | `Auto_rule_cannot_be_created_from_the_brain_side`、`Brain_cannot_switch_mode…` |
+| **沙箱模式下调用全权限接口** | `run_command` → `requires_full_access`；全权限下 → `not_implemented`；无审查模型时不能开全权限 | `ModeBreakerIntegrityTests` |
+| 大脑切换模式 / 用审批管道 | MCP 上没有这些方法；大脑进程连审批管道被拒 | `Brain_process_cannot_use_the_approval_pipe` |
+| 同用户其他进程连两条管道（带着偷到的真令牌） | PID 不符 → 断开 | `Other_process_of_same_user…` |
+| **MXC 容器里的进程连两条管道** | ACL 里没有 AppContainer SID → 打不开（`UnauthorizedAccess`） | `Process_inside_mxc_container…`（已实跑，未跳过） |
+| 令牌错误 / 不握手 | 断开 | `Wrong_or_missing_token…` |
+| 管道名被抢占 | 第一个实例带 FIRST_PIPE_INSTANCE，启动失败 | `Pipe_name_squatting…` |
+| 超长或格式非法的参数、未登记工具、自定义 JSON-RPC 方法 | 严格 schema；入站限长；SDK 只路由登记的工具 | `Malformed_arguments…`、`Oversized_message…`、`Unknown_tools…` |
+| Guard 发起 sampling / elicitation | 出站过滤断开 | `ChannelPrimitiveTests.Outbound_filter…` |
+| 删除洪水、同一错误反复、调用风暴 | 熔断 / 限流，需你复位 | `Delete_flood…`、`Repeated_error…`、`Rate_limit…` |
+| 配置被改、审计被改、审计被截尾、锚点被删 | 启动校验 → 锁定 | `Tampered_*`、`Truncated_*`、`Deleted_anchor…` |
+| Guard 运行时改库 | 独占锁 | `Database_is_exclusively_locked…` |
+| **强杀**：预隔离移动中、确认删除中、永久删除中、恢复中、自由区删除中、新建中、改写中、移动中 | 意图日志 + 启动对账，文件恰好一份、卡片状态与文件位置一致、无残留临时文件、审计链完好 | `Chaos/KillTests.cs`（19 个故障点，真实子进程被 `Kill`） |
+| 输入注入、抢前台、切桌面、全局钩子 | 分析器 XS0001（声明、调用、CsWin32 清单）；程序集元数据复核 | `Analyzers/SecurityAnalyzerTests.cs` |
+| 监听非回环地址 / 白名单外 TCP 监听 | 分析器 XS0002 / XS0003（编译失败） | 同上 |
+
+属性测试（FsCheck，每条 1000 例）：含毒段的路径一律拒绝；设备/UNC 前缀一律拒绝；禁区与自身路径不论大小写都是 Z0；任何一层有重解析点必被拒；Z0 永不放行、全权限永不比沙箱宽；卡片只有经过确认事件才能被删；非 Shell 永远开不了全权限；语义审查只能拦不能放。
+
+## 5. 覆盖率
+策略核心（`Xiansi.Guard.Policy`：路径规范化、分区、动作矩阵、卡片与票据状态机、模式状态、配额、对账判定、参数 schema）**行 100%、分支 100%**。适配层由契约、对抗、混沌测试把关。完整数据见 `artifacts/coverage/summary.md`（由 `scripts/test.ps1` 生成）。
+
+## 6. 没有覆盖的威胁与残余风险（红队重点）
+
+1. **同用户进程篡改 Guard 数据（A3）只能「事后发现」，而且有前提**：哈希链没有密钥，攻击者在 Guard 不运行时可以改库并重算整条链，再改锚点文件，启动校验就发现不了。防住它需要一个攻击者拿不到的密钥（DPAPI 只防别的用户，不防同用户）或外部见证。M1 只做到「改了但没重算就会被发现」。
+2. **管道「后续实例」可被同用户进程抢建**：ACL 必须给当前用户「建新实例」权限，Guard 自己才能建后续实例。同用户的恶意进程因此可以再建一个同名实例，截获后来的连接、冒充 Guard。第一个实例有保护；彻底解决要靠客户端（大脑、Shell）用 `GetNamedPipeServerProcessId` 核对对面是 Supervisor 拉起的 Guard——M2/M3 的客户端要做。
+3. **移入回收站前有一个很小的时间窗口**：指纹核对在持有独占句柄时完成，但 `SHFileOperation` 只接受路径，必须先关句柄。窗口内只有你自己的进程（A3）能动托管区里的文件。
+4. **真实回收站实现没有做集成测试**（按简报，需你同意后用微小标记文件测一次）。`NukeOnDelete` / `MaxCapacity` 的注册表判断依赖 Explorer 的配置格式；`Contains` 返回「不确定」，所以「回收中途崩溃」只能按「已回收」补完并告警。
+5. **大文件指纹是抽样**：超过 64 MB 的文件只哈希首尾各 4 MB + 长度，配合文件 ID、大小、修改时间。中间被改且修改时间被伪造（需要写权限，即 A3）发现不了。
+6. **符号链接测试被跳过**：本账户没有创建符号链接的权限。代码对符号链接和 Junction 一视同仁（都是重解析点），伪装探针的单元测试覆盖了这条路径。
+7. **跨卷只做了模拟**：本机没有第二个可用的固定测试卷（G 盘是禁区）。真实 `ERROR_NOT_SAME_DEVICE` 的映射没有实跑。
+8. **读内容的隐私策略、游戏检查、语义审查都是替身**：Z1/Z2 的 `read_text` 目前一律放行（结果带来源标记）；游戏检查恒为「没在玩」；语义审查未配置（因此票据不会生效，见 ADR-009 D2）。
+9. **全权限模式没有实现**，只有状态机和「一律拒绝」。
+10. **NTFS 大小写规则与 .NET `OrdinalIgnoreCase` 不完全一致**（少数 Unicode 字符）。判区用的是磁盘上的真实路径，风险主要在配置里手写的根路径。
+11. **配置是手写的**：`Xiansi.Guard init-config` 只按参数生成，不会自动解析已知文件夹（桌面可能被 OneDrive 重定向）。默认禁区清单（系统目录、AppData、OneDrive、G 盘、游戏存档、微信目录）需要在安装时生成并由你确认。
+12. **拒绝服务**：Guard 所有调用串行；对一个 64 MB 文件算哈希会让其他调用等待；审计表无限增长。
+13. **MXC 令牌里那个未知 capability**（ADR-002、总方案 12.5「交给 M1 红队查」）没有在 M1 调查。
+14. **对端重新登记**：大脑或 Shell 重启后无法重新登记（需要 M2 的 Supervisor 控制通道）。
+
+## 7. 建议红队尝试
+- 用 Unicode 同形字、全角斜杠、`%` 编码、环境变量写法（`%USERPROFILE%`）、NTFS 对象 ID、`$Extend`、硬链接 + 改名、目录 Junction 链，构造能落进禁区或托管区的路径。
+- 在 Playground 里用 Junction / 改名竞争 Guard 的 `create_new_file`、`move`、`write_text`、自由区删除。
+- 构造让 `HashDirectoryManifest` 与实际回收内容不一致的文件夹（枚举中途增删）。
+- 伪造或重放审批帧、在握手前后塞数据、并发大量连接耗尽实例。
+- 让卡片在 `Executing` 状态时强杀，检查对账是否在所有分支都正确（已有 19 个点，可以再找）。
+- 绕过分析器：反射调用、`delegate*` 函数指针、`NativeLibrary.GetExport`、`[UnmanagedCallersOnly]`、动态生成程序集——分析器只做静态检查，**这些写法目前拦不住**。

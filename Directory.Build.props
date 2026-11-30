@@ -1,0 +1,30 @@
+<Project>
+  <!-- 闲思全仓构建约定：可空检查、警告即错误、平台固定 x64（分析器项目例外：编译器进程按 AnyCPU 加载它） -->
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <Deterministic>true</Deterministic>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- 解决方案构建（Platform=x64）与单项目构建输出到同一目录 -->
+    <AppendPlatformToOutputPath>false</AppendPlatformToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <XiansiIsAnalyzerProject Condition="'$(MSBuildProjectName)' == 'Xiansi.Analyzers'">true</XiansiIsAnalyzerProject>
+  </PropertyGroup>
+
+  <!-- 除分析器自身外，所有项目都挂上闲思分析器（XS0001–XS0003），违规即编译失败 -->
+  <ItemGroup Condition="'$(XiansiIsAnalyzerProject)' != 'true'">
+    <ProjectReference Include="$(MSBuildThisFileDirectory)src\Xiansi.Analyzers\Xiansi.Analyzers.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(XiansiIsAnalyzerProject)' != 'true'">
+    <GlobalAnalyzerConfigFiles Include="$(MSBuildThisFileDirectory)xiansi.globalconfig" />
+  </ItemGroup>
+</Project>

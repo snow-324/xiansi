@@ -1,0 +1,296 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using Xiansi.Guard.Platform;
+using Xiansi.Guard.Policy;
+using Xiansi.Guard.Storage;
+
+namespace Xiansi.Guard.Engine;
+
+public sealed partial class GuardEngine
+{
+    internal ToolOutcome ToolStatus()
+    {
+        var m = TickMode();
+        return ToolOutcome.Ok(new JsonObject
+        {
+            ["mode"] = m.Mode.ToString(),
+            ["mode_expires_at"] = m.ExpiresAt?.ToString("O"),
+            ["emergency_stopped"] = m.EmergencyStopped,
+            ["integrity_locked"] = m.IntegrityLocked,
+            ["breaker"] = AnyTripped(),
+        });
+    }
+
+    internal ToolOutcome ToolListDir(ToolArgs a)
+    {
+        var deny = Gate(a.Str("path"), false, GuardAction.ListDir, out var rp, out var zone, out _);
+        if (deny != null)
+        {
+            return deny;
+        }
+
+        if (!rp.IsDirectory)
+        {
+            return ToolOutcome.Denied("not_a_directory");
+        }
+
+        var max = (int)(a.OptInt("max_entries") ?? 200);
+        var entries = _svc.Fs.ListDir(rp.FullPath, Math.Min(max, _settings.ListMax), out var truncated);
+        var arr = new JsonArray();
+        var hidden = 0;
+        foreach (var e in entries)
+        {
+            var child = rp.FullPath.TrimEnd('\\') + "\\" + e.Name;
+            var cz = _zones.Classify(child);
+            // 禁区子项与重解析点不暴露名字，只计数
+            if (cz.Zone == Zone.Z0Forbidden || e.IsReparsePoint || PathSyntax.CheckSegment(e.Name) != null)
+            {
+                hidden++;
+                continue;
+            }
+
+            arr.Add(new JsonObject
+            {
+                ["name"] = e.Name,
+                ["is_dir"] = e.IsDirectory,
+                ["size"] = e.Size,
+                ["last_write_utc"] = e.LastWriteUtc.ToString("O"),
+                ["zone"] = cz.Zone.ToString(),
+            });
+        }
+
+        var body = Describe(rp, zone);
+        body["entries"] = arr;
+        body["hidden"] = hidden;
+        body["truncated"] = truncated;
+        return ToolOutcome.Ok(body);
+    }
+
+    internal ToolOutcome ToolStat(ToolArgs a)
+    {
+        var deny = Gate(a.Str("path"), false, GuardAction.Stat, out var rp, out var zone, out _);
+        return deny ?? ToolOutcome.Ok(Describe(rp, zone));
+    }
+
+    internal ToolOutcome ToolReadText(ToolArgs a)
+    {
+        var deny = Gate(a.Str("path"), false, GuardAction.ReadText, out var rp, out var zone, out _);
+        if (deny != null)
+        {
+            return deny;
+        }
+
+        if (rp.IsDirectory)
+        {
+            return ToolOutcome.Denied("is_a_directory");
+        }
+
+        if (zone.Zone != Zone.Z3Free && _svc.Privacy.CheckRead(rp.FullPath, zone.Zone) is { } privacy)
+        {
+            return ToolOutcome.Denied(privacy);
+        }
+
+        var max = (int)Math.Min(a.OptInt("max_bytes") ?? _settings.ReadMaxBytes, _settings.ReadMaxBytes);
+        using var h = _svc.Fs.OpenVerified(rp.FullPath, rp.Info!.FileId, HandleAccess.ReadShared);
+        var bytes = _svc.Fs.Read(h, max, out var truncated);
+        var body = Describe(rp, zone);
+        body["text"] = Encoding.UTF8.GetString(bytes);
+        body["truncated"] = truncated;
+        // 外部内容一律是「数据」，带上来源，供 M3 的污点标记使用
+        body["provenance"] = new JsonObject { ["source"] = "file", ["zone"] = zone.Zone.ToString(), ["path"] = rp.FullPath };
+        return ToolOutcome.Ok(body);
+    }
+
+    internal ToolOutcome ToolCreateNewFile(ToolArgs a)
+    {
+        var deny = Gate(a.Str("path"), true, GuardAction.CreateFile, out var rp, out var zone, out _);
+        if (deny != null)
+        {
+            return deny;
+        }
+
+        if (rp.Exists)
+        {
+            return ToolOutcome.Denied(IoCodes.Exists);
+        }
+
+        var bytes = Encoding.UTF8.GetBytes(a.Str("content"));
+        if (bytes.Length > _settings.ContentMaxBytes)
+        {
+            return ToolOutcome.Denied(IoCodes.TooLarge);
+        }
+
+        var parent = rp.Path.Prefix(rp.Path.Segments.Count - 1);
+        var temp = parent + "\\~xiansi-" + NewId("") + ".tmp";
+        RunWithIntent(IntentKind.WriteViaTemp, new { temp, target = rp.FullPath }, "create", () =>
+        {
+            using var h = _svc.Fs.CreateNew(temp, directory: false);
+            try
+            {
+                _svc.Fs.Write(h, bytes);
+                _svc.Faults.Hit("create.before_rename");
+                _svc.Fs.Rename(h, rp.FullPath, replace: false);
+            }
+            catch
+            {
+                // 失败时删掉 Guard 自己的临时文件
+                TryMarkDelete(h);
+                throw;
+            }
+        }, "file_created", new { path = rp.FullPath, zone = zone.Zone.ToString(), bytes = bytes.Length });
+
+        return ToolOutcome.Ok(new JsonObject { ["path"] = rp.FullPath, ["zone"] = zone.Zone.ToString(), ["bytes"] = bytes.Length });
+    }
+
+    internal ToolOutcome ToolCreateDir(ToolArgs a)
+    {
+        var deny = Gate(a.Str("path"), true, GuardAction.CreateDir, out var rp, out var zone, out _);
+        if (deny != null)
+        {
+            return deny;
+        }
+
+        if (rp.Exists)
+        {
+            return ToolOutcome.Denied(IoCodes.Exists);
+        }
+
+        RunWithIntent(IntentKind.CreateDir, new { target = rp.FullPath }, "mkdir", () =>
+        {
+            using var h = _svc.Fs.CreateNew(rp.FullPath, directory: true);
+        }, "dir_created", new { path = rp.FullPath, zone = zone.Zone.ToString() });
+        return ToolOutcome.Ok(new JsonObject { ["path"] = rp.FullPath, ["zone"] = zone.Zone.ToString() });
+    }
+
+    internal ToolOutcome ToolWriteText(ToolArgs a)
+    {
+        var deny = Gate(a.Str("path"), false, GuardAction.WriteFile, out var rp, out var zone, out _);
+        if (deny != null)
+        {
+            return deny;
+        }
+
+        if (rp.IsDirectory)
+        {
+            return ToolOutcome.Denied("is_a_directory");
+        }
+
+        var add = Encoding.UTF8.GetBytes(a.Str("content"));
+        var append = a.Str("mode") == "append";
+        using var h = _svc.Fs.OpenVerified(rp.FullPath, rp.Info!.FileId, HandleAccess.Write);
+        byte[] data;
+        if (append)
+        {
+            if (h.Facts.Size + add.Length > _settings.ContentMaxBytes)
+            {
+                return ToolOutcome.Denied(IoCodes.TooLarge);
+            }
+
+            var old = _svc.Fs.Read(h, _settings.ContentMaxBytes, out _);
+            data = [.. old, .. add];
+        }
+        else
+        {
+            data = add;
+        }
+
+        // 先快照（单个文件超过上限就不做快照，并在结果里说明）
+        string? snap = null;
+        if (h.Facts.Size <= _settings.SnapshotMaxBytes)
+        {
+            snap = NewSnapshotPath(rp.LeafName);
+            _svc.Fs.CopyTo(h, snap);
+            RecordSnapshot(rp.FullPath, snap, "write", h.Facts.Size);
+        }
+
+        RunWithIntent(IntentKind.WriteInPlace, new { target = rp.FullPath, snapshot = snap, file_id = h.Facts.FileId }, "write",
+            () => _svc.Fs.Write(h, data),
+            "file_written", new { path = rp.FullPath, bytes = data.Length, snapshot = snap });
+        return ToolOutcome.Ok(new JsonObject { ["path"] = rp.FullPath, ["bytes"] = data.Length, ["snapshot"] = snap != null });
+    }
+
+    internal ToolOutcome ToolMove(ToolArgs a)
+    {
+        var err = _norm.Resolve(a.Str("source"), false, out var src);
+        if (err != null)
+        {
+            return ToolOutcome.Denied(err);
+        }
+
+        err = _norm.Resolve(a.Str("destination"), true, out var dst);
+        if (err != null)
+        {
+            return ToolOutcome.Denied(err);
+        }
+
+        if (dst!.Exists)
+        {
+            return ToolOutcome.Denied(IoCodes.Exists);
+        }
+
+        var sz = _zones.Classify(src!.FullPath);
+        var dz = _zones.Classify(dst.FullPath);
+        var v = ActionMatrix.Decide(new ActionRequest(GuardAction.Move, sz, dz), TickMode().Mode);
+        if (v.Kind == VerdictKind.Deny)
+        {
+            return ToolOutcome.Denied(v.Code);
+        }
+
+        if (ZoneMap.IsUnder(dst.FullPath, src.FullPath))
+        {
+            return ToolOutcome.Denied("move_into_itself");
+        }
+
+        var dstParent = _svc.Fs.Probe(dst.Path.Prefix(dst.Path.Segments.Count - 1));
+        if (dstParent.VolumeSerial != src.Info!.VolumeSerial)
+        {
+            return ToolOutcome.Denied(IoCodes.CrossVolume);
+        }
+
+        if (src.IsDirectory)
+        {
+            // 文件夹里含重解析点或硬链接就拒绝（会把链接一起带走）
+            _svc.Fs.HashDirectoryManifest(src.FullPath, _settings.DirManifestMax);
+        }
+
+        _svc.Faults.Hit("move.before_open");
+        RunWithIntent(IntentKind.Move, new { source = src.FullPath, target = dst.FullPath, file_id = src.Info.FileId }, "move", () =>
+        {
+            using var h = _svc.Fs.OpenVerified(src.FullPath, src.Info.FileId, HandleAccess.Delete);
+            _svc.Fs.Rename(h, dst.FullPath, replace: false);
+        }, "moved", new { source = src.FullPath, destination = dst.FullPath, zone = sz.Zone.ToString() });
+        return ToolOutcome.Ok(new JsonObject { ["source"] = src.FullPath, ["destination"] = dst.FullPath });
+    }
+
+    internal ToolOutcome ToolRunCommand()
+    {
+        var v = ActionMatrix.Decide(new ActionRequest(GuardAction.RunCommand, new ZoneInfo(Zone.Z0Forbidden, null)), TickMode().Mode);
+        return ToolOutcome.Denied(v.Code);
+    }
+
+    // ------------------------------------------------------------------ 快照
+
+    private string NewSnapshotPath(string leaf)
+    {
+        var day = Now.UtcDateTime.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
+        var dir = Path.Combine(_config.SnapshotRoot, day, NewId("S"));
+        Directory.CreateDirectory(dir);
+        return dir + "\\" + leaf;
+    }
+
+    private void RecordSnapshot(string original, string snap, string kind, long size) =>
+        _db.Exec("INSERT INTO snapshots(id,original_path,snapshot_path,kind,size,created_at) VALUES($i,$o,$s,$k,$z,$a)", null,
+            ("$i", NewId("S")), ("$o", original), ("$s", snap), ("$k", kind), ("$z", size), ("$a", GuardDb.Ts(Now)));
+
+    private void TryMarkDelete(VerifiedHandle h)
+    {
+        try
+        {
+            _svc.Fs.MarkDelete(h);
+        }
+        catch (GuardIoException)
+        {
+            // 尽力而为；残留的临时文件由启动对账清理
+        }
+    }
+}

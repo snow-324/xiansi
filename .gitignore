@@ -1,0 +1,10 @@
+bin/
+obj/
+*.user
+.vs/
+TestResults/
+artifacts/
+coverage/
+*.db
+*.db-wal
+*.db-shm
