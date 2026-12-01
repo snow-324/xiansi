@@ -1,0 +1,330 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Xiansi.Guard.Platform;
+using Xiansi.Guard.Policy;
+using Xiansi.Guard.Storage;
+
+namespace Xiansi.Guard.Engine;
+
+/// <summary>越权请求卡片里记下的目标快照：执行前必须与之一致，否则作废。</summary>
+public sealed record TargetSnap
+{
+    public required string Arg { get; init; }
+    public required string Path { get; init; }
+    public required bool Existed { get; init; }
+    public bool IsDir { get; init; }
+    public string FileId { get; init; } = "";
+    public long Size { get; init; }
+    public long LastWrite { get; init; }
+    public string Hash { get; init; } = "";
+    /// <summary>目标不存在时（新建、移动目的地）：父目录的文件 ID。</summary>
+    public string ParentFileId { get; init; } = "";
+    public string Zone { get; init; } = "";
+}
+
+/// <summary>动作超出分区权限：由流水线抛出，调用入口据此生成越权请求卡片（不执行任何 IO）。</summary>
+internal sealed class EscalationRequired(string code, IReadOnlyList<TargetSnap> targets) : Exception(code)
+{
+    public string Code { get; } = code;
+    public IReadOnlyList<TargetSnap> Targets { get; } = targets;
+}
+
+/// <summary>已获批准的越权动作执行前，发现目标变了。</summary>
+internal sealed class EscalationTargetChanged(string why) : Exception(why)
+{
+    public string Why { get; } = why;
+}
+
+public sealed partial class GuardEngine
+{
+    /// <summary>正在执行一张已获批准的越权卡片时，这里是卡片记下的目标快照（只在串行门内设置）。</summary>
+    private Dictionary<string, TargetSnap>? _approvedTargets;
+
+    private bool InApprovedRun => _approvedTargets != null;
+
+    /// <summary>
+    /// 越权判定（流水线第 3 步的后半）：矩阵给出 Escalate 时，正常调用抛出 <see cref="EscalationRequired"/>；
+    /// 执行已获批准的卡片时把分区判定换成「已获批准」，但目标必须与卡片记下的一致。
+    /// </summary>
+    private Verdict Escalation(Verdict v, GuardAction action, params (string Arg, ResolvedPath Rp, ZoneInfo Zone)[] targets)
+    {
+        if (InApprovedRun)
+        {
+            foreach (var t in targets)
+            {
+                VerifyApproved(t.Rp);
+            }
+
+            if (v.Kind == VerdictKind.Escalate)
+            {
+                return new Verdict(action == GuardAction.WriteFile ? VerdictKind.AllowWithSnapshot : VerdictKind.Allow, "approved");
+            }
+
+            return v;
+        }
+
+        if (v.Kind == VerdictKind.Escalate && action != GuardAction.RequestDelete)
+        {
+            throw new EscalationRequired(v.Code, [.. targets.Select(t => Snap(t.Arg, t.Rp, t.Zone))]);
+        }
+
+        return v;
+    }
+
+    private TargetSnap Snap(string arg, ResolvedPath rp, ZoneInfo zone)
+    {
+        if (!rp.Exists)
+        {
+            var parent = _svc.Fs.Probe(rp.Path.Prefix(rp.Path.Segments.Count - 1));
+            return new TargetSnap { Arg = arg, Path = rp.FullPath, Existed = false, ParentFileId = parent.FileId, Zone = zone.Zone.ToString() };
+        }
+
+        var info = rp.Info!;
+        var hash = "";
+        if (!info.IsDirectory)
+        {
+            try
+            {
+                using var h = _svc.Fs.OpenVerified(rp.FullPath, info.FileId, HandleAccess.ReadShared);
+                hash = _svc.Fs.HashContent(h);
+            }
+            catch (GuardIoException)
+            {
+                hash = "unavailable";
+            }
+        }
+
+        return new TargetSnap
+        {
+            Arg = arg,
+            Path = rp.FullPath,
+            Existed = true,
+            IsDir = info.IsDirectory,
+            FileId = info.FileId,
+            Size = info.IsDirectory ? 0 : info.Size,
+            LastWrite = info.IsDirectory ? 0 : info.LastWriteUtcTicks,
+            Hash = hash,
+            Zone = zone.Zone.ToString(),
+        };
+    }
+
+    /// <summary>目标是否仍是批准时的那一个（文件：身份 + 大小 + 修改时间 + 内容；目录：身份；不存在的目标：仍不存在且父目录没换）。</summary>
+    private void VerifyApproved(ResolvedPath rp)
+    {
+        if (!_approvedTargets!.TryGetValue(rp.FullPath, out var s))
+        {
+            throw new EscalationTargetChanged("path_not_in_approval");
+        }
+
+        if (s.Existed != rp.Exists)
+        {
+            throw new EscalationTargetChanged("existence_changed");
+        }
+
+        if (!s.Existed)
+        {
+            var parent = _svc.Fs.Probe(rp.Path.Prefix(rp.Path.Segments.Count - 1));
+            if (parent.FileId != s.ParentFileId)
+            {
+                throw new EscalationTargetChanged("parent_changed");
+            }
+
+            return;
+        }
+
+        var now = Snap(s.Arg, rp, new ZoneInfo(Zone.Z0Forbidden, null));
+        if (now.Hash == "unavailable")
+        {
+            // 文件正被别的程序独占：核对不了，不算目标变了，按可重试的失败处理（卡片回到待批准）
+            throw new GuardIoException(IoCodes.InUse);
+        }
+
+        if (now.FileId != s.FileId || now.IsDir != s.IsDir || now.Size != s.Size || now.LastWrite != s.LastWrite || now.Hash != s.Hash)
+        {
+            throw new EscalationTargetChanged("target_changed");
+        }
+    }
+
+    // ------------------------------------------------------------------ 生成卡片
+
+    private ToolOutcome CreateEscalationCard(ToolDef def, IReadOnlyDictionary<string, JsonElement>? args, CallerContext ctx, EscalationRequired er)
+    {
+        // 和删除申请共用「1 小时内的卡片申请」熔断
+        var hourAgo = GuardDb.Ts(Now - TimeSpan.FromHours(1));
+        var count = Convert.ToInt32(_db.Scalar("SELECT COUNT(*) FROM delete_requests WHERE at > $a", null, ("$a", hourAgo)), CultureInfo.InvariantCulture);
+        if (QuotaPolicy.CheckDelete(count, _settings.Limits) == QuotaOutcome.TripDeleteFlood)
+        {
+            Trip(BreakerDeleteFlood, $"{count + 1} card requests within 1h");
+            return ToolOutcome.Denied("breaker_tripped", BreakerDeleteFlood);
+        }
+
+        _db.Exec("INSERT INTO delete_requests(at) VALUES($a)", null, ("$a", GuardDb.Ts(Now)));
+
+        // 卡片里存规范化后的路径
+        var stored = new Dictionary<string, JsonElement>(args ?? new Dictionary<string, JsonElement>(), StringComparer.Ordinal);
+        foreach (var t in er.Targets)
+        {
+            stored[t.Arg] = JsonSerializer.SerializeToElement(t.Path);
+        }
+
+        var primary = er.Targets[0];
+        var reason = stored.TryGetValue("reason", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString()! : "（未说明理由）";
+        var payload = JsonSerializer.Serialize(new { tool = def.Name, args = stored, targets = er.Targets, session = ctx.SessionId, pid = ctx.Pid });
+        var card = new CardRow
+        {
+            Id = NewId("E"),
+            Kind = CardKind.Escalation,
+            State = CardState.Pending,
+            Action = CardAction.None,
+            BatchId = BatchFor(ctx.SessionId),
+            OriginalPath = primary.Path,
+            CurrentPath = primary.Path,
+            Location = CardLocation.InPlace,
+            IsDir = primary.IsDir,
+            Reason = reason,
+            Zone = Enum.Parse<Zone>(primary.Zone),
+            Ext = primary.IsDir ? "" : Path.GetExtension(primary.Path).ToLowerInvariant(),
+            Fp = new Fingerprint(0, primary.FileId, primary.Size, primary.LastWrite, primary.Hash),
+            CreatedAt = Now,
+            Note = er.Code,
+            Origin = "escalation:" + def.Name,
+            Payload = payload,
+        };
+        using (var tx = _db.Begin())
+        {
+            InsertCardRow(tx, card);
+            _audit.Append(tx, "escalation_requested", "brain:" + ctx.Pid, new { card_id = card.Id, tool = def.Name, code = er.Code, targets = er.Targets.Select(t => t.Path), reason });
+            tx.Commit();
+        }
+
+        _audit.FlushAnchor();
+        return ToolOutcome.Ok(new JsonObject
+        {
+            ["status"] = "pending_approval",
+            ["kind"] = "escalation",
+            ["card_id"] = card.Id,
+            ["batch_id"] = card.BatchId,
+            ["code"] = er.Code,
+            ["paths"] = new JsonArray([.. er.Targets.Select(t => (JsonNode)t.Path)]),
+        });
+    }
+
+    // ------------------------------------------------------------------ 执行（只经审批管道）
+
+    private ToolOutcome ExecuteEscalation(CardRow card, CardEvent ev, string actor)
+    {
+        var step = CardMachine.Next(card.State, card.Location, card.Action, ev, card.IsDir, CardKind.Escalation);
+        if (step == null)
+        {
+            return ToolOutcome.Denied("invalid_transition", $"{card.State} + {ev}");
+        }
+
+        if (step.State != CardState.Executing)
+        {
+            var done = card with { State = step.State, Action = step.Action };
+            using var tx = _db.Begin();
+            UpdateCard(tx, done);
+            Decide(tx, done, ev.ToString(), actor, step.State.ToString());
+            _audit.Append(tx, "escalation_" + ev.ToString().ToLowerInvariant(), actor, new { card_id = card.Id, state = step.State.ToString() });
+            tx.Commit();
+            _audit.FlushAnchor();
+            var b = done.ToJson();
+            b["status"] = done.State.ToString();
+            return ToolOutcome.Ok(b);
+        }
+
+        // 紧急停止、完整性锁定时不执行（卡片保持待批准）
+        if (ModeMachine.BlockReason(TickMode()) is { } block)
+        {
+            return ToolOutcome.Denied(block);
+        }
+
+        using var doc = JsonDocument.Parse(card.Payload!);
+        var p = doc.RootElement;
+        var def = GuardTools.Find(p.GetProperty("tool").GetString()!)!;
+        var args = p.GetProperty("args").EnumerateObject().ToDictionary(x => x.Name, x => x.Value.Clone(), StringComparer.Ordinal);
+        var targets = JsonSerializer.Deserialize<List<TargetSnap>>(p.GetProperty("targets").GetRawText())!;
+        var ctx = new CallerContext("approval", p.GetProperty("session").GetString()!, p.GetProperty("pid").GetInt32());
+
+        var executing = card with { State = CardState.Executing, Action = step.Action };
+        using (var tx = _db.Begin())
+        {
+            UpdateCard(tx, executing);
+            Decide(tx, executing, ev.ToString(), actor, "executing");
+            tx.Commit();
+        }
+
+        ToolOutcome outcome;
+        string? changed = null;
+        _approvedTargets = targets.ToDictionary(t => t.Path, StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            // 重新走一遍完整流水线：参数校验 → 规范化与链接检查 → 分区（换成「已获批准」）→ 目标核对 → 执行 → 核验 → 审计
+            outcome = def.Schema.Validate(args) is { } err ? ToolOutcome.Denied("invalid_args", err) : def.Handler(this, new ToolArgs(args), ctx);
+        }
+        catch (EscalationTargetChanged ex)
+        {
+            changed = ex.Why;
+            outcome = ToolOutcome.Denied("escalation_target_changed", ex.Why);
+        }
+        catch (GuardIoException ex)
+        {
+            outcome = ToolOutcome.Denied(ex.Code);
+        }
+        finally
+        {
+            _approvedTargets = null;
+        }
+
+        var evDone = outcome.IsError
+            ? (changed != null || IsTargetChange(outcome.Code) ? CardEvent.Mismatch : CardEvent.Failed)
+            : CardEvent.Succeeded;
+        var next = CardMachine.Next(CardState.Executing, executing.Location, executing.Action, evDone, executing.IsDir, CardKind.Escalation)!;
+        var final = executing with
+        {
+            State = next.State,
+            Action = CardAction.None,
+            LastError = outcome.IsError ? outcome.Code + (changed != null ? ":" + changed : "") : null,
+            Result = outcome.Body.ToJsonString(),
+        };
+        using (var tx = _db.Begin())
+        {
+            UpdateCard(tx, final);
+            Decide(tx, final, "executed", actor, final.State.ToString());
+            _audit.Append(tx, "escalation_" + final.State.ToString().ToLowerInvariant(), actor, new { card_id = card.Id, tool = def.Name, code = outcome.Code });
+            tx.Commit();
+        }
+
+        _audit.FlushAnchor();
+        var body = final.ToJson();
+        body["status"] = final.State.ToString();
+        body["result"] = outcome.Body.DeepClone();
+        return new ToolOutcome(outcome.IsError, body);
+    }
+
+    /// <summary>执行时的拒绝代码意味着「目标变了」（链接、硬链接、路径写法、换成了自身文件等）：作废而不是回到待批准。</summary>
+    private static bool IsTargetChange(string code) =>
+        code.StartsWith("path_", StringComparison.Ordinal)
+        || code is ActionMatrix.SelfDenied or ActionMatrix.ZoneRootDenied or IoCodes.Exists or IoCodes.NotFound
+            or "escalation_target_changed" or "not_a_directory" or "is_a_directory";
+
+    // ------------------------------------------------------------------ 大脑一侧：只读查询
+
+    internal ToolOutcome ToolCardStatus(ToolArgs a)
+    {
+        var card = LoadCard(a.Str("card_id"));
+        if (card == null)
+        {
+            return ToolOutcome.Denied("card_not_found");
+        }
+
+        var body = card.ToJson();
+        if (card.Result != null)
+        {
+            body["result"] = JsonNode.Parse(card.Result);
+        }
+
+        return ToolOutcome.Ok(body);
+    }
+}

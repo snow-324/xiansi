@@ -95,6 +95,11 @@ public sealed partial class GuardEngine
         {
             return def.Handler(this, new ToolArgs(args), ctx);
         }
+        catch (EscalationRequired er)
+        {
+            // 超出分区权限：不直接拒绝，出越权请求卡片（不阻塞）
+            return CreateEscalationCard(def, args, ctx, er);
+        }
         catch (GuardIoException ex)
         {
             return ToolOutcome.Denied(ex.Code);
@@ -146,7 +151,7 @@ public sealed partial class GuardEngine
     // ------------------------------------------------------------------ 路径与分区
 
     /// <summary>流水线第 2、3 步：规范化路径 → 分区 → 动作矩阵。</summary>
-    private ToolOutcome? Gate(string raw, bool allowMissing, GuardAction action, out ResolvedPath rp, out ZoneInfo zone, out Verdict verdict)
+    private ToolOutcome? Gate(string raw, bool allowMissing, GuardAction action, out ResolvedPath rp, out ZoneInfo zone, out Verdict verdict, string arg = "path")
     {
         rp = null!;
         zone = null!;
@@ -160,7 +165,14 @@ public sealed partial class GuardEngine
         rp = resolved!;
         zone = _zones.Classify(rp.FullPath);
         verdict = ActionMatrix.Decide(new ActionRequest(action, zone), TickMode().Mode);
-        return verdict.Kind == VerdictKind.Deny ? ToolOutcome.Denied(verdict.Code) : null;
+        if (verdict.Kind == VerdictKind.Deny)
+        {
+            return ToolOutcome.Denied(verdict.Code);
+        }
+
+        // 越权：正常调用 → 抛出以生成越权卡片；执行已批准的卡片 → 核对目标后放行
+        verdict = Escalation(verdict, action, (arg, rp, zone));
+        return null;
     }
 
     private static JsonObject Describe(ResolvedPath rp, ZoneInfo zone)

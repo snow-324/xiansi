@@ -42,8 +42,8 @@ public sealed partial class GuardEngine
         {
             var child = rp.FullPath.TrimEnd('\\') + "\\" + e.Name;
             var cz = _zones.Classify(child);
-            // 禁区子项与重解析点不暴露名字，只计数
-            if (cz.Zone == Zone.Z0Forbidden || e.IsReparsePoint || PathSyntax.CheckSegment(e.Name) != null)
+            // 禁区子项与重解析点不暴露名字，只计数（已获批准的越权列目录：只隐藏闲思自身文件和重解析点）
+            if ((cz.Zone == Zone.Z0Forbidden && (!InApprovedRun || cz.IsSelf)) || e.IsReparsePoint || PathSyntax.CheckSegment(e.Name) != null)
             {
                 hidden++;
                 continue;
@@ -235,6 +235,8 @@ public sealed partial class GuardEngine
         {
             return ToolOutcome.Denied(v.Code);
         }
+
+        Escalation(v, GuardAction.Move, ("source", src, sz), ("destination", dst, dz));
 
         if (ZoneMap.IsUnder(dst.FullPath, src.FullPath))
         {

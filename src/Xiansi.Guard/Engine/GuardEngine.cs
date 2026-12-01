@@ -89,7 +89,7 @@ public sealed partial class GuardEngine : IDisposable
         _svc = svc;
         _config = config;
         _configHash = configHash;
-        _zones = new ZoneMap(config.ToZoneConfig());
+        _zones = new ZoneMap(RuntimeZones(config, settings));
         _norm = new PathNormalizer(svc.Fs);
         Directory.CreateDirectory(settings.DataDir);
         _db = new GuardDb(Path.Combine(settings.DataDir, "guard.db"));
@@ -166,7 +166,7 @@ public sealed partial class GuardEngine : IDisposable
 
     private void LockIntegrity(string reason)
     {
-        var t = ModeMachine.Apply(LoadMode(null), new ModeCommand(ModeCommandKind.IntegrityFailure, ModeMachine.GuardActor, Reason: reason), Now, _svc.Reviewer.IsConfigured);
+        var t = ModeMachine.Apply(LoadMode(null), new ModeCommand(ModeCommandKind.IntegrityFailure, ModeMachine.GuardActor, Reason: reason), Now);
         using var tx = _db.Begin();
         SaveMode(t.State, tx);
         AddAlert(tx, "integrity", reason);
@@ -190,6 +190,27 @@ public sealed partial class GuardEngine : IDisposable
 
         Directory.CreateDirectory(_config.SnapshotRoot);
         _snapshotVolume = _svc.Fs.Probe(_config.SnapshotRoot).VolumeSerial;
+    }
+
+    /// <summary>
+    /// 运行时的分区：在配置之外，把 Guard 自己的数据目录、配置所在目录、隔离区、快照区和程序目录一律加进「闲思自身文件」（永远拒绝，不出卡片）。
+    /// </summary>
+    private static ZoneConfig RuntimeZones(GuardConfigFile cfg, GuardSettings settings)
+    {
+        var z = cfg.ToZoneConfig();
+        var self = new List<string>(z.SelfPaths);
+        foreach (var p in cfg.QuarantineRoots.Append(cfg.SnapshotRoot)
+                     .Append(settings.DataDir)
+                     .Append(Path.GetDirectoryName(Path.GetFullPath(settings.ConfigPath))!)
+                     .Append(AppContext.BaseDirectory))
+        {
+            if (PathSyntax.TryParse(Path.GetFullPath(p), out var lp) == null)
+            {
+                self.Add(lp!.ToString());
+            }
+        }
+
+        return z with { SelfPaths = self };
     }
 
     internal long AuditFrom() => long.TryParse(_db.GetMeta("audit_rebase_seq"), out var f) ? f : 1;

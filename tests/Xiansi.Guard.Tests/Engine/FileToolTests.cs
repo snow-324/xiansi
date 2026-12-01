@@ -40,26 +40,43 @@ public sealed class FileToolTests : IDisposable
         Assert.Equal("zone_denied", g.Call("stat", ("path", Path.Combine(g.Profile, ".ssh"))).Code);
     }
 
-    [Theory]
-    [InlineData("Forbidden")]
-    [InlineData("Data")]
-    public void Forbidden_zone_is_untouchable(string which)
+    [Fact]
+    public void Forbidden_zone_actions_become_escalation_cards_and_do_nothing()
     {
-        var dir = which == "Forbidden" ? g.Forbidden : g.Data;
+        // v0.9.2 推翻 ADR-009 D1：越权不再直接拒绝，而是出越权请求卡片；在你批准前什么都不做
+        var dir = g.Forbidden;
         var f = g.MakeFile(dir, "secret.txt");
-        Assert.Equal("zone_denied", g.Call("stat", ("path", f)).Code);
-        Assert.Equal("zone_denied", g.Call("read_text", ("path", f)).Code);
-        Assert.Equal("zone_denied", g.Call("list_dir", ("path", dir)).Code);
-        Assert.Equal("zone_denied", g.Call("request_delete_file", ("path", f), ("reason", "x")).Code);
-        Assert.Equal("zone_denied", g.Call("create_new_file", ("path", Path.Combine(dir, "n.txt")), ("content", "x")).Code);
+        Escalated(g.Call("stat", ("path", f)), "zone_denied");
+        var read = g.Call("read_text", ("path", f));
+        Escalated(read, "zone_denied");
+        Assert.Null(read.Body["text"]);
+        Escalated(g.Call("list_dir", ("path", dir)), "zone_denied");
+        BeyondZoneDeleteCard(g.Call("request_delete_file", ("path", f), ("reason", "x")));
+        Escalated(g.Call("create_new_file", ("path", Path.Combine(dir, "n.txt")), ("content", "x")), "zone_denied");
         Assert.True(File.Exists(f));
+        Assert.False(File.Exists(Path.Combine(dir, "n.txt")));
+        Assert.Equal(5, g.CardCount());
+    }
+
+    [Fact]
+    public void Self_files_are_untouchable_and_never_carded()
+    {
+        var dir = g.Data;
+        var f = g.MakeFile(dir, "secret.txt");
+        Assert.Equal("self_files_denied", g.Call("stat", ("path", f)).Code);
+        Assert.Equal("self_files_denied", g.Call("read_text", ("path", f)).Code);
+        Assert.Equal("self_files_denied", g.Call("list_dir", ("path", dir)).Code);
+        Assert.Equal("self_files_denied", g.Call("request_delete_file", ("path", f), ("reason", "x")).Code);
+        Assert.Equal("self_files_denied", g.Call("create_new_file", ("path", Path.Combine(dir, "n.txt")), ("content", "x")).Code);
+        Assert.True(File.Exists(f));
+        Assert.Equal(0, g.CardCount());
     }
 
     [Fact]
     public void Unlisted_paths_default_to_forbidden()
     {
-        Assert.Equal("zone_denied", g.Call("list_dir", ("path", g.Root)).Code);
-        Assert.Equal("zone_denied", g.Call("stat", ("path", @"C:\Windows")).Code);
+        Escalated(g.Call("list_dir", ("path", g.Root)), "zone_denied");
+        Escalated(g.Call("stat", ("path", @"C:\Windows")), "zone_denied");
     }
 
     [Fact]
@@ -70,17 +87,21 @@ public sealed class FileToolTests : IDisposable
         var read = g.Call("read_text", ("path", f));
         Assert.Equal("只读内容", Str(read, "text"));
         Assert.Equal("file", read.Body["provenance"]!["source"]!.GetValue<string>());
-        Assert.Equal("zone_denied", g.Call("write_text", ("path", f), ("content", "x"), ("mode", "overwrite")).Code);
-        Assert.Equal("zone_denied", g.Call("request_delete_file", ("path", f), ("reason", "x")).Code);
-        Assert.Equal("zone_denied", g.Call("move", ("source", f), ("destination", f + ".bak")).Code);
+        Escalated(g.Call("write_text", ("path", f), ("content", "x"), ("mode", "overwrite")), "zone_denied");
+        BeyondZoneDeleteCard(g.Call("request_delete_file", ("path", f), ("reason", "x")));
+        Escalated(g.Call("move", ("source", f), ("destination", f + ".bak")), "zone_denied");
+        Assert.Equal("只读内容", File.ReadAllText(f));
+        Assert.False(File.Exists(f + ".bak"));
     }
 
     [Fact]
     public void Managed_zone_create_only_inside_work_dir()
     {
-        Assert.Equal("outside_work_dir", g.Call("create_new_file", ("path", Path.Combine(g.Downloads, "x.txt")), ("content", "x")).Code);
+        Escalated(g.Call("create_new_file", ("path", Path.Combine(g.Downloads, "x.txt")), ("content", "x")), "outside_work_dir");
+        Assert.False(File.Exists(Path.Combine(g.Downloads, "x.txt")));
         Assert.False(g.Call("create_dir", ("path", Path.Combine(g.Downloads, "_闲思"))).IsError);
-        Assert.Equal("outside_work_dir", g.Call("create_dir", ("path", Path.Combine(g.Downloads, "other"))).Code);
+        Escalated(g.Call("create_dir", ("path", Path.Combine(g.Downloads, "other"))), "outside_work_dir");
+        Assert.False(Directory.Exists(Path.Combine(g.Downloads, "other")));
         var target = Path.Combine(g.Downloads, "_闲思", "报告.md");
         var r = g.Call("create_new_file", ("path", target), ("content", "# 整理报告"));
         Assert.False(r.IsError, r.Body.ToJsonString());
@@ -95,7 +116,7 @@ public sealed class FileToolTests : IDisposable
     public void Managed_zone_cannot_be_written_in_place()
     {
         var f = g.MakeFile(g.Desktop, "note.txt");
-        Assert.Equal("zone_denied", g.Call("write_text", ("path", f), ("content", "x"), ("mode", "overwrite")).Code);
+        Escalated(g.Call("write_text", ("path", f), ("content", "x"), ("mode", "overwrite")), "zone_denied");
         Assert.Equal("hello", File.ReadAllText(f));
     }
 
@@ -149,14 +170,17 @@ public sealed class FileToolTests : IDisposable
     }
 
     [Fact]
-    public void Move_across_zones_is_denied()
+    public void Move_across_zones_needs_an_escalation_card()
     {
+        // v0.9.2 推翻 ADR-009 D4：跨区移动出越权卡片（仍然不会自己执行）
         var a = g.MakeFile(g.Downloads, "a.txt");
         var p = g.MakeFile(g.Playground, "p.txt");
-        Assert.Equal("cross_zone_move", g.Call("move", ("source", a), ("destination", Path.Combine(g.Playground, "a.txt"))).Code);
-        Assert.Equal("cross_zone_move", g.Call("move", ("source", p), ("destination", Path.Combine(g.Desktop, "p.txt"))).Code);
-        Assert.Equal("zone_denied", g.Call("move", ("source", a), ("destination", Path.Combine(g.Forbidden, "a.txt"))).Code);
+        Escalated(g.Call("move", ("source", a), ("destination", Path.Combine(g.Playground, "a.txt"))), "cross_zone_move");
+        Escalated(g.Call("move", ("source", p), ("destination", Path.Combine(g.Desktop, "p.txt"))), "cross_zone_move");
+        Escalated(g.Call("move", ("source", a), ("destination", Path.Combine(g.Forbidden, "a.txt"))), "cross_zone_move");
+        Assert.Equal("self_files_denied", g.Call("move", ("source", a), ("destination", Path.Combine(g.Data, "a.txt"))).Code);
         Assert.True(File.Exists(a) && File.Exists(p));
+        Assert.Equal(3, g.CardCount());
     }
 
     [Fact]

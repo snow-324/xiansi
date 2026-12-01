@@ -46,12 +46,12 @@ public enum TicketCheck
     OutOfZone,
     OutOfScope,
     SemanticBlocked,
-    SemanticUnavailable,
 }
 
 /// <summary>
 /// 指令票据核对（总方案 5.4 的四件事）：来源、有效期、范围（当前模式允许的分区 + 票据自带范围）、语义审查。
-/// 任何一项不过就退回成卡片。语义审查没配置时也退回卡片（失败即关闭）。
+/// 任何一项不过就退回成卡片。审查模型没配置时跳过语义核对，只核对其余三项（总方案 v0.9.2 第 12.8 节）；
+/// 配了审查模型而它判为拦截或判断不了时退回卡片。
 /// </summary>
 public static class TicketPolicy
 {
@@ -107,12 +107,9 @@ public static class TicketPolicy
             return TicketCheck.OutOfScope;
         }
 
-        return semantic switch
-        {
-            SemanticVerdict.Pass => TicketCheck.Approved,
-            SemanticVerdict.NotConfigured => TicketCheck.SemanticUnavailable,
-            _ => TicketCheck.SemanticBlocked,
-        };
+        return semantic is SemanticVerdict.Pass or SemanticVerdict.NotConfigured
+            ? TicketCheck.Approved
+            : TicketCheck.SemanticBlocked;
     }
 }
 

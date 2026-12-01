@@ -147,6 +147,27 @@ public sealed class TempGuard : IDisposable
 
     public static string Str(ToolOutcome o, string key) => o.Body[key]!.GetValue<string>();
 
+    /// <summary>断言这次调用生成了越权请求卡片（没有执行），返回卡片 ID。</summary>
+    public static string Escalated(ToolOutcome o, string code)
+    {
+        Assert.False(o.IsError, o.Body.ToJsonString());
+        Assert.Equal("pending_approval", Str(o, "status"));
+        Assert.Equal("escalation", Str(o, "kind"));
+        Assert.Equal(code, Str(o, "code"));
+        return Str(o, "card_id");
+    }
+
+    /// <summary>断言这次删除申请生成了「越权」删除卡片（文件留在原处）。</summary>
+    public static string BeyondZoneDeleteCard(ToolOutcome o)
+    {
+        Assert.False(o.IsError, o.Body.ToJsonString());
+        Assert.Equal("pending_confirmation", Str(o, "status"));
+        Assert.Contains("beyond_zone", Str(o, "note"));
+        return Str(o, "card_id");
+    }
+
+    public int CardCount() => Cards().Count;
+
     public JsonArray Cards(string? state = null)
     {
         var r = state == null ? Ap("cards.list") : Ap("cards.list", ("state", state));

@@ -115,7 +115,8 @@ public sealed class PropertyTests
                    from root in Gen.Elements(true, false)
                    from inWork in Gen.Elements(true, false)
                    from isWork in Gen.Elements(true, false)
-                   select new ZoneInfo(z, null) { IsRoot = root, InWorkDir = inWork, IsWorkDir = isWork };
+                   from self in Gen.Frequency((1, Gen.Constant(true)), (4, Gen.Constant(false)))
+                   select new ZoneInfo(z, null) { IsRoot = root, InWorkDir = inWork, IsWorkDir = isWork, IsSelf = self && z == Zone.Z0Forbidden };
         var gen = from a in Gen.Elements(Enum.GetValues<GuardAction>())
                   from s in zone
                   from d in zone
@@ -128,7 +129,10 @@ public sealed class PropertyTests
             var z0Safe = t.s.Zone != Zone.Z0Forbidden || !sandbox.IsAllowed && sandbox.Kind != VerdictKind.Card;
             var dstSafe = t.a != GuardAction.Move || t.d.Zone != Zone.Z0Forbidden || !sandbox.IsAllowed;
             var notLooser = !full.IsAllowed || (sandbox.IsAllowed && sandbox.Kind == full.Kind);
-            return z0Safe && dstSafe && notLooser;
+            // 自身文件：永远拒绝，不出卡片（源或移动目的地）
+            var selfInvolved = t.a != GuardAction.RunCommand && (t.s.IsSelf || (t.a == GuardAction.Move && t.d.IsSelf));
+            var selfSafe = !selfInvolved || (sandbox.Kind == VerdictKind.Deny && full.Kind == VerdictKind.Deny);
+            return z0Safe && dstSafe && notLooser && selfSafe;
         }));
     }
 
@@ -173,15 +177,13 @@ public sealed class PropertyTests
     }
 
     [Fact]
-    public void Nobody_but_the_shell_can_reach_full_access_and_never_without_a_reviewer()
+    public void Nobody_but_the_shell_can_reach_full_access()
     {
         var cmd = from k in Gen.Elements(Enum.GetValues<ModeCommandKind>())
                   from actor in Gen.Elements(ModeMachine.ShellActor, "brain", "guard", "")
                   from hours in Gen.Choose(0, 200)
                   select new ModeCommand(k, actor, hours == 0 ? null : TimeSpan.FromHours(hours));
-        var gen = from cmds in Gen.ListOf(cmd, 10)
-                  from reviewer in Gen.Elements(true, false)
-                  select (cmds, reviewer);
+        var gen = Gen.ListOf(cmd, 10).Select(cmds => (cmds, 0));
         var t0 = new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
         Check.One(Cfg, Prop.ForAll(gen.ToArbitrary(), t =>
         {
@@ -189,10 +191,10 @@ public sealed class PropertyTests
             foreach (var c in t.cmds)
             {
                 var before = s.Mode;
-                var r = ModeMachine.Apply(s, c, t0, t.reviewer);
+                var r = ModeMachine.Apply(s, c, t0);
                 s = r.State;
                 if (s.Mode == PermissionMode.FullAccess && before != PermissionMode.FullAccess
-                    && (c.Actor != ModeMachine.ShellActor || !t.reviewer || c.Kind != ModeCommandKind.SetFullAccess))
+                    && (c.Actor != ModeMachine.ShellActor || c.Kind != ModeCommandKind.SetFullAccess))
                 {
                     return false;
                 }
@@ -222,7 +224,8 @@ public sealed class PropertyTests
         {
             var ticket = new InstructionTicket { Id = "T", Source = t.src, IssuedAt = t0, Text = "x", MaxItems = 2, UsedCount = t.used, Revoked = t.revoked };
             var r = TicketPolicy.Check(ticket, @"D:\d\a.zip", t.zone, PermissionMode.Sandbox, t0.AddMinutes(t.ageMin), t.verdict);
-            var mayApprove = t.zone == Zone.Z2Managed && t.verdict == SemanticVerdict.Pass && t.ageMin is >= -1 and <= 120
+            // v0.9.2：没配置审查模型时跳过语义核对；配了而判为拦截或判断不了时永不放行
+            var mayApprove = t.zone == Zone.Z2Managed && t.verdict is SemanticVerdict.Pass or SemanticVerdict.NotConfigured && t.ageMin is >= -1 and <= 120
                 && t.used < 2 && !t.revoked && t.src is TicketSource.Console or TicketSource.OwnerQq;
             return (r == TicketCheck.Approved) == mayApprove;
         }));

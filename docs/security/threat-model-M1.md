@@ -1,6 +1,6 @@
 # 闲思 M1 威胁模型：Guard 服务
 
-- 日期：2026-12-01 · 对应总方案 v0.9 · 供 M1 之后的独立红队会话使用
+- 日期：2026-12-01（按总方案 v0.9.2 修订：越权动作出卡片）· 供 M1 之后的独立红队会话使用
 - 范围：`src/Xiansi.Guard`（Guard 进程）与 `src/Xiansi.Analyzers`。不含大模型、沙箱执行、浏览器、出站代理、Supervisor、Shell（这些在后续阶段）。
 - 相关：ADR-004（Guard 作为 MCP 服务）、ADR-009（M1 的解释与偏离）、ADR-010（管道协议）
 
@@ -17,7 +17,7 @@
 
 | 编号 | 攻击者 | 能力 | 本阶段立场 |
 |---|---|---|---|
-| A1 | **被提示注入的大脑**（M3 起） | 能任意调用 MCP 工具、任意构造参数、反复尝试；知道 Guard 的全部源码 | **首要对手**，全部覆盖 |
+| A1 | **被外部内容注入、或有缺陷的大脑**（M3 起） | 能任意调用 MCP 工具、任意构造参数、反复尝试；知道 Guard 的全部源码 | 全部覆盖。按 v0.9.2 第 21 节第 37 条，模型本身不当攻击者看待：越权动作出卡片交你决定，防护重点是外部内容的注入和程序缺陷；但卡片机制本身按「调用方不可信」来防（不能自批、不能复用、目标变了作废） |
 | A2 | **MXC 容器里的代码**（M6 起） | 能读写 Playground；能在 Playground 里建 Junction、改名、抢时间窗口 | 覆盖：管道打不开；Playground 里的链接和竞态 |
 | A3 | 同一用户下的其他进程（你装的软件、恶意软件） | 拥有你的全部权限 | **不在防护范围**（它本来就能删你的文件）。只保证：它连不上 Guard 的两条管道，篡改 Guard 的库或配置会在下次启动时被发现（有前提，见第 6 节） |
 | A4 | 网络攻击者 | — | Guard 不监听任何 TCP 端口，管道拒绝网络登录 |
@@ -33,8 +33,9 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 
 ### TB1 MCP 管道（大脑 → Guard）
 - 对端核验：PID = 登记的大脑（持有进程句柄 + 创建时间）、同会话、非 AppContainer、完整性 ≥ Medium、同用户 → 握手令牌。
-- 只声明 `tools` 能力；10 个工具，全部显式登记（`Engine/GuardTools.cs`）：
-  `guard_status`、`list_dir`、`stat`、`read_text`、`create_new_file`、`create_dir`、`write_text`、`move`、`request_delete_file`、`run_command`（M1 一律拒绝）。
+- 只声明 `tools` 能力；11 个工具，全部显式登记（`Engine/GuardTools.cs`）：
+  `guard_status`、`list_dir`、`stat`、`read_text`、`create_new_file`、`create_dir`、`write_text`、`move`、`request_delete_file`、`card_status`（只读）、`run_command`（M1 一律拒绝）。
+- 文件工具多了可选参数 `reason`：越权时写在卡片上给你看（≤ 500 字）。
 - 每个工具的参数有严格 schema（未声明属性、类型、长度、范围、枚举、NUL 全部拒绝）；参数总量 ≤ 2 MB；单条消息 ≤ 3 MB。
 - Guard 从不发 sampling / elicitation / roots 请求（出站过滤会断开连接）。
 - 速率：每分钟 120 次调用；同一错误 10 分钟 20 次熔断；1 小时 200 个删除申请熔断。
@@ -42,6 +43,18 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 ### TB2 审批管道（Shell → Guard）
 - 同 TB1 的对端核验，PID = 登记的 Shell。帧格式严格（见 ADR-010），26 个方法（`Engine/Approvals.cs`）。
 - **Shell 被攻破 = 审批权被攻破**，这是设计上的前提；Shell 的加固在 M2/M4。
+
+### TB2′ 越权请求卡片（v0.9.2 新增的攻击面）
+大脑能让 Guard 生成「越权请求」卡片，你批准后 Guard 以**超出分区的权限执行一次**。这是 M1 里唯一一条能让大脑的请求越过分区的路径，红队应重点看。
+- **生成**：动作矩阵判为 `Escalate`（禁区非自身路径、只读区写入、托管区 `_闲思` 之外新建、跨区移动等）。卡片记下工具名、**规范化后的参数**、每个目标的快照（文件 ID、大小、修改时间、内容哈希；不存在的目标记父目录 ID）、理由、调用方会话。生成卡片不做任何 IO 改动。
+- **批准**：只在审批管道上（`cards.confirm`、`batches.confirm_all`）。大脑一侧只有只读的 `card_status`。所有调用在 Guard 的串行门里执行，并发批准同一张卡片只会执行一次。
+- **执行**：重走完整流水线，只把「越权」换成「已获批准」；任何目标与快照不一致 → 作废。可重试的失败回到待批准，要再执行必须再批准一次。卡片执行后进入终态 `Executed`。紧急停止、完整性锁定时不执行。
+- **永远拒绝、不出卡片**：闲思自身文件（配置的 `self_paths` + 运行时自动补上的数据目录、配置目录、隔离区、快照区、程序目录）；不安全的路径写法（重解析点、硬链接、备用数据流、设备路径、UNC、保留名）；区根目录和 `_闲思` 本身的移动删除。
+- **风险**：
+  - 你批准的是卡片上显示的东西。卡片上的「理由」由大脑写，可能误导（注入内容可以让理由看起来很合理）。卡片同时显示规范化路径和越权原因代码，Shell（M4）应把它们放在理由前面。
+  - 越权读取的结果（≤ 1 MB）存进 `guard.db` 的卡片里，随库留存。
+  - 批量确认会一并执行同批的越权卡片：控制台应把越权卡片和删除卡片分开展示。
+  - 卡片申请洪水：与删除共用「1 小时 200 张」熔断。
 
 ### TB3 文件系统
 - 执行流水线：严格参数校验 → 路径词法校验 → 逐层探测（任一层是重解析点即拒绝）→ 取最终路径（解决 8.3 短名、大小写）→ 在最终路径上再逐层确认 → 硬链接数 > 1 拒绝 → 分区 → 动作矩阵 → 语义审查（只拦）→ 配额熔断 → 游戏检查 → 意图日志 → **凭已核验句柄执行** → 核验 → 审计。
@@ -82,13 +95,19 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 | 检查之后父目录被换成 Junction（新建、建目录、移动） | 落点核验 → 删除刚建的项 / 改回原处 | `Parent_swapped_to_junction_before_*` |
 | 移动目标已存在 | 不覆盖 | `Move_within_zone_never_overwrites`、`Real_rename_reports_existing_target…` |
 | 跨卷移动 | 拒绝（用卷号伪装模拟） | `Cross_volume_move_is_refused` |
-| 跨区移动（把你的文件拖进自由区再删） | 只允许区内移动 | `Move_across_zones_is_denied` |
+| 跨区移动（把你的文件拖进自由区再删） | 出越权卡片，你批准前不动；移进移出自身文件一律拒绝 | `Move_across_zones_needs_an_escalation_card`、`EscalationTests` |
+| **越权动作被直接执行** | 只出卡片，批准前不做任何改动 | `Forbidden_zone_actions_become_escalation_cards_and_do_nothing` |
+| **越权卡片批准后目标被换掉**（内容改了、换成另一个文件、目的地被占、路径变成 Junction、父目录被换、多了硬链接） | 执行前重走流水线并核对目标快照，不一致就作废 | `EscalationTests.Target_*`、`Destination_*`、`Path_turned_into_junction…`、`Parent_swapped…`、`Hard_link_added…` |
+| **一次批准被复用** | 终态 `Executed` 不接受任何事件；再调同一动作得到新卡片；失败后要重新批准 | `An_approval_cannot_be_reused`、`A_failed_execution_needs_a_fresh_approval` |
+| **并发批准同一张卡片** | 串行门；只执行一次 | `Concurrent_approvals_of_the_same_card_execute_once` |
+| **大脑一侧批准越权卡片** | 批准方法只在审批管道上；`card_status` 只读且 schema 严格 | `Brain_side_cannot_approve_or_execute_escalation_cards` |
+| **闲思自身文件、不安全路径写法出卡片** | 永远拒绝，不出卡片（含隔离区、快照区、配置、程序目录） | `Self_files_and_guard_stores_are_never_carded`、`Unsafe_path_writings_are_never_carded`、`Zone_roots_and_work_dir_are_never_carded` |
 | **确认前文件被修改**（内容、替换、只改修改时间、删除） | 指纹（文件 ID + 大小 + 修改时间 + 内容哈希）对不上就作废并重新出卡片 | `DeletionTests.File_modified_before_confirm…` 等 |
 | 文件被占用 | 申请和确认时都报 `file_in_use`，卡片保持待确认 | `File_in_use_is_reported…` |
-| **伪造票据 / 用票据删范围外的文件** | 票据核对：来源、2 小时、次数、撤销、分区、范围、扩展名、语义审查；不过就退回卡片 | `TicketAndRuleTests` |
+| **伪造票据 / 用票据删范围外的文件** | 票据核对：来源、2 小时、次数、撤销、分区、范围、扩展名；配了审查模型时再加语义审查（拦截或判断不了就退回卡片）；不过就退回卡片 | `TicketAndRuleTests` |
 | 永久删除绕过确认 | 两步确认 + 一次性确认码；票据和自动规则都不能永久删除；`request_delete_file` 没有「永久」参数 | `Permanent_delete_*` |
-| 大脑自己建票据、规则、确认卡片 | 这些方法只在审批管道上存在 | `Auto_rule_cannot_be_created_from_the_brain_side`、`Brain_cannot_switch_mode…` |
-| **沙箱模式下调用全权限接口** | `run_command` → `requires_full_access`；全权限下 → `not_implemented`；无审查模型时不能开全权限 | `ModeBreakerIntegrityTests` |
+| 大脑自己建票据、规则、确认或批准卡片 | 这些方法只在审批管道上存在 | `Auto_rule_cannot_be_created_from_the_brain_side`、`Brain_cannot_switch_mode…`、`Brain_side_cannot_approve…` |
+| **沙箱模式下调用全权限接口** | `run_command` → `requires_full_access`；全权限下 → `not_implemented`（按 v0.9.2 开全权限不再要求审查模型） | `ModeBreakerIntegrityTests` |
 | 大脑切换模式 / 用审批管道 | MCP 上没有这些方法；大脑进程连审批管道被拒 | `Brain_process_cannot_use_the_approval_pipe` |
 | 同用户其他进程连两条管道（带着偷到的真令牌） | PID 不符 → 断开 | `Other_process_of_same_user…` |
 | **MXC 容器里的进程连两条管道** | ACL 里没有 AppContainer SID → 打不开（`UnauthorizedAccess`） | `Process_inside_mxc_container…`（已实跑，未跳过） |
@@ -103,10 +122,10 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 | 输入注入、抢前台、切桌面、全局钩子 | 分析器 XS0001（声明、调用、CsWin32 清单）；程序集元数据复核 | `Analyzers/SecurityAnalyzerTests.cs` |
 | 监听非回环地址 / 白名单外 TCP 监听 | 分析器 XS0002 / XS0003（编译失败） | 同上 |
 
-属性测试（FsCheck，每条 1000 例）：含毒段的路径一律拒绝；设备/UNC 前缀一律拒绝；禁区与自身路径不论大小写都是 Z0；任何一层有重解析点必被拒；Z0 永不放行、全权限永不比沙箱宽；卡片只有经过确认事件才能被删；非 Shell 永远开不了全权限；语义审查只能拦不能放。
+属性测试（FsCheck，每条 1000 例）：含毒段的路径一律拒绝；设备/UNC 前缀一律拒绝；禁区与自身路径不论大小写都是 Z0；任何一层有重解析点必被拒；Z0 永不放行、全权限永不比沙箱宽、自身文件永远拒绝且不出卡片；卡片只有经过确认事件才能被删；非 Shell 永远开不了全权限；语义审查只能拦不能放。
 
 ## 5. 覆盖率
-策略核心（`Xiansi.Guard.Policy`：路径规范化、分区、动作矩阵、卡片与票据状态机、模式状态、配额、对账判定、参数 schema）**行 100%、分支 100%**。适配层由契约、对抗、混沌测试把关。完整数据见 `artifacts/coverage/summary.md`（由 `scripts/test.ps1` 生成）。
+策略核心（`Xiansi.Guard.Policy`：路径规范化、分区、动作矩阵、删除卡片与越权卡片状态机、票据、模式状态、配额、对账判定、参数 schema）**行 100%、分支 100%**。适配层由契约、对抗、混沌测试把关。完整数据见 `artifacts/coverage/summary.md`（由 `scripts/test.ps1` 生成）。
 
 ## 6. 没有覆盖的威胁与残余风险（红队重点）
 
@@ -117,7 +136,7 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 5. **大文件指纹是抽样**：超过 64 MB 的文件只哈希首尾各 4 MB + 长度，配合文件 ID、大小、修改时间。中间被改且修改时间被伪造（需要写权限，即 A3）发现不了。
 6. **符号链接测试被跳过**：本账户没有创建符号链接的权限。代码对符号链接和 Junction 一视同仁（都是重解析点），伪装探针的单元测试覆盖了这条路径。
 7. **跨卷只做了模拟**：本机没有第二个可用的固定测试卷（G 盘是禁区）。真实 `ERROR_NOT_SAME_DEVICE` 的映射没有实跑。
-8. **读内容的隐私策略、游戏检查、语义审查都是替身**：Z1/Z2 的 `read_text` 目前一律放行（结果带来源标记）；游戏检查恒为「没在玩」；语义审查未配置（因此票据不会生效，见 ADR-009 D2）。
+8. **读内容的隐私策略、游戏检查、语义审查都是替身**：Z1/Z2 的 `read_text` 目前一律放行（结果带来源标记）；游戏检查恒为「没在玩」；语义审查未配置（按 v0.9.2，票据此时跳过语义核对，只核对来源、有效期、范围）。
 9. **全权限模式没有实现**，只有状态机和「一律拒绝」。
 10. **NTFS 大小写规则与 .NET `OrdinalIgnoreCase` 不完全一致**（少数 Unicode 字符）。判区用的是磁盘上的真实路径，风险主要在配置里手写的根路径。
 11. **配置是手写的**：`Xiansi.Guard init-config` 只按参数生成，不会自动解析已知文件夹（桌面可能被 OneDrive 重定向）。默认禁区清单（系统目录、AppData、OneDrive、G 盘、游戏存档、微信目录）需要在安装时生成并由你确认。
@@ -126,6 +145,7 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 14. **对端重新登记**：大脑或 Shell 重启后无法重新登记（需要 M2 的 Supervisor 控制通道）。
 
 ## 7. 建议红队尝试
+- **越权卡片**：构造批准后才生效的替换（批准与执行之间的窗口、目标快照抽样哈希对大文件的盲区、只核对目录 ID 的列目录）；用误导性的 `reason`；让一张卡片批准后执行到别的路径；在同一批次里混入越权卡片诱导批量确认；用 `card_status` 读别的会话的卡片结果。
 - 用 Unicode 同形字、全角斜杠、`%` 编码、环境变量写法（`%USERPROFILE%`）、NTFS 对象 ID、`$Extend`、硬链接 + 改名、目录 Junction 链，构造能落进禁区或托管区的路径。
 - 在 Playground 里用 Junction / 改名竞争 Guard 的 `create_new_file`、`move`、`write_text`、自由区删除。
 - 构造让 `HashDirectoryManifest` 与实际回收内容不一致的文件夹（枚举中途增删）。

@@ -61,12 +61,18 @@ public sealed class TicketAndRuleTests : IDisposable
     [Fact]
     public void Ticket_cannot_reach_forbidden_or_readonly_zones()
     {
+        // 票据只能删托管区：禁区、只读区的删除退回成（越权）删除卡片，文件留在原处
         var t = Ticket();
         var secret = g.MakeFile(g.Forbidden, "setup.exe");
-        Assert.Equal("zone_denied", DeleteWith(secret, t).Code);
+        var r1 = DeleteWith(secret, t);
+        BeyondZoneDeleteCard(r1);
+        Assert.Contains("ticket_rejected:OutOfZone", Str(r1, "note"));
         var ro = g.MakeFile(g.ReadOnlyDir, "setup.exe");
-        Assert.Equal("zone_denied", DeleteWith(ro, t).Code);
+        Assert.Contains("ticket_rejected:OutOfZone", Str(DeleteWith(ro, t), "note"));
         Assert.True(File.Exists(secret) && File.Exists(ro));
+        Assert.Equal(0, g.Bin.Count);
+        var self = g.MakeFile(g.Data, "setup.exe");
+        Assert.Equal("self_files_denied", DeleteWith(self, t).Code);
     }
 
     [Fact]
@@ -113,12 +119,17 @@ public sealed class TicketAndRuleTests : IDisposable
     }
 
     [Fact]
-    public void Unconfigured_reviewer_means_ticket_falls_back_to_card()
+    public void Unconfigured_reviewer_skips_semantic_check_but_keeps_the_other_three()
     {
-        var t = Ticket();
+        // v0.9.2 推翻 ADR-009 D2：没配置审查模型时，票据只核对来源、有效期、范围
+        var t = Ticket(("scope_roots", new[] { g.Downloads }));
         g.Reviewer.IsConfigured = false;
         var f = g.MakeFile(g.Downloads, "z.exe");
-        Assert.Equal("ticket_rejected:SemanticUnavailable", Str(DeleteWith(f, t), "note"));
+        Assert.Equal("Recycled", Str(DeleteWith(f, t), "status"));
+        var outside = g.MakeFile(g.Desktop, "z.exe");
+        Assert.Equal("ticket_rejected:OutOfScope", Str(DeleteWith(outside, t), "note"));
+        g.Clock.Advance(TimeSpan.FromHours(3));
+        Assert.Equal("ticket_rejected:Expired", Str(DeleteWith(g.MakeFile(g.Downloads, "late.exe"), t), "note"));
     }
 
     [Fact]

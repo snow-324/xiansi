@@ -253,7 +253,7 @@ public sealed partial class GuardEngine
     private ToolOutcome ApMode(ModeCommand cmd)
     {
         var before = LoadMode(null);
-        var t = ModeMachine.Apply(before, cmd, Now, _svc.Reviewer.IsConfigured);
+        var t = ModeMachine.Apply(before, cmd, Now);
         if (!t.Ok)
         {
             return ToolOutcome.Denied(t.Code);
@@ -301,7 +301,7 @@ public sealed partial class GuardEngine
     private ToolOutcome ApIntegrityAccept()
     {
         var (cfg, hash) = GuardConfigFile.Load(_settings.ConfigPath);
-        var t = ModeMachine.Apply(LoadMode(null), new ModeCommand(ModeCommandKind.IntegrityAccepted, ShellActor), Now, _svc.Reviewer.IsConfigured);
+        var t = ModeMachine.Apply(LoadMode(null), new ModeCommand(ModeCommandKind.IntegrityAccepted, ShellActor), Now);
         if (!t.Ok)
         {
             return ToolOutcome.Denied(t.Code);
@@ -322,7 +322,7 @@ public sealed partial class GuardEngine
         _audit.FlushAnchor();
         _config = cfg;
         _configHash = hash;
-        _zones = new ZoneMap(cfg.ToZoneConfig());
+        _zones = new ZoneMap(RuntimeZones(cfg, _settings));
         return ApModeGet();
     }
 

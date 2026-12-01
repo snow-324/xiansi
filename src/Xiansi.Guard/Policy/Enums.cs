@@ -43,4 +43,6 @@ public enum VerdictKind
     AllowWithSnapshot = 2,
     /// <summary>不直接执行，生成待确认卡片（托管区删除）。</summary>
     Card = 3,
+    /// <summary>超出分区权限：不直接拒绝，出「越权请求」卡片，你批准后只执行这一次。</summary>
+    Escalate = 4,
 }

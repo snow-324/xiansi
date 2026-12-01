@@ -7,8 +7,8 @@ public sealed class ModeMachineTests
 {
     private static readonly DateTimeOffset T0 = new(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
 
-    private static ModeTransition A(ModeState s, ModeCommandKind k, string actor = ModeMachine.ShellActor, TimeSpan? d = null, bool reviewer = true) =>
-        ModeMachine.Apply(s, new ModeCommand(k, actor, d, "why"), T0, reviewer);
+    private static ModeTransition A(ModeState s, ModeCommandKind k, string actor = ModeMachine.ShellActor, TimeSpan? d = null) =>
+        ModeMachine.Apply(s, new ModeCommand(k, actor, d, "why"), T0);
 
     [Fact]
     public void Default_is_sandbox()
@@ -47,7 +47,8 @@ public sealed class ModeMachineTests
     public void Full_access_preconditions()
     {
         var s = ModeState.Initial(T0);
-        Assert.Equal(ModeMachine.ReviewerMissing, A(s, ModeCommandKind.SetFullAccess, reviewer: false).Code);
+        // v0.9.2：开全权限不再要求先配置审查模型
+        Assert.True(A(s, ModeCommandKind.SetFullAccess).Ok);
         Assert.Equal(ModeMachine.Locked, A(s with { IntegrityLocked = true }, ModeCommandKind.SetFullAccess).Code);
         Assert.Equal(ModeMachine.Stopped, A(s with { EmergencyStopped = true }, ModeCommandKind.SetFullAccess).Code);
         Assert.Equal(ModeMachine.BadDuration, A(s, ModeCommandKind.SetFullAccess, d: TimeSpan.FromMinutes(30)).Code);
@@ -161,6 +162,58 @@ public sealed class CardMachineTests
     public void Non_terminal(CardState s) => Assert.False(CardMachine.IsTerminal(s));
 }
 
+public sealed class EscalationCardMachineTests
+{
+    private static CardStep? N(CardState s, CardEvent e, CardAction a = CardAction.None) =>
+        CardMachine.Next(s, CardLocation.InPlace, a, e, isDirectory: false, CardKind.Escalation);
+
+    [Fact]
+    public void Pending_escalation()
+    {
+        Assert.Equal(new CardStep(CardState.Executing, CardAction.RunEscalated), N(CardState.Pending, CardEvent.Confirm));
+        Assert.Equal(CardState.Rejected, N(CardState.Pending, CardEvent.Reject)!.State);
+        Assert.Equal(CardState.Voided, N(CardState.Pending, CardEvent.Mismatch)!.State);
+        // 越权卡片没有永久删除、没有恢复
+        Assert.Null(N(CardState.Pending, CardEvent.RequestPermanent));
+        Assert.Null(N(CardState.Pending, CardEvent.Restore));
+        Assert.Null(N(CardState.Pending, CardEvent.Succeeded));
+    }
+
+    [Fact]
+    public void Executing_escalation()
+    {
+        Assert.Equal(CardState.Executed, N(CardState.Executing, CardEvent.Succeeded, CardAction.RunEscalated)!.State);
+        Assert.Equal(CardState.Pending, N(CardState.Executing, CardEvent.Failed, CardAction.RunEscalated)!.State);
+        Assert.Equal(CardState.Voided, N(CardState.Executing, CardEvent.Mismatch, CardAction.RunEscalated)!.State);
+        Assert.Null(N(CardState.Executing, CardEvent.Confirm, CardAction.RunEscalated));
+        // 执行中但动作不是「执行越权」：不合法
+        Assert.Null(N(CardState.Executing, CardEvent.Succeeded, CardAction.Recycle));
+    }
+
+    [Theory]
+    [InlineData(CardState.Executed)]
+    [InlineData(CardState.Rejected)]
+    [InlineData(CardState.Voided)]
+    [InlineData(CardState.AwaitingPermanentConfirm)]
+    public void Approval_is_never_reusable(CardState s)
+    {
+        foreach (var e in Enum.GetValues<CardEvent>())
+        {
+            Assert.Null(N(s, e, CardAction.RunEscalated));
+        }
+    }
+
+    [Fact]
+    public void Executed_is_terminal()
+    {
+        Assert.True(CardMachine.IsTerminal(CardState.Executed));
+        foreach (var e in Enum.GetValues<CardEvent>())
+        {
+            Assert.Null(CardMachine.Next(CardState.Executed, CardLocation.InPlace, CardAction.None, e, false));
+        }
+    }
+}
+
 public sealed class TicketPolicyTests
 {
     private static readonly DateTimeOffset T0 = new(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
@@ -199,7 +252,7 @@ public sealed class TicketPolicyTests
         Assert.Equal(TicketCheck.OutOfScope, C(T(), path: @"D:\Downloads\a.jpg"));
         Assert.Equal(TicketCheck.Approved, C(T() with { ScopeRoots = [], Extensions = [] }, path: @"D:\Desktop\a.jpg"));
         Assert.Equal(TicketCheck.Approved, C(T(), path: @"D:\Downloads\A.EXE"));
-        Assert.Equal(TicketCheck.SemanticUnavailable, C(T(), v: SemanticVerdict.NotConfigured));
+        Assert.Equal(TicketCheck.Approved, C(T(), v: SemanticVerdict.NotConfigured));
         Assert.Equal(TicketCheck.SemanticBlocked, C(T(), v: SemanticVerdict.Block));
         Assert.Equal(TicketCheck.SemanticBlocked, C(T(), v: SemanticVerdict.Unsure));
     }

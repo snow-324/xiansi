@@ -97,7 +97,7 @@ public sealed class GuardDb : IDisposable
                 size INTEGER NOT NULL, last_write_ticks INTEGER NOT NULL, volume_serial TEXT NOT NULL, file_id TEXT NOT NULL,
                 content_hash TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                 ticket_id TEXT, note TEXT, last_error TEXT, permanent_nonce TEXT, reminded INTEGER NOT NULL DEFAULT 0,
-                superseded_by TEXT, origin TEXT NOT NULL);
+                superseded_by TEXT, origin TEXT NOT NULL, payload_json TEXT, result_json TEXT);
             CREATE INDEX IF NOT EXISTS ix_cards_state ON cards(state);
             CREATE TABLE IF NOT EXISTS tickets(
                 id TEXT PRIMARY KEY, source TEXT NOT NULL, issued_at TEXT NOT NULL, text TEXT NOT NULL,
@@ -116,6 +116,16 @@ public sealed class GuardDb : IDisposable
                 kind TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL, purged INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0);
             """);
+        // 旧库补列（M1 第一次提交时还没有越权卡片）
+        var cols = Query("PRAGMA table_info(cards)", r => r.GetString(1));
+        foreach (var col in new[] { "payload_json", "result_json" })
+        {
+            if (!cols.Contains(col))
+            {
+                Exec("ALTER TABLE cards ADD COLUMN " + col + " TEXT;");
+            }
+        }
+
         if (GetMeta("schema_version") == null)
         {
             SetMeta("schema_version", SchemaVersion.ToString(CultureInfo.InvariantCulture));

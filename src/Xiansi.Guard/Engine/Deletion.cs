@@ -12,6 +12,11 @@ namespace Xiansi.Guard.Engine;
 public sealed record CardRow
 {
     public required string Id { get; init; }
+    public CardKind Kind { get; init; } = CardKind.Delete;
+    /// <summary>越权卡片：工具名、规范化后的参数、目标快照、调用方会话。</summary>
+    public string? Payload { get; init; }
+    /// <summary>越权卡片执行后的结果（大脑经 card_status 读取）。</summary>
+    public string? Result { get; init; }
     public required CardState State { get; init; }
     public required CardAction Action { get; init; }
     public string? BatchId { get; init; }
@@ -35,6 +40,7 @@ public sealed record CardRow
     public JsonObject ToJson() => new()
     {
         ["card_id"] = Id,
+        ["kind"] = Kind == CardKind.Escalation ? "escalation" : "delete",
         ["state"] = State.ToString(),
         ["batch_id"] = BatchId,
         ["original_path"] = OriginalPath,
@@ -78,6 +84,9 @@ public sealed partial class GuardEngine
             return SnapshotDelete(rp, zone);
         }
 
+        // 只读区、禁区（非自身）的删除：同样出删除卡片（不走自动规则，也不预隔离），注明越权
+        var beyondZone = verdict.Kind == VerdictKind.Escalate;
+
         // 1 小时内申请删除超过上限即熔断
         var hourAgo = GuardDb.Ts(Now - TimeSpan.FromHours(1));
         var count = Convert.ToInt32(_db.Scalar("SELECT COUNT(*) FROM delete_requests WHERE at > $a", null, ("$a", hourAgo)), CultureInfo.InvariantCulture);
@@ -97,6 +106,11 @@ public sealed partial class GuardEngine
         var ticketId = a.OptStr("ticket_id");
         string origin = "card";
         string? note = semanticBlocks ? "semantic_review_flagged" : null;
+        if (beyondZone)
+        {
+            note = Append(note, "beyond_zone:" + verdict.Code);
+        }
+
         var autoExecute = false;
         if (ticketId != null)
         {
@@ -113,11 +127,11 @@ public sealed partial class GuardEngine
             }
             else
             {
-                note = "ticket_rejected:" + check;
+                note = Append(note, "ticket_rejected:" + check);
                 AuditNow("ticket_rejected", "guard", new { ticket_id = ticketId, path = rp.FullPath, check = check.ToString() });
             }
         }
-        else if (!semanticBlocks && MatchRule(rp, zone, fp) is { } rule)
+        else if (!semanticBlocks && !beyondZone && MatchRule(rp, zone, fp) is { } rule)
         {
             origin = "auto_rule:" + rule.Id;
             autoExecute = true;
@@ -132,7 +146,7 @@ public sealed partial class GuardEngine
             return r;
         }
 
-        if (_db.GetMeta("pre_quarantine") == "1")
+        if (_db.GetMeta("pre_quarantine") == "1" && !beyondZone)
         {
             card = PreQuarantine(card);
         }
@@ -234,15 +248,7 @@ public sealed partial class GuardEngine
             Origin = origin,
         };
         using var tx = _db.Begin();
-        _db.Exec("""
-            INSERT INTO cards(id,kind,state,action,batch_id,original_path,current_path,location,is_dir,reason,zone,ext,size,last_write_ticks,
-                volume_serial,file_id,content_hash,created_at,updated_at,ticket_id,note,origin)
-            VALUES($id,'delete',$st,$ac,$b,$op,$cp,$loc,$dir,$r,$z,$e,$sz,$lw,$vs,$fi,$h,$t,$t,$tk,$n,$o)
-            """, tx,
-            ("$id", card.Id), ("$st", card.State.ToString()), ("$ac", card.Action.ToString()), ("$b", card.BatchId), ("$op", card.OriginalPath),
-            ("$cp", card.CurrentPath), ("$loc", card.Location.ToString()), ("$dir", card.IsDir ? 1 : 0), ("$r", card.Reason), ("$z", card.Zone.ToString()),
-            ("$e", card.Ext), ("$sz", fp.Size), ("$lw", fp.LastWriteUtcTicks), ("$vs", fp.VolumeSerial.ToString(CultureInfo.InvariantCulture)),
-            ("$fi", fp.FileId), ("$h", fp.ContentHash), ("$t", GuardDb.Ts(card.CreatedAt)), ("$tk", ticketId), ("$n", note), ("$o", origin));
+        InsertCardRow(tx, card);
         _audit.Append(tx, "card_created", "guard", new { card_id = card.Id, path = card.OriginalPath, reason, origin, note });
         tx.Commit();
         _audit.FlushAnchor();
@@ -292,6 +298,11 @@ public sealed partial class GuardEngine
 
     internal ToolOutcome ExecuteCard(CardRow card, CardEvent ev, string actor, string? nonce)
     {
+        if (card.Kind == CardKind.Escalation)
+        {
+            return ExecuteEscalation(card, ev, actor);
+        }
+
         var step = CardMachine.Next(card.State, card.Location, card.Action, ev, card.IsDir);
         if (step == null)
         {
@@ -537,11 +548,25 @@ public sealed partial class GuardEngine
 
     // ------------------------------------------------------------------ 持久化辅助
 
+    private void InsertCardRow(SqliteTransaction tx, CardRow card) =>
+        _db.Exec("""
+            INSERT INTO cards(id,kind,state,action,batch_id,original_path,current_path,location,is_dir,reason,zone,ext,size,last_write_ticks,
+                volume_serial,file_id,content_hash,created_at,updated_at,ticket_id,note,origin,payload_json)
+            VALUES($id,$k,$st,$ac,$b,$op,$cp,$loc,$dir,$r,$z,$e,$sz,$lw,$vs,$fi,$h,$t,$t,$tk,$n,$o,$p)
+            """, tx,
+            ("$id", card.Id), ("$k", card.Kind == CardKind.Escalation ? "escalation" : "delete"), ("$st", card.State.ToString()),
+            ("$ac", card.Action.ToString()), ("$b", card.BatchId), ("$op", card.OriginalPath),
+            ("$cp", card.CurrentPath), ("$loc", card.Location.ToString()), ("$dir", card.IsDir ? 1 : 0), ("$r", card.Reason), ("$z", card.Zone.ToString()),
+            ("$e", card.Ext), ("$sz", card.Fp.Size), ("$lw", card.Fp.LastWriteUtcTicks), ("$vs", card.Fp.VolumeSerial.ToString(CultureInfo.InvariantCulture)),
+            ("$fi", card.Fp.FileId), ("$h", card.Fp.ContentHash), ("$t", GuardDb.Ts(card.CreatedAt)), ("$tk", card.TicketId), ("$n", card.Note),
+            ("$o", card.Origin), ("$p", card.Payload));
+
     internal void UpdateCard(SqliteTransaction? tx, CardRow c) =>
         _db.Exec("""
             UPDATE cards SET state=$st, action=$ac, current_path=$cp, original_path=$op, location=$loc, zone=$z, note=$n, last_error=$e,
-                permanent_nonce=$pn, reminded=$rm, superseded_by=$sb, updated_at=$u WHERE id=$id
+                permanent_nonce=$pn, reminded=$rm, superseded_by=$sb, result_json=$res, updated_at=$u WHERE id=$id
             """, tx,
+            ("$res", c.Result),
             ("$st", c.State.ToString()), ("$ac", c.Action.ToString()), ("$cp", c.CurrentPath), ("$op", c.OriginalPath), ("$loc", c.Location.ToString()),
             ("$z", c.Zone.ToString()), ("$n", c.Note), ("$e", c.LastError), ("$pn", c.PermanentNonce), ("$rm", c.Reminded ? 1 : 0),
             ("$sb", c.SupersededBy), ("$u", GuardDb.Ts(Now)), ("$id", c.Id));
@@ -557,6 +582,9 @@ public sealed partial class GuardEngine
     private static CardRow MapCard(SqliteDataReader r) => new()
     {
         Id = r.GetString(r.GetOrdinal("id")),
+        Kind = r.GetString(r.GetOrdinal("kind")) == "escalation" ? CardKind.Escalation : CardKind.Delete,
+        Payload = Opt(r, "payload_json"),
+        Result = Opt(r, "result_json"),
         State = Enum.Parse<CardState>(r.GetString(r.GetOrdinal("state"))),
         Action = Enum.Parse<CardAction>(r.GetString(r.GetOrdinal("action"))),
         BatchId = r.IsDBNull(r.GetOrdinal("batch_id")) ? null : r.GetString(r.GetOrdinal("batch_id")),

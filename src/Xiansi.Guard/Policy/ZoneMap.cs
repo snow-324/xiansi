@@ -38,6 +38,9 @@ public sealed record ZoneInfo(Zone Zone, string? Root)
 
     /// <summary>路径就是托管区根下的 _闲思 目录本身。</summary>
     public bool IsWorkDir { get; init; }
+
+    /// <summary>闲思自身的文件（代码、数据、配置、审计、隔离区、快照区、登录态）：永远拒绝，不出卡片。</summary>
+    public bool IsSelf { get; init; }
 }
 
 /// <summary>
@@ -75,7 +78,15 @@ public sealed class ZoneMap
 
     public ZoneInfo Classify(string fullPath)
     {
-        foreach (var f in _cfg.Forbidden.Concat(_cfg.SelfPaths))
+        foreach (var f in _cfg.SelfPaths)
+        {
+            if (IsUnder(fullPath, Trim(f)))
+            {
+                return new ZoneInfo(Zone.Z0Forbidden, f) { IsSelf = true };
+            }
+        }
+
+        foreach (var f in _cfg.Forbidden)
         {
             if (IsUnder(fullPath, Trim(f)))
             {

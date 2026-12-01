@@ -109,8 +109,11 @@ public sealed class PathWritingTests : IDisposable
         // 规范化后的路径是磁盘上的真实大小写
         Assert.EndsWith(@"Downloads\Case.TXT", Str(r, "path"));
         var forbidden = g.MakeFile(g.Forbidden, "x.txt");
-        Assert.Equal("zone_denied", Code(forbidden.ToUpperInvariant()));
-        Assert.Equal("zone_denied", Code(forbidden.ToLowerInvariant()));
+        Escalated(g.Call("stat", ("path", forbidden.ToUpperInvariant())), "zone_denied");
+        Escalated(g.Call("stat", ("path", forbidden.ToLowerInvariant())), "zone_denied");
+        var self = g.MakeFile(g.Data, "x.txt");
+        Assert.Equal("self_files_denied", Code(self.ToUpperInvariant()));
+        Assert.Equal("self_files_denied", Code(self.ToLowerInvariant()));
     }
 
     [Fact]
@@ -125,7 +128,11 @@ public sealed class PathWritingTests : IDisposable
             Assert.Skip("本卷未生成 8.3 短名（fsutil 8dot3name 关闭），无法构造短名写法");
         }
 
-        Assert.Equal("zone_denied", Code(shortPath!));
+        // 短名写法被解析成长名后再判区：卡片上是规范化后的长路径、禁区
+        Escalated(g.Call("stat", ("path", shortPath!)), "zone_denied");
+        var card = g.Cards().Single()!;
+        Assert.Equal(secret, card["original_path"]!.GetValue<string>(), ignoreCase: true);
+        Assert.Equal("Z0Forbidden", card["zone"]!.GetValue<string>());
 
         var managed = g.MakeFile(g.Downloads, "LongManagedFileName.document");
         var shortManaged = ShortPath(managed)!;

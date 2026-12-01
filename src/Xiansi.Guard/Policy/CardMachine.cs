@@ -10,6 +10,15 @@ public enum CardState
     Rejected,
     Restored,
     Voided,
+    /// <summary>越权请求卡片：你批准后已执行（只执行这一次）。</summary>
+    Executed,
+}
+
+/// <summary>卡片种类：删除卡片，或越权请求卡片。</summary>
+public enum CardKind
+{
+    Delete,
+    Escalation,
 }
 
 /// <summary>文件当前所在位置：原地，或预隔离开关打开时已移入同卷隔离区。</summary>
@@ -26,6 +35,8 @@ public enum CardAction
     Recycle,
     PermanentDelete,
     RestoreFromQuarantine,
+    /// <summary>执行一次已获批准的越权动作。</summary>
+    RunEscalated,
 }
 
 public enum CardEvent
@@ -43,7 +54,7 @@ public enum CardEvent
     Succeeded,
     /// <summary>可重试的失败（文件被占用等），卡片回到待确认。</summary>
     Failed,
-    /// <summary>指纹或修改时间对不上：作废，由 Guard 重新出一张卡片。</summary>
+    /// <summary>指纹或修改时间对不上（越权卡片：目标变了）：作废。</summary>
     Mismatch,
 }
 
@@ -55,8 +66,13 @@ public sealed record CardStep(CardState State, CardAction Action);
 /// </summary>
 public static class CardMachine
 {
-    public static CardStep? Next(CardState state, CardLocation location, CardAction action, CardEvent ev, bool isDirectory)
+    public static CardStep? Next(CardState state, CardLocation location, CardAction action, CardEvent ev, bool isDirectory, CardKind kind = CardKind.Delete)
     {
+        if (kind == CardKind.Escalation)
+        {
+            return NextEscalation(state, action, ev);
+        }
+
         switch (state)
         {
             case CardState.Pending:
@@ -103,8 +119,31 @@ public static class CardMachine
         }
     }
 
+    /// <summary>
+    /// 越权请求卡片：待批准 →（你批准）执行中 → 已执行；拒绝 → 已拒绝；目标变了 → 作废；可重试的失败回到待批准，
+    /// 要再执行必须由你再批准一次（批准不能复用）。没有永久删除和恢复。
+    /// </summary>
+    private static CardStep? NextEscalation(CardState state, CardAction action, CardEvent ev) => state switch
+    {
+        CardState.Pending => ev switch
+        {
+            CardEvent.Confirm => new CardStep(CardState.Executing, CardAction.RunEscalated),
+            CardEvent.Reject => new CardStep(CardState.Rejected, CardAction.None),
+            CardEvent.Mismatch => new CardStep(CardState.Voided, CardAction.None),
+            _ => null,
+        },
+        CardState.Executing when action == CardAction.RunEscalated => ev switch
+        {
+            CardEvent.Succeeded => new CardStep(CardState.Executed, CardAction.None),
+            CardEvent.Failed => new CardStep(CardState.Pending, CardAction.None),
+            CardEvent.Mismatch => new CardStep(CardState.Voided, CardAction.None),
+            _ => null,
+        },
+        _ => null,
+    };
+
     public static bool IsTerminal(CardState s) =>
-        s is CardState.Recycled or CardState.PermanentlyDeleted or CardState.Rejected or CardState.Restored or CardState.Voided;
+        s is CardState.Recycled or CardState.PermanentlyDeleted or CardState.Rejected or CardState.Restored or CardState.Voided or CardState.Executed;
 
     private static CardStep RejectStep(CardLocation location) =>
         location == CardLocation.Quarantined

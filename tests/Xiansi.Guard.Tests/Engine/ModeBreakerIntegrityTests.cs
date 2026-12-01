@@ -20,10 +20,12 @@ public sealed class ModeBreakerIntegrityTests : IDisposable
     }
 
     [Fact]
-    public void Full_access_cannot_be_enabled_without_reviewer()
+    public void Full_access_can_be_enabled_without_reviewer_but_run_command_is_still_unimplemented()
     {
-        Assert.Equal("full_access_requires_reviewer", g.Ap("mode.set", ("mode", "full_access"), ("hours", 2)).Code);
-        Assert.Equal("Sandbox", Str(g.Ap("mode.get"), "mode"));
+        // v0.9.2 第 38 条：开全权限不再要求先配置审查模型
+        Assert.False(g.Reviewer.IsConfigured);
+        Assert.Equal("FullAccess", Str(g.Ap("mode.set", ("mode", "full_access"), ("hours", 2)), "mode"));
+        Assert.Equal("not_implemented", g.Call("run_command", ("command", "dir")).Code);
     }
 
     [Fact]
@@ -33,8 +35,9 @@ public sealed class ModeBreakerIntegrityTests : IDisposable
         var on = g.Ap("mode.set", ("mode", "full_access"), ("hours", 2));
         Assert.Equal("FullAccess", Str(on, "mode"));
         Assert.Equal("not_implemented", g.Call("run_command", ("command", "dir")).Code);
-        // 全权限的放宽尚未实现：禁区依然不能碰
-        Assert.Equal("zone_denied", g.Call("stat", ("path", g.MakeFile(g.Forbidden, "f.txt"))).Code);
+        // 全权限的放宽尚未实现：禁区依然按沙箱规则出越权卡片，自身文件依然拒绝
+        TempGuard.Escalated(g.Call("stat", ("path", g.MakeFile(g.Forbidden, "f.txt"))), "zone_denied");
+        Assert.Equal("self_files_denied", g.Call("stat", ("path", g.MakeFile(g.Data, "f.txt"))).Code);
         g.Clock.Advance(TimeSpan.FromHours(2));
         Assert.Equal("Sandbox", Str(g.Call("guard_status"), "mode"));
         Assert.Equal("requires_full_access", g.Call("run_command", ("command", "dir")).Code);
@@ -102,7 +105,7 @@ public sealed class ModeBreakerIntegrityTests : IDisposable
     {
         for (var i = 0; i < 4; i++)
         {
-            Assert.Equal("zone_denied", g.Call("stat", ("path", g.Root)).Code);
+            Assert.Equal("path_dot_segment", g.Call("stat", ("path", g.Downloads + @"\..\x")).Code);
         }
 
         Assert.Equal("breaker_tripped", g.Call("stat", ("path", g.Downloads)).Code);

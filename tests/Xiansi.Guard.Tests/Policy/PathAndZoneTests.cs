@@ -233,6 +233,7 @@ public sealed class ZoneMapTests
     [InlineData(@"G:\x", Zone.Z0Forbidden)]
     [InlineData(@"D:\home\AppData\Roaming", Zone.Z0Forbidden)]
     [InlineData(@"D:\Xiansi\data\guard.db", Zone.Z0Forbidden)]
+    [InlineData(@"D:\xiansi\DATA", Zone.Z0Forbidden)]
     [InlineData(@"D:\home\Downloads\$RECYCLE.BIN\x", Zone.Z0Forbidden)]
     [InlineData(@"D:\home\.ssh\id", Zone.Z0Forbidden)]
     [InlineData(@"D:\home\Desktop\.git\config", Zone.Z0Forbidden)]
@@ -265,6 +266,20 @@ public sealed class ZoneMapTests
     }
 
     [Fact]
+    public void Self_paths_are_marked_and_take_precedence()
+    {
+        var self = Map.Classify(@"D:\XIANSI\data\audit\anchor.json");
+        Assert.True(self.IsSelf);
+        Assert.Equal(Zone.Z0Forbidden, self.Zone);
+        Assert.False(Map.Classify(@"D:\home\AppData\x").IsSelf);
+        Assert.False(Map.Classify(@"C:\Windows").IsSelf);
+        Assert.False(Map.Classify(@"D:\home\Desktop\a").IsSelf);
+        // 自身路径落在其他分区里面时，自身优先
+        var nested = new ZoneMap(Cfg with { SelfPaths = [@"D:\home\Desktop\xiansi-app"] });
+        Assert.True(nested.Classify(@"D:\home\Desktop\xiansi-app\bin").IsSelf);
+    }
+
+    [Fact]
     public void Profile_rule_is_optional()
     {
         var m = new ZoneMap(Cfg with { UserProfile = null });
@@ -286,8 +301,8 @@ public sealed class ZoneMapTests
 
 public sealed class ActionMatrixTests
 {
-    private static ZoneInfo Z(Zone z, bool root = false, bool inWork = false, bool isWork = false) =>
-        new(z, @"D:\r") { IsRoot = root, InWorkDir = inWork, IsWorkDir = isWork };
+    private static ZoneInfo Z(Zone z, bool root = false, bool inWork = false, bool isWork = false, bool self = false) =>
+        new(z, @"D:\r") { IsRoot = root, InWorkDir = inWork, IsWorkDir = isWork, IsSelf = self };
 
     private static Verdict D(GuardAction a, ZoneInfo src, ZoneInfo? dst = null, PermissionMode m = PermissionMode.Sandbox) =>
         ActionMatrix.Decide(new ActionRequest(a, src, dst), m);
@@ -308,10 +323,30 @@ public sealed class ActionMatrixTests
     [InlineData(GuardAction.WriteFile)]
     [InlineData(GuardAction.Move)]
     [InlineData(GuardAction.RequestDelete)]
-    public void Forbidden_zone_denies_everything_even_in_full_access(GuardAction a)
+    public void Self_files_are_always_denied_never_carded(GuardAction a)
     {
-        Assert.Equal(VerdictKind.Deny, D(a, Z(Zone.Z0Forbidden), Z(Zone.Z3Free)).Kind);
-        Assert.Equal(VerdictKind.Deny, D(a, Z(Zone.Z0Forbidden), Z(Zone.Z3Free), PermissionMode.FullAccess).Kind);
+        foreach (var m in Enum.GetValues<PermissionMode>())
+        {
+            var v = D(a, Z(Zone.Z0Forbidden, self: true), Z(Zone.Z3Free), m);
+            Assert.Equal(VerdictKind.Deny, v.Kind);
+            Assert.Equal(ActionMatrix.SelfDenied, v.Code);
+        }
+    }
+
+    [Theory]
+    [InlineData(GuardAction.ListDir)]
+    [InlineData(GuardAction.Stat)]
+    [InlineData(GuardAction.ReadText)]
+    [InlineData(GuardAction.CreateFile)]
+    [InlineData(GuardAction.CreateDir)]
+    [InlineData(GuardAction.WriteFile)]
+    [InlineData(GuardAction.RequestDelete)]
+    public void Forbidden_zone_escalates_instead_of_denying(GuardAction a)
+    {
+        var v = D(a, Z(Zone.Z0Forbidden));
+        Assert.Equal(VerdictKind.Escalate, v.Kind);
+        Assert.Equal(ActionMatrix.ZoneDenied, v.Code);
+        Assert.False(v.IsAllowed);
     }
 
     [Theory]
@@ -332,9 +367,9 @@ public sealed class ActionMatrixTests
         Assert.Equal(VerdictKind.Allow, D(GuardAction.CreateFile, Z(Zone.Z3Free)).Kind);
         Assert.Equal(VerdictKind.Allow, D(GuardAction.CreateFile, Z(Zone.Z2Managed, inWork: true)).Kind);
         Assert.Equal(VerdictKind.Allow, D(GuardAction.CreateDir, Z(Zone.Z2Managed, isWork: true)).Kind);
-        Assert.Equal(ActionMatrix.OutsideWorkDir, D(GuardAction.CreateFile, Z(Zone.Z2Managed, isWork: true)).Code);
-        Assert.Equal(ActionMatrix.OutsideWorkDir, D(GuardAction.CreateDir, Z(Zone.Z2Managed)).Code);
-        Assert.Equal(ActionMatrix.ZoneDenied, D(GuardAction.CreateFile, Z(Zone.Z1ReadOnly)).Code);
+        Assert.Equal(new Verdict(VerdictKind.Escalate, ActionMatrix.OutsideWorkDir), D(GuardAction.CreateFile, Z(Zone.Z2Managed, isWork: true)));
+        Assert.Equal(new Verdict(VerdictKind.Escalate, ActionMatrix.OutsideWorkDir), D(GuardAction.CreateDir, Z(Zone.Z2Managed)));
+        Assert.Equal(new Verdict(VerdictKind.Escalate, ActionMatrix.ZoneDenied), D(GuardAction.CreateFile, Z(Zone.Z1ReadOnly)));
     }
 
     [Fact]
@@ -343,21 +378,25 @@ public sealed class ActionMatrixTests
         var v = D(GuardAction.WriteFile, Z(Zone.Z3Free));
         Assert.Equal(VerdictKind.AllowWithSnapshot, v.Kind);
         Assert.True(v.IsAllowed);
-        Assert.Equal(VerdictKind.Deny, D(GuardAction.WriteFile, Z(Zone.Z3Free, root: true)).Kind);
-        Assert.False(D(GuardAction.WriteFile, Z(Zone.Z2Managed)).IsAllowed);
+        Assert.Equal(new Verdict(VerdictKind.Deny, ActionMatrix.ZoneRootDenied), D(GuardAction.WriteFile, Z(Zone.Z3Free, root: true)));
+        Assert.Equal(new Verdict(VerdictKind.Escalate, ActionMatrix.ZoneDenied), D(GuardAction.WriteFile, Z(Zone.Z2Managed)));
+        Assert.False(D(GuardAction.WriteFile, Z(Zone.Z1ReadOnly)).IsAllowed);
     }
 
     [Fact]
     public void Move_rules()
     {
         Assert.Equal(ActionMatrix.MissingDestination, D(GuardAction.Move, Z(Zone.Z2Managed)).Code);
-        Assert.Equal(ActionMatrix.ZoneDenied, D(GuardAction.Move, Z(Zone.Z2Managed), Z(Zone.Z0Forbidden)).Code);
+        Assert.Equal(new Verdict(VerdictKind.Deny, ActionMatrix.SelfDenied), D(GuardAction.Move, Z(Zone.Z2Managed), Z(Zone.Z0Forbidden, self: true)));
+        Assert.Equal(new Verdict(VerdictKind.Escalate, ActionMatrix.CrossZoneMove), D(GuardAction.Move, Z(Zone.Z2Managed), Z(Zone.Z0Forbidden)));
         Assert.Equal(ActionMatrix.ZoneRootDenied, D(GuardAction.Move, Z(Zone.Z2Managed, root: true), Z(Zone.Z2Managed)).Code);
         Assert.Equal(ActionMatrix.ZoneRootDenied, D(GuardAction.Move, Z(Zone.Z2Managed, isWork: true), Z(Zone.Z2Managed)).Code);
         Assert.Equal(ActionMatrix.ZoneRootDenied, D(GuardAction.Move, Z(Zone.Z2Managed), Z(Zone.Z2Managed, root: true)).Code);
-        Assert.Equal(ActionMatrix.CrossZoneMove, D(GuardAction.Move, Z(Zone.Z2Managed), Z(Zone.Z3Free)).Code);
-        Assert.Equal(ActionMatrix.CrossZoneMove, D(GuardAction.Move, Z(Zone.Z3Free), Z(Zone.Z2Managed)).Code);
-        Assert.Equal(ActionMatrix.ZoneDenied, D(GuardAction.Move, Z(Zone.Z1ReadOnly), Z(Zone.Z1ReadOnly)).Code);
+        // 跨区移动出越权卡片（v0.9.2 推翻 ADR-009 D4）
+        Assert.Equal(new Verdict(VerdictKind.Escalate, ActionMatrix.CrossZoneMove), D(GuardAction.Move, Z(Zone.Z2Managed), Z(Zone.Z3Free)));
+        Assert.Equal(new Verdict(VerdictKind.Escalate, ActionMatrix.CrossZoneMove), D(GuardAction.Move, Z(Zone.Z3Free), Z(Zone.Z2Managed)));
+        Assert.Equal(new Verdict(VerdictKind.Escalate, ActionMatrix.ZoneDenied), D(GuardAction.Move, Z(Zone.Z1ReadOnly), Z(Zone.Z1ReadOnly)));
+        Assert.Equal(new Verdict(VerdictKind.Escalate, ActionMatrix.ZoneDenied), D(GuardAction.Move, Z(Zone.Z0Forbidden), Z(Zone.Z0Forbidden)));
         Assert.Equal(VerdictKind.Allow, D(GuardAction.Move, Z(Zone.Z2Managed), Z(Zone.Z2Managed)).Kind);
         Assert.Equal(VerdictKind.Allow, D(GuardAction.Move, Z(Zone.Z3Free), Z(Zone.Z3Free)).Kind);
     }
@@ -371,7 +410,7 @@ public sealed class ActionMatrixTests
         var card = D(GuardAction.RequestDelete, Z(Zone.Z2Managed));
         Assert.Equal(VerdictKind.Card, card.Kind);
         Assert.False(card.IsAllowed);
-        Assert.Equal(ActionMatrix.ZoneDenied, D(GuardAction.RequestDelete, Z(Zone.Z1ReadOnly)).Code);
+        Assert.Equal(new Verdict(VerdictKind.Escalate, ActionMatrix.ZoneDenied), D(GuardAction.RequestDelete, Z(Zone.Z1ReadOnly)));
     }
 
     [Fact]

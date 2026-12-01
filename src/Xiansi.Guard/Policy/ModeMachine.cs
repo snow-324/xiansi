@@ -40,7 +40,7 @@ public sealed record ModeTransition(bool Ok, ModeState State, string Code);
 
 /// <summary>
 /// 模式状态机（总方案 5.2）：默认沙箱；全权限只能由你经审批管道打开，可选 N 小时后自动回到沙箱；
-/// 没配置审查模型时不能开启全权限；紧急停止和完整性失败都会回到沙箱。大脑不能切换，也不能申请切换。
+/// 开全权限不要求先配置审查模型（v0.9.2 第 21 节第 38 条）；紧急停止和完整性失败都会回到沙箱。大脑不能切换，也不能申请切换。
 /// </summary>
 public static class ModeMachine
 {
@@ -51,7 +51,6 @@ public static class ModeMachine
 
     public const string Ok = "ok";
     public const string NotShell = "mode_change_requires_shell";
-    public const string ReviewerMissing = "full_access_requires_reviewer";
     public const string BadDuration = "bad_duration";
     public const string Locked = "integrity_locked";
     public const string Stopped = "emergency_stopped";
@@ -69,7 +68,7 @@ public static class ModeMachine
         return s;
     }
 
-    public static ModeTransition Apply(ModeState current, ModeCommand cmd, DateTimeOffset now, bool reviewerConfigured)
+    public static ModeTransition Apply(ModeState current, ModeCommand cmd, DateTimeOffset now)
     {
         var s = Tick(current, now);
         if (cmd.Kind == ModeCommandKind.IntegrityFailure)
@@ -105,11 +104,6 @@ public static class ModeMachine
                 if (s.EmergencyStopped)
                 {
                     return Fail(s, Stopped);
-                }
-
-                if (!reviewerConfigured)
-                {
-                    return Fail(s, ReviewerMissing);
                 }
 
                 if (cmd.Duration is { } d && (d < MinDuration || d > MaxDuration))
