@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- M2 验收工具：72 小时长跑记录器与游戏实测记录器。只在 D:\Xiansi\_spike\m2-*\ 下运行，不读写任何 Key，不碰桌面和键鼠。 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Xiansi.Common\Xiansi.Common.csproj" />
+    <ProjectReference Include="..\..\src\Xiansi.Supervisor\Xiansi.Supervisor.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\src\Xiansi.Guard\Xiansi.Guard.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\src\Xiansi.Core\Xiansi.Core.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\src\Xiansi.Shell\Xiansi.Shell.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+</Project>

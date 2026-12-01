@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- M2 测试辅助进程：扮演冒充 Guard 的同用户进程、会被登记/强杀的受害进程、假的 Guard 等 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Xiansi.Common\Xiansi.Common.csproj" />
+  </ItemGroup>
+</Project>

@@ -104,6 +104,9 @@
         "dependencies": {
           "SQLitePCLRaw.core": "2.1.13"
         }
+      },
+      "xiansi.common": {
+        "type": "Project"
       }
     }
   }

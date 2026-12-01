@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" />
+    <PackageReference Include="coverlet.MTP" />
+
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Xiansi.Common\Xiansi.Common.csproj" />
+    <ProjectReference Include="..\..\src\Xiansi.Analyzers\Xiansi.Analyzers.csproj" />
+    <ProjectReference Include="..\Xiansi.M2.TestHost\Xiansi.M2.TestHost.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\SharedM2\*.cs" Link="SharedM2\%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

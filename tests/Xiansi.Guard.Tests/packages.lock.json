@@ -321,11 +321,15 @@
       "xiansi.analyzers": {
         "type": "Project"
       },
+      "xiansi.common": {
+        "type": "Project"
+      },
       "xiansi.guard": {
         "type": "Project",
         "dependencies": {
           "Microsoft.Data.Sqlite": "[10.0.15, )",
-          "ModelContextProtocol.Core": "[2.4.0, )"
+          "ModelContextProtocol.Core": "[2.4.0, )",
+          "Xiansi.Common": "[1.0.0, )"
         }
       },
       "Microsoft.CodeAnalysis.Analyzers": {
