@@ -1,0 +1,10 @@
+[guard] 19:43:01.221 guard up pid=18572 pipe=xiansi-m0-guard-mcp approval=127.0.0.1:47821 shell=D:\ai work\闲思\spikes\04-guard-mcp\Spike.ShellSim\bin\Release\net10.0\Spike.ShellSim.exe
+[guard] 19:43:04.011 mcp pipe connected client pid=40580 image=D:\ai work\闲思\spikes\04-guard-mcp\Spike.Core\bin\Release\net10.0\Spike.Core.exe
+[guard] 19:43:04.269 mcp list_dir path=C:\Users\snow\Desktop
+[guard] 19:43:04.284 mcp request_delete_file path=C:\Users\snow\Downloads\old.zip reason=90 天未访问的安装包 -> ticket T776869
+[guard] 19:43:04.412 approval POST /api/cards/T1/confirm from pid=40580 image=Spike.Core.exe tokenOk=False callerOk=False
+[guard] 19:43:04.426 approval GET /api/cards from pid=40580 image=Spike.Core.exe tokenOk=True callerOk=False
+[guard] 19:43:04.589 approval GET /api/cards from pid=40640 image=Spike.ShellSim.exe tokenOk=True callerOk=True
+[guard] 19:43:04.623 approval POST /api/cards/T776869/confirm from pid=40640 image=Spike.ShellSim.exe tokenOk=True callerOk=True
+[guard] 19:43:04.624 approval confirm T776869
+[guard] 19:43:04.628 approval POST /api/shutdown from pid=40640 image=Spike.ShellSim.exe tokenOk=True callerOk=True

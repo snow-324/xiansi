@@ -1,0 +1,28 @@
+[     0] label=winchk ui=enabled io=stdin
+[   127] spawned pid=40100 stdin=writable warnings=[]
+[   203] ← {"event":"ready","pid":40100,"ms":2}
+[   203] ← {"event":"tempdir","path":"D:\\Xiansi\\_spike\\03-browser\\runtmp\\LocalAppData\\Packages\\sandbox.{1ad86b8f-6166-402e-9fae-16d83e1e528d}\\AC\\Temp\\"}
+[   543] ← {"event":"driver-started","ms":351}
+[   634] ← {"event":"browser-launched","version":"159.0.8154.6","ms":442}
+[   634] → {"id":10,"cmd":"goto","url":"chrome://version/"}
+[   738] ← {"id":10,"ok":false,"error":"PlaywrightException: net::ERR_INVALID_URL at chrome://version/","ms":19}
+[   738] → {"id":11,"cmd":"eval","js":"document.getElementById('command_line') ? document.getElementById('command_line').innerText : document.body.innerText.slice(0,3000)"}
+[   770] ← {"id":11,"ok":false,"error":"PlaywrightException: Execution context was destroyed, most likely because of a navigation","ms":31}
+[   770] → {"id":1,"cmd":"goto","url":"https://example.com/"}
+[  1068] ← {"id":1,"status":200,"title":"Example Domain","ok":true,"ms":298}
+[  1068] → {"id":2,"cmd":"eval","js":"[document.title, navigator.userAgent, location.href]"}
+[  1075] ← {"id":2,"value":["Example Domain","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.6 Safari/537.36","https://example.com/"],"ok":true,"ms":7}
+[  1075] → {"id":3,"cmd":"screenshot"}
+[  1110] ← {"id":3,"bytes":39383,"ok":true,"ms":32,"saved":"D:\\ai work\\\u95F2\u601D\\spikes\\03-browser\\results\\winchk-shot-3.png","pngHeaderOk":true}
+[  1110] → {"id":4,"cmd":"goto","url":"https://www.baidu.com/"}
+[  1503] ← {"id":4,"status":200,"title":"\u767E\u5EA6\u4E00\u4E0B\uFF0C\u4F60\u5C31\u77E5\u9053","ok":true,"ms":393}
+[  1503] → {"id":5,"cmd":"screenshot"}
+[  1593] ← {"id":5,"bytes":87111,"ok":true,"ms":82,"saved":"D:\\ai work\\\u95F2\u601D\\spikes\\03-browser\\results\\winchk-shot-5.png","pngHeaderOk":true}
+[  1593] → {"id":6,"cmd":"goto","url":"http://127.0.0.1:11434/"}
+[  1599] ← {"id":6,"ok":false,"error":"PlaywrightException: net::ERR_NETWORK_ACCESS_DENIED at http://127.0.0.1:11434/","ms":6}
+[  1599] → {"id":7,"cmd":"goto","url":"http://10.200.41.226:445/"}
+[  1650] ← {"id":7,"ok":false,"error":"PlaywrightException: net::ERR_NETWORK_ACCESS_DENIED at http://10.200.41.226:445/","ms":51}
+[  1650] → {"id":8,"cmd":"quit"}
+[  1650] ← {"id":8,"ok":true,"bye":true}
+[  1760] exit=0 stderr=
+[  1938] UAC: 未出现 consent.exe

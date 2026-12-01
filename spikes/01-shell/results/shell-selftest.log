@@ -1,0 +1,9 @@
+[   519 ms] start pid=8032 selftest=True runtime=10.0.15 ThemeMode=System
+[   559 ms] WebView2 runtime: 158.0.4370.45
+[   682 ms] tray created: IsCreated=True
+[  1422 ms] CoreWebView2 ready, browser pid=19524
+[  1480 ms] navigation success=True
+[  1482 ms] web message: hello-from-page
+[  1486 ms] ExecuteScript document.title => "xiansi-ok"
+[  1493 ms] shell working set MB=106
+[  2998 ms] SELFTEST PASS

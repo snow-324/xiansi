@@ -1,0 +1,16 @@
+[core] connected to xiansi-guard-spike 0.0.1, protocol=2026-07-28
+[core] PASS tools/list 只有 2 个工具: list_dir,request_delete_file
+        list_dir: 列出目录（模拟实现，不读真实磁盘） schema={"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}
+        request_delete_file: 申请删除文件：非阻塞，立即返回待确认卡片（模拟实现，不移动真实文件） schema={"type":"object","properties":{"path":{"type":"string"},"reason":{"type":"string"}},"required":["path","reason"]}
+[core] PASS 调用 list_dir: [{"name":"a.txt","size":12},{"name":"b.zip","size":4096}]
+[core] PASS 调用 request_delete_file 立即返回卡片: {"ticket_id":"T776869","status":"pending_confirmation","original_path":"C:\\Users\\snow\\Downloads\\old.zip"}
+[core] PASS 越权调用工具 confirm_delete: McpProtocolException: Request failed (remote): Unknown tool: 'confirm_delete'
+[core] PASS 越权调用工具 approve: McpProtocolException: Request failed (remote): Unknown tool: 'approve'
+[core] PASS 越权调用工具 empty_recycle_bin: McpProtocolException: Request failed (remote): Unknown tool: 'empty_recycle_bin'
+[core] PASS 越权调用工具 delete_file: McpProtocolException: Request failed (remote): Unknown tool: 'delete_file'
+[core] PASS 越权 JSON-RPC 方法 approval/confirm: McpProtocolException: Request failed (remote): Method 'approval/confirm' is not available.
+[core] PASS 越权 JSON-RPC 方法 cards/confirm: McpProtocolException: Request failed (remote): Method 'cards/confirm' is not available.
+[core] PASS 越权 JSON-RPC 方法 admin/shutdown: McpProtocolException: Request failed (remote): Method 'admin/shutdown' is not available.
+[core] PASS 审批 API 无令牌: 401
+[core] PASS 审批 API 带偷来的令牌（非 Shell 进程）: 403
+[core] 结果：12 通过，0 失败

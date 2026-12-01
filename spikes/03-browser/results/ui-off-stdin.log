@@ -1,0 +1,4 @@
+[     0] label=ui-off-stdin ui=disabled io=stdin
+[   136] spawned pid=32948 stdin=writable warnings=[]
+[   167] exit=-1073741502 stderr=
+[   221] UAC: 未出现 consent.exe

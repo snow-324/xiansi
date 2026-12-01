@@ -1,0 +1,11 @@
+mock at http://127.0.0.1:53743
+PASS OpenAI 兼容 工具调用往返: 根据工具结果："北京：晴，22°C"
+PASS OpenAI 兼容 产生 FunctionCallContent: get_weather({"city":"\u5317\u4EAC"})
+PASS OpenAI 兼容 结构化输出: intent=tidy_downloads plan=2 alarms=1
+PASS OpenAI 兼容 返回用量: in=120 out=30
+PASS Anthropic 工具调用往返: 根据工具结果："北京：晴，22°C"
+PASS Anthropic 产生 FunctionCallContent: get_weather({"city":"\u5317\u4EAC"})
+PASS Anthropic 结构化输出: intent=tidy_downloads plan=2 alarms=1
+PASS Anthropic 返回用量: in=110 out=25
+PASS 服务端只收到假 Key: openai:Bearer sk-mock-NOT-A-REAL-KEY | anthropic:x-api-key= auth=Bearer sk-ant-mock-NOT-A-REAL-KEY
+结果：9 通过，0 失败；请求体已存 mock-requests.log

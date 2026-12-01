@@ -1,0 +1,25 @@
+{
+  "note": "M0 第 8 项：MXC 会话容器（isolation_session）只探测一次，不 provision、不 start。数据取自 02-mxc 的同一次探测（2026-11-30，Spike.Mxc probe）。",
+  "os": "Microsoft Windows NT 10.0.26200.0 / 9974",
+  "sdk": "1.1.0+c66201839d63cae2239db5e92f1f1d6076cf5181",
+  "nativeVersion": "1.1.0",
+  "platformSupport": {
+    "IsSupported": true,
+    "Reason": null,
+    "AvailableMethods": [
+      "ProcessContainer",
+      "Wslc",
+      "IsolationSession"
+    ]
+  },
+  "availableBackends_IsolationSession": [
+    {
+      "Backend": "IsolationSession",
+      "Tier": null,
+      "Capabilities": [],
+      "Warnings": []
+    }
+  ],
+  "probe.IsolationSessionAvailable": true,
+  "probe.HyperlightAvailable": true
+}

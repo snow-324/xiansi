@@ -1,0 +1,147 @@
+{
+  "sdkAssembly": "1.1.0.0",
+  "sdkInformationalVersion": "1.1.0\u002Bc66201839d63cae2239db5e92f1f1d6076cf5181",
+  "nativeVersion": "1.1.0",
+  "schemaVersions": {
+    "Minimum": "0.9.0-alpha",
+    "MaximumSupported": "1.1.0-alpha",
+    "LatestStable": "1.0.0",
+    "SdkContractVersion": "1.0.0"
+  },
+  "os": "Microsoft Windows NT 10.0.26200.0 / 9974",
+  "platformSupport": {
+    "IsSupported": true,
+    "Reason": null,
+    "AvailableMethods": [
+      "ProcessContainer",
+      "Wslc",
+      "IsolationSession"
+    ]
+  },
+  "availableBackends": [
+    {
+      "Backend": "ProcessContainer",
+      "Tier": "BaseContainer",
+      "Capabilities": [
+        "CaptureDenials",
+        "FilesystemDeniedPaths",
+        "FilesystemEnumeratePaths",
+        "IngressHostLoopbackAllow",
+        "IdentitylessLoopbackProxy"
+      ],
+      "Warnings": []
+    },
+    {
+      "Backend": "Wslc",
+      "Tier": null,
+      "Capabilities": [],
+      "Warnings": []
+    },
+    {
+      "Backend": "IsolationSession",
+      "Tier": null,
+      "Capabilities": [],
+      "Warnings": []
+    },
+    {
+      "Backend": "Hyperlight",
+      "Tier": null,
+      "Capabilities": [],
+      "Warnings": []
+    }
+  ],
+  "probeNull": {
+    "Tier": "BaseContainer",
+    "NeedsDaclAugmentation": false,
+    "Warnings": [],
+    "Probes": {
+      "BaseContainerApiPresent": true,
+      "NativeCaptureAvailable": true,
+      "GuardedCaptureAvailable": false,
+      "BfscfgPresent": false,
+      "BfsCompiledIn": false,
+      "BaseContainerSupportsDenyPaths": true,
+      "BaseContainerSupportsEnumeratePaths": true,
+      "BaseContainerSupportsIngressHostLoopbackAllow": true,
+      "BaseContainerSupportsIdentitylessLoopbackProxy": true,
+      "IsolationSessionAvailable": true,
+      "HyperlightAvailable": true,
+      "UiCapabilities": {
+        "CanBlockClipboardRead": true,
+        "CanBlockClipboardWrite": true,
+        "CanBlockInputInjection": true,
+        "CanBlockInputMethodChanges": true,
+        "CanBlockExternalUiObjects": true,
+        "CanBlockGlobalUiNamespace": true,
+        "CanBlockDesktopSwitching": true,
+        "CanBlockLogoffOrShutdown": true,
+        "CanBlockSystemParameterChanges": true,
+        "CanBlockDisplaySettingsChanges": true
+      }
+    },
+    "Error": null
+  },
+  "probeFreeZone": {
+    "Tier": "BaseContainer",
+    "NeedsDaclAugmentation": false,
+    "Warnings": [],
+    "Probes": {
+      "BaseContainerApiPresent": true,
+      "NativeCaptureAvailable": true,
+      "GuardedCaptureAvailable": false,
+      "BfscfgPresent": false,
+      "BfsCompiledIn": false,
+      "BaseContainerSupportsDenyPaths": true,
+      "BaseContainerSupportsEnumeratePaths": true,
+      "BaseContainerSupportsIngressHostLoopbackAllow": true,
+      "BaseContainerSupportsIdentitylessLoopbackProxy": true,
+      "IsolationSessionAvailable": true,
+      "HyperlightAvailable": true,
+      "UiCapabilities": {
+        "CanBlockClipboardRead": true,
+        "CanBlockClipboardWrite": true,
+        "CanBlockInputInjection": true,
+        "CanBlockInputMethodChanges": true,
+        "CanBlockExternalUiObjects": true,
+        "CanBlockGlobalUiNamespace": true,
+        "CanBlockDesktopSwitching": true,
+        "CanBlockLogoffOrShutdown": true,
+        "CanBlockSystemParameterChanges": true,
+        "CanBlockDisplaySettingsChanges": true
+      }
+    },
+    "Error": null
+  },
+  "probeBrowserUi": {
+    "Tier": "BaseContainer",
+    "NeedsDaclAugmentation": false,
+    "Warnings": [],
+    "Probes": {
+      "BaseContainerApiPresent": true,
+      "NativeCaptureAvailable": true,
+      "GuardedCaptureAvailable": false,
+      "BfscfgPresent": false,
+      "BfsCompiledIn": false,
+      "BaseContainerSupportsDenyPaths": true,
+      "BaseContainerSupportsEnumeratePaths": true,
+      "BaseContainerSupportsIngressHostLoopbackAllow": true,
+      "BaseContainerSupportsIdentitylessLoopbackProxy": true,
+      "IsolationSessionAvailable": true,
+      "HyperlightAvailable": true,
+      "UiCapabilities": {
+        "CanBlockClipboardRead": true,
+        "CanBlockClipboardWrite": true,
+        "CanBlockInputInjection": true,
+        "CanBlockInputMethodChanges": true,
+        "CanBlockExternalUiObjects": true,
+        "CanBlockGlobalUiNamespace": true,
+        "CanBlockDesktopSwitching": true,
+        "CanBlockLogoffOrShutdown": true,
+        "CanBlockSystemParameterChanges": true,
+        "CanBlockDisplaySettingsChanges": true
+      }
+    },
+    "Error": null
+  },
+  "probeIsolationSessionFact": true
+}

@@ -1,0 +1,13 @@
+[19:16:29.585] Core: Core started pid=11588
+[19:16:29.585] Guard: Guard started pid=37892
+[19:16:31.653] Guard pid=37892 exited code=1; crashes in 10min=1; restart in 500 ms
+[19:16:32.240] Guard: Guard started pid=37448
+[19:16:34.430] Guard pid=37448 exited code=1; crashes in 10min=2; restart in 1000 ms
+[19:16:35.508] Guard: Guard started pid=25500
+[19:16:37.218] Guard pid=25500 exited code=1; crashes in 10min=3; restart in 2000 ms
+[19:16:39.302] Guard: Guard started pid=25124
+[19:16:40.025] Core pid=11588 exited code=1; crashes in 10min=1; restart in 500 ms
+[19:16:40.612] Core: Core started pid=18636
+[19:16:43.471] supervisor stopping
+[19:16:43.474] Guard: restarts=3 detect->restart latencies(ms)=[515,1007,2016]
+[19:16:43.474] Core: restarts=1 detect->restart latencies(ms)=[512]

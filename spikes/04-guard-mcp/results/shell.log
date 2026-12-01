@@ -1,0 +1,3 @@
+[shell] GET /api/cards -> 200 [{"id":"T776869","path":"C:\\Users\\snow\\Downloads\\old.zip","reason":"90 \u5929\u672A\u8BBF\u95EE\u7684\u5B89\u88C5\u5305","status":"pending_confirmation"}]
+[shell] confirm T776869 -> 200 {"id":"T776869","path":"C:\\Users\\snow\\Downloads\\old.zip","reason":"90 天未访问的安装包","status":"confirmed_by_user"}
+[shell] PASS 审批通道对 Shell 可用
