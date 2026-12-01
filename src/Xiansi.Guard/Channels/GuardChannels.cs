@@ -34,7 +34,7 @@ public sealed record ChannelEvent(string Channel, int Pid, string? Image, bool A
 /// </list>
 /// 两条管道的 ACL 都只允许当前用户、拒绝网络登录。Guard 不监听任何 TCP 端口（由分析器 XS0002/XS0003 保证）。
 /// </summary>
-public sealed class GuardChannels : IAsyncDisposable
+public sealed partial class GuardChannels : IAsyncDisposable
 {
     private readonly GuardEngine _engine;
     private readonly PeerRegistry _peers;
@@ -48,6 +48,7 @@ public sealed class GuardChannels : IAsyncDisposable
         _engine = engine;
         _peers = peers;
         _o = options;
+        InitControl();
     }
 
     public ConcurrentQueue<ChannelEvent> Events { get; } = new();
@@ -103,8 +104,9 @@ public sealed class GuardChannels : IAsyncDisposable
     }
 
     /// <summary>对端核验：PID（含创建时间、会话、AppContainer、完整性、用户）→ 握手令牌。任何一项不过就断开。</summary>
-    private async Task<PeerFacts?> Admit(string channel, NamedPipeServerStream pipe, PeerRole role, byte[] token)
+    private async Task<PeerFacts?> Admit(string channel, NamedPipeServerStream pipe, PeerRole role)
     {
+        var (token, gen) = Snapshot(role);
         PeerFacts facts;
         try
         {
@@ -130,6 +132,12 @@ public sealed class GuardChannels : IAsyncDisposable
             return null;
         }
 
+        if (!TryTrack(role, pipe, gen))
+        {
+            Record(channel, facts, false, "superseded_by_reregistration");
+            return null;
+        }
+
         Record(channel, facts, true, "ok");
         return facts;
     }
@@ -144,7 +152,7 @@ public sealed class GuardChannels : IAsyncDisposable
 
     private async Task HandleMcp(NamedPipeServerStream pipe)
     {
-        var facts = await Admit("mcp", pipe, PeerRole.Brain, _o.McpToken).ConfigureAwait(false);
+        var facts = await Admit("mcp", pipe, PeerRole.Brain).ConfigureAwait(false);
         if (facts == null)
         {
             return;
@@ -175,7 +183,7 @@ public sealed class GuardChannels : IAsyncDisposable
 
     private async Task HandleApproval(NamedPipeServerStream pipe)
     {
-        var facts = await Admit("approval", pipe, PeerRole.Shell, _o.ApprovalToken).ConfigureAwait(false);
+        var facts = await Admit("approval", pipe, PeerRole.Shell).ConfigureAwait(false);
         if (facts == null)
         {
             return;

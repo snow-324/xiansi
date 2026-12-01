@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Xiansi.Common.Protocol;
 using Xiansi.Guard.Channels;
 using Xiansi.Guard.Engine;
 using Xiansi.Guard.Platform;
@@ -42,21 +43,28 @@ internal static class Program
 
     private static async Task<int> RunAsync(Dictionary<string, string> o)
     {
-        var bootstrapLine = await Console.In.ReadLineAsync().ConfigureAwait(false);
-        if (bootstrapLine == null)
+        // 标准输入：第一行是引导行；之后每一行是 Supervisor 的控制消息（ADR-021）。整个标准输入只用这一个限长读取器。
+        var stdin = new BoundedLineReader(Console.OpenStandardInput(), ControlChannel.MaxLine);
+        var bootstrapLine = await stdin.ReadAsync().ConfigureAwait(false);
+        if (bootstrapLine.Kind != LineKind.Line)
         {
             Console.Error.WriteLine("missing bootstrap line on stdin");
             return 3;
         }
 
-        using var boot = JsonDocument.Parse(bootstrapLine);
+        using var boot = JsonDocument.Parse(bootstrapLine.Text);
         var b = boot.RootElement;
         var settings = new GuardSettings
         {
             DataDir = o.GetValueOrDefault("data", @"D:\Xiansi\data\guard"),
             ConfigPath = o.GetValueOrDefault("config", @"D:\Xiansi\data\guard\config\guard.json"),
         };
-        var services = new GuardServices { Fs = new Win32FileSystem(), RecycleBin = new ShellRecycleBin() };
+        var services = new GuardServices
+        {
+            Fs = new Win32FileSystem(),
+            RecycleBin = new ShellRecycleBin(),
+            Game = o.GetValueOrDefault("game-probe", "on") == "off" ? new NoGameProbe() : new RealGameProbe(),
+        };
         using var engine = GuardEngine.Start(settings, services);
         using var peers = new PeerRegistry();
         peers.Register(PeerRole.Brain, b.GetProperty("brain_pid").GetInt32());
@@ -68,6 +76,7 @@ internal static class Program
             McpToken = System.Text.Encoding.UTF8.GetBytes(b.GetProperty("mcp_token").GetString()!),
             ApprovalToken = System.Text.Encoding.UTF8.GetBytes(b.GetProperty("approval_token").GetString()!),
         });
+        channels.SeedPids(b.GetProperty("brain_pid").GetInt32(), b.GetProperty("shell_pid").GetInt32());
         channels.Start();
         Console.WriteLine("guard ready");
 
@@ -79,12 +88,8 @@ internal static class Program
         };
 
         // 维护：每小时一次（卡片提醒、快照清理）；标准输入关闭（父进程消失）时退出
-        var stdinClosed = Task.Run(async () =>
-        {
-            while (await Console.In.ReadLineAsync().ConfigureAwait(false) != null)
-            {
-            }
-        });
+        var control = new ControlChannel(channels, engine, Console.Out);
+        var stdinClosed = Task.Run(() => control.RunAsync(stdin, stop.Token));
         while (!stop.IsCancellationRequested && !stdinClosed.IsCompleted)
         {
             await Task.WhenAny(stdinClosed, Task.Delay(TimeSpan.FromHours(1), stop.Token).ContinueWith(_ => { }, TaskScheduler.Default)).ConfigureAwait(false);

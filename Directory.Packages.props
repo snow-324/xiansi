@@ -11,5 +11,8 @@
     <PackageVersion Include="xunit.v3" Version="4.0.3" />
     <PackageVersion Include="coverlet.MTP" Version="10.1.1" />
     <PackageVersion Include="FsCheck" Version="3.6.0" />
+    <!-- M2：Shell（ADR-001 锁定的版本） -->
+    <PackageVersion Include="Microsoft.Web.WebView2" Version="1.0.3912.50" />
+    <PackageVersion Include="H.NotifyIcon.Wpf" Version="2.4.1" />
   </ItemGroup>
 </Project>

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- M2：Shell 骨架（WPF + WebView2 + H.NotifyIcon 托盘）。React 界面在 M4；本阶段控制台只放占位页。 -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>Xiansi.Shell</RootNamespace>
+    <AssemblyName>Xiansi.Shell</AssemblyName>
+    <StartupObject>Xiansi.Shell.Program</StartupObject>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- ThemeMode 是 .NET 9 起的实验性 API（ADR-001 已验证可用） -->
+    <NoWarn>$(NoWarn);WPF0001</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" />
+    <PackageReference Include="H.NotifyIcon.Wpf" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Xiansi.Common\Xiansi.Common.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Xiansi.Shell.Tests" />
+  </ItemGroup>
+</Project>

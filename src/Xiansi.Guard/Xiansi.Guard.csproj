@@ -12,6 +12,9 @@
     <PackageReference Include="Microsoft.Windows.CsWin32" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\Xiansi.Common\Xiansi.Common.csproj" />
+  </ItemGroup>
+  <ItemGroup>
     <InternalsVisibleTo Include="Xiansi.Guard.Tests" />
     <InternalsVisibleTo Include="Xiansi.Guard.TestHost" />
   </ItemGroup>
