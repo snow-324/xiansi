@@ -14,5 +14,11 @@
     <!-- M2：Shell（ADR-001 锁定的版本） -->
     <PackageVersion Include="Microsoft.Web.WebView2" Version="1.0.3912.50" />
     <PackageVersion Include="H.NotifyIcon.Wpf" Version="2.4.1" />
+    <!-- M3：模型适配层与向量检索（ADR-005 / ADR-006 / M0 锁定版本，均已在本地 NuGet 缓存） -->
+    <PackageVersion Include="Microsoft.Extensions.AI" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.Extensions.AI.OpenAI" Version="11.0.1" />
+    <PackageVersion Include="OpenAI" Version="2.15.0" />
+    <PackageVersion Include="Anthropic" Version="13.14.0" />
+    <PackageVersion Include="sqlite-vec" Version="0.1.7-alpha.2.1" />
   </ItemGroup>
 </Project>

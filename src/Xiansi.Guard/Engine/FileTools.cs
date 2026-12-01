@@ -11,14 +11,33 @@ public sealed partial class GuardEngine
     internal ToolOutcome ToolStatus()
     {
         var m = TickMode();
-        return ToolOutcome.Ok(new JsonObject
+        var body = new JsonObject
         {
             ["mode"] = m.Mode.ToString(),
             ["mode_expires_at"] = m.ExpiresAt?.ToString("O"),
             ["emergency_stopped"] = m.EmergencyStopped,
             ["integrity_locked"] = m.IntegrityLocked,
             ["breaker"] = AnyTripped(),
-        });
+            ["reviewer_configured"] = _svc.Reviewer.IsConfigured,
+        };
+        if (_svc.Reviewer is ISemanticReviewerMetrics rm)
+        {
+            body["reviewer_calls"] = rm.ReviewCount;
+            body["reviewer_cost_cny"] = Math.Round(rm.TotalCostCny, 6);
+            body["reviewer_recent_costs"] = new JsonArray([.. rm.RecentCosts().Select(c => (JsonNode)new JsonObject
+            {
+                ["id"] = c.Id,
+                ["at_utc"] = c.AtUtc.ToString("O"),
+                ["model"] = c.Model,
+                ["input_tokens"] = c.InputTokens,
+                ["output_tokens"] = c.OutputTokens,
+                ["cost_cny"] = c.CostCny,
+                ["kind"] = c.Kind,
+                ["verdict"] = c.Verdict,
+            })]);
+        }
+
+        return ToolOutcome.Ok(body);
     }
 
     internal ToolOutcome ToolListDir(ToolArgs a)

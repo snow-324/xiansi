@@ -58,6 +58,7 @@ public sealed class CoreRuntime : IDisposable
     private readonly CycleStore _cycles;
     private readonly Func<CoreRuntime, CycleRunner> _runnerFactory;
     private readonly Func<GameVerdict> _game;
+    private readonly Func<WakeSource, string?>? _autonomousGate;
     private readonly CoreRuntimeOptions _o;
     private readonly object _sync = new();
     private readonly HashSet<WakeSource> _autoPending = [];
@@ -68,6 +69,8 @@ public sealed class CoreRuntime : IDisposable
     private bool _pumping;
     private Task _pumpTask = Task.CompletedTask;
     private bool _deferred;
+    private bool _budgetPaused;
+    private string? _budgetPauseReason;
     private DateTimeOffset? _recheckAt;
     private (string Id, string Checkpoint)? _paused;
     private CancellationTokenSource? _cycleCts;
@@ -77,7 +80,7 @@ public sealed class CoreRuntime : IDisposable
     private CoreStatus? _lastPublished;
     private bool _disposed;
 
-    public CoreRuntime(CoreDb db, TimeProvider clock, AlarmStore alarms, ModeStore modes, CycleStore cycles, Func<CoreRuntime, CycleRunner> runnerFactory, Func<GameVerdict> game, CoreRuntimeOptions? options = null)
+    public CoreRuntime(CoreDb db, TimeProvider clock, AlarmStore alarms, ModeStore modes, CycleStore cycles, Func<CoreRuntime, CycleRunner> runnerFactory, Func<GameVerdict> game, CoreRuntimeOptions? options = null, Func<WakeSource, string?>? autonomousGate = null)
     {
         _db = db;
         _clock = clock;
@@ -86,7 +89,44 @@ public sealed class CoreRuntime : IDisposable
         _cycles = cycles;
         _runnerFactory = runnerFactory;
         _game = game;
+        _autonomousGate = autonomousGate;
         _o = options ?? new CoreRuntimeOptions();
+    }
+
+    public bool IsBudgetPaused
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _budgetPaused;
+            }
+        }
+    }
+
+    public string? BudgetPauseReason
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _budgetPauseReason;
+            }
+        }
+    }
+
+    /// <summary>花费阈值更新、关闭或临时放行后调用：立即解除预算暂停并恢复待处理的自主唤醒。</summary>
+    public void NotifyBudgetPolicyChanged()
+    {
+        lock (_sync)
+        {
+            _budgetPaused = false;
+            _budgetPauseReason = null;
+        }
+
+        EnsureAlarm("budget policy changed without a pending alarm");
+        Rearm();
+        Post(TickAsync);
     }
 
     public event Action<CoreStatus>? StatusChanged;
@@ -421,6 +461,26 @@ public sealed class CoreRuntime : IDisposable
 
             WakeLog("ignored", why, source);
             return false;
+        }
+
+        if (_autonomousGate?.Invoke(source) is { } gateWhy)
+        {
+            // 花费触发日/月上限或小时熔断：暂停自主唤醒（保留待处理状态，等阈值放宽/关闭/临时放行或周期重置后恢复；用户指令照常执行）
+            lock (_sync)
+            {
+                _budgetPaused = true;
+                _budgetPauseReason = gateWhy;
+            }
+
+            WakeLog("budget_paused", gateWhy, source);
+            Publish();
+            return false;
+        }
+
+        lock (_sync)
+        {
+            _budgetPaused = false;
+            _budgetPauseReason = null;
         }
 
         var game = Game();

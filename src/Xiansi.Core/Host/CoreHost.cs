@@ -3,11 +3,14 @@ using Xiansi.Common.Games;
 using Xiansi.Common.Processes;
 using Xiansi.Common.Protocol;
 using Xiansi.Core.Alarms;
+using Xiansi.Core.Brain;
 using Xiansi.Core.Cycles;
 using Xiansi.Core.Mcp;
+using Xiansi.Core.Memory;
 using Xiansi.Core.Modes;
 using Xiansi.Core.Storage;
 using Xiansi.Core.Wake;
+using Xiansi.Llm;
 
 namespace Xiansi.Core.Host;
 
@@ -58,6 +61,14 @@ public sealed class CoreHost : IDisposable
     private readonly CoreOptions _o;
     private readonly TextWriter _out;
     private readonly CoreDb _db;
+    private readonly SqliteCostStore _costStore;
+    private readonly BudgetController _budget;
+    private readonly LlmRouter _llm;
+    private readonly OllamaEmbeddingProvider _embedder;
+    private readonly CoreMemoryGitStore _coreMemory;
+    private readonly MemoryStore _memory;
+    private readonly DreamEngine _dream;
+    private readonly BrainDecider _brain;
     private readonly CoreRuntime _runtime;
     private readonly GuardMcpClient _guard;
     private readonly TimeProvider _clock = TimeProvider.System;
@@ -76,10 +87,33 @@ public sealed class CoreHost : IDisposable
         var cycles = new CycleStore(_db, _clock);
         _guard = new GuardMcpClient(m => Log("security", m));
         Func<GameVerdict> game = BuildGameProbe(o);
-        var decider = new StubDecider(o.StubTools, TimeSpan.FromMinutes(o.StubAlarmMinutes));
+
+        // M3：模型路由、花费账本、分层记忆与自研轻量大脑（无配置文件时自动降级为规则引擎，绝不隐式读环境变量 Key）
+        _costStore = new SqliteCostStore(_db.Connection, _db.SyncLock);
+        _budget = new BudgetController(_costStore, _clock);
+        var configStore = LlmConfigStore.ForCoreDataDir(o.DataDir);
+        var loadedLlmCfg = configStore.Load();
+        var z0Ledger = new SqliteZ0DisclosureLedger(_db, _clock);
+        var privacyFilter = new PrivacyFilter(loadedLlmCfg.Privacy, [o.DataDir], z0Ledger);
+        _llm = new LlmRouter(configStore, _budget, privacyFilter);
+        _embedder = new OllamaEmbeddingProvider(timeout: TimeSpan.FromSeconds(2));
+        var search = new MemorySearchEngine(_db, _embedder, _clock);
+        _coreMemory = new CoreMemoryGitStore(Path.Combine(o.DataDir, "memory"));
+        _memory = new MemoryStore(_db, _clock, search, _coreMemory);
+        _dream = new DreamEngine(_memory, _coreMemory, _llm);
+        var cards = new CardTracker(_db, _clock);
+        _brain = new BrainDecider(_llm, _memory, _coreMemory, cards, _dream, new BrainOptions
+        {
+            DefaultAlarmDelay = TimeSpan.FromMinutes(o.StubAlarmMinutes),
+        });
+
         _runtime = new CoreRuntime(_db, _clock, alarms, modes, cycles,
-            rt => new CycleRunner(cycles, alarms, decider, _guard, game, new NoActiveWork(), _clock, abortReason: () => rt.AbortReason),
-            game, new CoreRuntimeOptions { GameRecheck = TimeSpan.FromMinutes(o.GameRecheckMinutes) });
+            rt => new CycleRunner(cycles, alarms, _brain, _guard, game, new NoActiveWork(), _clock, abortReason: () => rt.AbortReason),
+            game,
+            new CoreRuntimeOptions { GameRecheck = TimeSpan.FromMinutes(o.GameRecheckMinutes) },
+            autonomousGate: _ => _budget.CheckAutonomousGate());
+        _budget.BudgetExceeded += alert => Log("budget_alert", $"paused autonomous waking: {string.Join(",", alert.BreachedThresholds)}");
+        _budget.PolicyChanged += () => _runtime.NotifyBudgetPolicyChanged();
         _runtime.StatusChanged += PublishStatus;
         _power = new SystemPowerEvents();
         Alarms = alarms;
@@ -91,6 +125,16 @@ public sealed class CoreHost : IDisposable
     public CycleStore Cycles { get; }
 
     public CoreRuntime Runtime => _runtime;
+
+    public LlmRouter Llm => _llm;
+
+    public BudgetController Budget => _budget;
+
+    public MemoryStore Memory => _memory;
+
+    public CoreMemoryGitStore CoreMemory => _coreMemory;
+
+    public BrainDecider Brain => _brain;
 
     private static Func<GameVerdict> BuildGameProbe(CoreOptions o)
     {
@@ -198,6 +242,8 @@ public sealed class CoreHost : IDisposable
         _power.Dispose();
         _runtime.Dispose();
         _guard.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        _embedder.Dispose();
+        _costStore.Dispose();
         _db.Dispose();
     }
 }

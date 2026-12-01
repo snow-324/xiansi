@@ -54,6 +54,26 @@ public interface IDecider
     Task<Decision> DecideAsync(CycleContext ctx, CancellationToken ct);
 }
 
+/// <summary>
+/// M3 交互式大脑执行器：由 <see cref="Xiansi.Core.Brain.BrainDecider"/> 实现。
+/// 在保留 <see cref="CycleRunner"/> 完整状态机与日志的前提下，支持多轮 LLM 工具调用循环、记忆检索、隐私过滤与污点传播。
+/// </summary>
+public interface IBrainCycleExecutor
+{
+    Task<Xiansi.Core.Brain.BrainCycleExecutionResult> ExecuteCycleAsync(
+        CycleContext ctx,
+        IToolInvoker toolInvoker,
+        AlarmPolicy alarmPolicy,
+        CycleLimits limits,
+        Func<GameVerdict> gameProbe,
+        IActiveWorkReleaser releaser,
+        TimeProvider clock,
+        Action<string, string?> logEvent,
+        Action<CycleState, string?> logStep,
+        Action<int> setToolCalls,
+        CancellationToken ct);
+}
+
 /// <summary>大脑唯一能用的行动方式：经 Guard 的 MCP 工具。本阶段只调用 <c>guard_status</c> 验证连通。</summary>
 public interface IToolInvoker
 {
@@ -204,8 +224,42 @@ public sealed class CycleRunner
         var snapshotGame = _game();
         _store.Step(id, CycleState.Wake, $"source={req.Source} mode={req.Mode} scope={scope} light_only={req.LightOnly}");
         _store.Step(id, CycleState.Snapshot, $"game={snapshotGame}; pending_alarms={_alarms.Pending().Count}" + (req.CommandText != null ? $"; command_id={req.CommandId}" : string.Empty));
-        _store.Step(id, CycleState.Recall, "stub: no memory yet");
         var ctx = new CycleContext(id, req, scope, snapshotGame, _alarms.Pending().Count);
+        if (_decider is IBrainCycleExecutor brain)
+        {
+            return await GuardedAsync(id, async () =>
+            {
+                var r = await brain.ExecuteCycleAsync(
+                    ctx,
+                    _tools,
+                    _alarms.Policy,
+                    _limits,
+                    _game,
+                    _releaser,
+                    _clock,
+                    (step, detail) => _store.Event(id, step, detail),
+                    (state, detail) => _store.Step(id, state, detail),
+                    n => _store.SetToolCalls(id, n),
+                    ct).ConfigureAwait(false);
+
+                if (r.PausedByGame is { } verdict)
+                {
+                    var cp = Checkpoint(req, new Decision([], r.NextAlarmDelay, r.AlarmReason), 0, r.ToolCalls, TimeSpan.Zero);
+                    _store.SetToolCalls(id, r.ToolCalls);
+                    _store.Pause(id, cp, "yielded_to_game");
+                    return new CycleOutcome(id, CycleStatus.PausedGame, "yielded_to_game", r.ToolCalls, verdict);
+                }
+
+                var alarm = _alarms.Set(r.NextAlarmDelay, r.AlarmReason, id);
+                _store.Step(id, CycleState.SetAlarm, alarm.Ok ? $"alarm #{alarm.Alarm!.Id} due {alarm.Alarm.Due:O}" : "alarm_rejected:" + alarm.Rejection);
+                _store.Step(id, CycleState.Sleep);
+                var note = r.LimitNote ?? (alarm.Ok ? null : "alarm_rejected:" + alarm.Rejection);
+                _store.Finish(id, CycleStatus.Completed, note);
+                return new CycleOutcome(id, CycleStatus.Completed, note, r.ToolCalls);
+            }).ConfigureAwait(false);
+        }
+
+        _store.Step(id, CycleState.Recall, "stub: no memory yet");
         return await GuardedAsync(id, async () =>
         {
             _store.Step(id, CycleState.Decide);

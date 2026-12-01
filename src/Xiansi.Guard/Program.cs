@@ -58,6 +58,7 @@ internal static class Program
         {
             Fs = new Win32FileSystem(),
             RecycleBin = new ShellRecycleBin(),
+            Reviewer = LlmSemanticReviewer.FromConfigDir(Path.GetDirectoryName(Path.GetFullPath(settings.ConfigPath))!),
             Game = o.GetValueOrDefault("game-probe", "on") == "off" ? new NoGameProbe() : new RealGameProbe(),
         };
         using var engine = GuardEngine.Start(settings, services);

@@ -9,12 +9,16 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" />
+    <PackageReference Include="Microsoft.Extensions.AI" />
     <PackageReference Include="ModelContextProtocol.Core" />
+    <PackageReference Include="sqlite-vec" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Xiansi.Common\Xiansi.Common.csproj" />
+    <ProjectReference Include="..\Xiansi.Llm\Xiansi.Llm.csproj" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Xiansi.Core.Tests" />
+    <InternalsVisibleTo Include="Xiansi.M3.Tests" />
   </ItemGroup>
 </Project>

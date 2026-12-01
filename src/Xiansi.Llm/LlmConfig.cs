@@ -1,0 +1,258 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Xiansi.Llm;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum LlmProtocol
+{
+    OpenAiCompatible = 0,
+    Anthropic = 1,
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum ModelTier
+{
+    Triage = 0,
+    Main = 1,
+    Deep = 2,
+}
+
+/// <summary>结构化输出方式开关（ADR-005 建议第 1 条）。</summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum StructuredOutputMode
+{
+    JsonSchema = 0,
+    JsonObject = 1,
+    PromptOnly = 2,
+}
+
+/// <summary>
+/// 单个模型接口配置（总方案 13.1）。
+/// Key 二选一：DPAPI 加密保存的 <see cref="EncryptedApiKey"/>，或用户明确填写的环境变量名 <see cref="ApiKeyEnvVar"/>。
+/// 绝不自动探测或读取 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY 等未明确配置的环境变量。
+/// </summary>
+public sealed record ModelEndpointConfig
+{
+    public required string Id { get; init; }
+    public LlmProtocol Protocol { get; init; } = LlmProtocol.OpenAiCompatible;
+    public required string BaseUrl { get; init; }
+    public required string ModelName { get; init; }
+    /// <summary>DPAPI 加密后的 Base64 密文（永不明文落盘）。</summary>
+    public string? EncryptedApiKey { get; init; }
+    /// <summary>用户显式指定的环境变量名；为空时不读取任何环境变量。</summary>
+    public string? ApiKeyEnvVar { get; init; }
+    /// <summary>输入 token 单价（人民币元 / 百万 token）。</summary>
+    public decimal InputPricePerMillionCny { get; init; }
+    /// <summary>输出 token 单价（人民币元 / 百万 token）。</summary>
+    public decimal OutputPricePerMillionCny { get; init; }
+    /// <summary>是否走系统代理（总方案 13.1）。</summary>
+    public bool UseSystemProxy { get; init; }
+    public StructuredOutputMode StructuredOutput { get; init; } = StructuredOutputMode.JsonSchema;
+    public int MaxOutputTokens { get; init; } = 2048;
+    public int TimeoutSeconds { get; init; } = 60;
+    public int MaxRetries { get; init; } = 0;
+
+    public decimal CalculateCostCny(long inputTokens, long outputTokens)
+    {
+        var inCost = Math.Max(0, inputTokens) / 1_000_000m * Math.Max(0m, InputPricePerMillionCny);
+        var outCost = Math.Max(0, outputTokens) / 1_000_000m * Math.Max(0m, OutputPricePerMillionCny);
+        return Math.Round(inCost + outCost, 6, MidpointRounding.AwayFromZero);
+    }
+}
+
+/// <summary>花费控制三道阈值配置（总方案 13.2）：单日 ¥8、单月 ¥60、1 小时飙升熔断 ¥5；每道可单独开关。</summary>
+public sealed record BudgetConfig
+{
+    public decimal DailyLimitCny { get; init; } = 8m;
+    public bool DailyEnabled { get; init; } = true;
+    public decimal MonthlyLimitCny { get; init; } = 60m;
+    public bool MonthlyEnabled { get; init; } = true;
+    public decimal HourlySpikeLimitCny { get; init; } = 5m;
+    public bool HourlySpikeEnabled { get; init; } = true;
+}
+
+/// <summary>隐私过滤扩展配置（总方案 13.3）。</summary>
+public sealed record PrivacyConfig
+{
+    /// <summary>用户按目录开放内容外发的 Z1 只读区根目录列表（默认空：Z1 仅发元数据）。</summary>
+    public IReadOnlyList<string> AllowedZ1ContentRoots { get; init; } = [];
+    /// <summary>Z2 托管区里排除不外发内容的路径片段或后缀（如 .key/.pem/.env/.pfx/.p12）。</summary>
+    public IReadOnlyList<string> ExcludedZ2Extensions { get; init; } = [".key", ".pem", ".pfx", ".p12", ".kdbx", ".env", ".secret"];
+}
+
+/// <summary>
+/// 大模型路由总配置（存放在 D:\Xiansi\data\core\llm.json）。
+/// 首次启动没有任何配置（<see cref="Empty"/>），此时只运行规则引擎。
+/// 只填一个模型时，triage / main / deep 三个档位自动共用该模型。
+/// </summary>
+public sealed record LlmRouterConfig
+{
+    public int Version { get; init; } = 1;
+    public IReadOnlyList<ModelEndpointConfig> Endpoints { get; init; } = [];
+    public string? TriageEndpointId { get; init; }
+    public string? MainEndpointId { get; init; }
+    public string? DeepEndpointId { get; init; }
+    public BudgetConfig Budget { get; init; } = new();
+    public PrivacyConfig Privacy { get; init; } = new();
+
+    public static LlmRouterConfig Empty { get; } = new();
+
+    public bool HasAnyEndpoint => Endpoints.Count > 0;
+
+    /// <summary>按档位解析模型端点；若只配置了一个模型，所有档位共用它。</summary>
+    public ModelEndpointConfig? ResolveTier(ModelTier tier)
+    {
+        if (Endpoints.Count == 0)
+        {
+            return null;
+        }
+
+        var id = tier switch
+        {
+            ModelTier.Triage => TriageEndpointId,
+            ModelTier.Main => MainEndpointId,
+            ModelTier.Deep => DeepEndpointId,
+            _ => MainEndpointId,
+        };
+
+        if (!string.IsNullOrWhiteSpace(id))
+        {
+            var hit = Endpoints.FirstOrDefault(e => string.Equals(e.Id, id, StringComparison.Ordinal));
+            if (hit != null)
+            {
+                return hit;
+            }
+        }
+
+        // 只填一个模型时，所有档位共用它
+        if (Endpoints.Count == 1)
+        {
+            return Endpoints[0];
+        }
+
+        // 若该档位未指定，回退到 main，再回退到第一个可用端点
+        if (!string.IsNullOrWhiteSpace(MainEndpointId))
+        {
+            var main = Endpoints.FirstOrDefault(e => string.Equals(e.Id, MainEndpointId, StringComparison.Ordinal));
+            if (main != null)
+            {
+                return main;
+            }
+        }
+
+        return Endpoints[0];
+    }
+}
+
+/// <summary>
+/// 模型配置文件读写接口（放在 D:\Xiansi\data\core\llm.json；界面在 M4 做，M3 提供读写接口）。
+/// 支持安全保存 DPAPI 加密 Key，以及显式环境变量解析。
+/// </summary>
+public sealed class LlmConfigStore
+{
+    public const string DefaultFileName = "llm.json";
+
+    public static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        WriteIndented = true,
+        ReadCommentHandling = JsonCommentHandling.Disallow,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    private readonly string _path;
+    private readonly ISecretProtector _protector;
+    private readonly Func<string, string?> _envLookup;
+
+    public LlmConfigStore(string path, ISecretProtector? protector = null, Func<string, string?>? envLookup = null)
+    {
+        _path = path;
+        _protector = protector ?? new DpapiSecretProtector();
+        _envLookup = envLookup ?? Environment.GetEnvironmentVariable;
+    }
+
+    public string ConfigPath => _path;
+
+    public static LlmConfigStore ForCoreDataDir(string coreDataDir, ISecretProtector? protector = null, Func<string, string?>? envLookup = null) =>
+        new(Path.Combine(coreDataDir, DefaultFileName), protector, envLookup);
+
+    /// <summary>读取配置；文件不存在时返回空配置（首次启动没有任何配置 → 只跑规则引擎）。</summary>
+    public LlmRouterConfig Load()
+    {
+        if (!File.Exists(_path))
+        {
+            return LlmRouterConfig.Empty;
+        }
+
+        var json = File.ReadAllText(_path);
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return LlmRouterConfig.Empty;
+        }
+
+        return JsonSerializer.Deserialize<LlmRouterConfig>(json, JsonOptions) ?? LlmRouterConfig.Empty;
+    }
+
+    /// <summary>原子写入配置（临时文件 + 替换）。</summary>
+    public void Save(LlmRouterConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var dir = Path.GetDirectoryName(_path);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        var tmp = _path + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(config, JsonOptions));
+        File.Move(tmp, _path, overwrite: true);
+    }
+
+    /// <summary>把明文 Key 用 DPAPI 加密并返回更新后的端点配置（不在配置中保留明文）。</summary>
+    public ModelEndpointConfig WithProtectedKey(ModelEndpointConfig endpoint, string plaintextApiKey)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        if (string.IsNullOrWhiteSpace(plaintextApiKey))
+        {
+            throw new ArgumentException("API key cannot be empty", nameof(plaintextApiKey));
+        }
+
+        return endpoint with
+        {
+            EncryptedApiKey = _protector.Protect(plaintextApiKey),
+            ApiKeyEnvVar = null,
+        };
+    }
+
+    /// <summary>
+    /// 解析端点的可用 Key：
+    /// 1) 优先解密 <see cref="ModelEndpointConfig.EncryptedApiKey"/>；
+    /// 2) 否则仅读取用户显式指定的 <see cref="ModelEndpointConfig.ApiKeyEnvVar"/>；
+    /// 3) 二者都未配置或为空则返回 null（绝不自动回退到 DEEPSEEK_API_KEY 等默认环境变量）。
+    /// </summary>
+    public string? ResolveApiKey(ModelEndpointConfig endpoint)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        if (!string.IsNullOrWhiteSpace(endpoint.EncryptedApiKey))
+        {
+            try
+            {
+                var plain = _protector.Unprotect(endpoint.EncryptedApiKey);
+                return string.IsNullOrWhiteSpace(plain) ? null : plain;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(endpoint.ApiKeyEnvVar))
+        {
+            var val = _envLookup(endpoint.ApiKeyEnvVar.Trim());
+            return string.IsNullOrWhiteSpace(val) ? null : val;
+        }
+
+        return null;
+    }
+}

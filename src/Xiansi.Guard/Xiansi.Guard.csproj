@@ -13,9 +13,11 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Xiansi.Common\Xiansi.Common.csproj" />
+    <ProjectReference Include="..\Xiansi.Llm\Xiansi.Llm.csproj" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Xiansi.Guard.Tests" />
     <InternalsVisibleTo Include="Xiansi.Guard.TestHost" />
+    <InternalsVisibleTo Include="Xiansi.M3.Tests" />
   </ItemGroup>
 </Project>
