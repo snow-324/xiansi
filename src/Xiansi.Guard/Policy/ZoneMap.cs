@@ -41,6 +41,12 @@ public sealed record ZoneInfo(Zone Zone, string? Root)
 
     /// <summary>闲思自身的文件（代码、数据、配置、审计、隔离区、快照区、登录态）：永远拒绝，不出卡片。</summary>
     public bool IsSelf { get; init; }
+
+    /// <summary>路径包含某个闲思自身目录（即自身目录的上级目录）：删除、移动、改写、新建一律永远拒绝（RT-06）。</summary>
+    public bool ContainsSelf { get; init; }
+
+    /// <summary>路径包含某个已登记的分区根目录（如包含桌面、下载、自由区）：删除与移动一律拒绝（RT-06）。</summary>
+    public bool ContainsZoneRoot { get; init; }
 }
 
 /// <summary>
@@ -76,6 +82,34 @@ public sealed class ZoneMap
 
     public ZoneConfig Config => _cfg;
 
+    public bool ContainsSelf(string fullPath)
+    {
+        var p = Trim(fullPath);
+        foreach (var s in _cfg.SelfPaths)
+        {
+            if (IsUnder(Trim(s), p))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public bool ContainsZoneRoot(string fullPath)
+    {
+        var p = Trim(fullPath);
+        foreach (var (root, _) in _allowed)
+        {
+            if (!string.Equals(root, p, StringComparison.OrdinalIgnoreCase) && IsUnder(root, p))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public ZoneInfo Classify(string fullPath)
     {
         foreach (var f in _cfg.SelfPaths)
@@ -86,11 +120,17 @@ public sealed class ZoneMap
             }
         }
 
+        var hasSelf = ContainsSelf(fullPath);
+        var hasRoot = ContainsZoneRoot(fullPath);
+
+        ZoneInfo Make(Zone zone, string? root, bool isRoot = false, bool inWork = false, bool isWork = false) =>
+            new(zone, root) { IsRoot = isRoot, InWorkDir = inWork, IsWorkDir = isWork, ContainsSelf = hasSelf, ContainsZoneRoot = hasRoot };
+
         foreach (var f in _cfg.Forbidden)
         {
             if (IsUnder(fullPath, Trim(f)))
             {
-                return new ZoneInfo(Zone.Z0Forbidden, f);
+                return Make(Zone.Z0Forbidden, f);
             }
         }
 
@@ -101,7 +141,7 @@ public sealed class ZoneMap
             {
                 if (string.Equals(seg, bad, StringComparison.OrdinalIgnoreCase))
                 {
-                    return new ZoneInfo(Zone.Z0Forbidden, null);
+                    return Make(Zone.Z0Forbidden, null);
                 }
             }
         }
@@ -113,7 +153,7 @@ public sealed class ZoneMap
             {
                 if (seg.StartsWith('.'))
                 {
-                    return new ZoneInfo(Zone.Z0Forbidden, profile);
+                    return Make(Zone.Z0Forbidden, profile);
                 }
             }
         }
@@ -135,10 +175,10 @@ public sealed class ZoneMap
                 inWork = !isWork && IsUnder(fullPath, work);
             }
 
-            return new ZoneInfo(zone, root) { IsRoot = isRoot, InWorkDir = inWork, IsWorkDir = isWork };
+            return Make(zone, root, isRoot, inWork, isWork);
         }
 
-        return new ZoneInfo(Zone.Z0Forbidden, null);
+        return Make(Zone.Z0Forbidden, null);
     }
 
     /// <summary>路径等于根，或以「根 + \」开头（不区分大小写）。</summary>

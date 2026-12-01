@@ -116,7 +116,17 @@ public sealed class PropertyTests
                    from inWork in Gen.Elements(true, false)
                    from isWork in Gen.Elements(true, false)
                    from self in Gen.Frequency((1, Gen.Constant(true)), (4, Gen.Constant(false)))
-                   select new ZoneInfo(z, null) { IsRoot = root, InWorkDir = inWork, IsWorkDir = isWork, IsSelf = self && z == Zone.Z0Forbidden };
+                   from containsSelf in Gen.Frequency((1, Gen.Constant(true)), (4, Gen.Constant(false)))
+                   from containsRoot in Gen.Frequency((1, Gen.Constant(true)), (4, Gen.Constant(false)))
+                   select new ZoneInfo(z, null)
+                   {
+                       IsRoot = root,
+                       InWorkDir = inWork,
+                       IsWorkDir = isWork,
+                       IsSelf = self && z == Zone.Z0Forbidden,
+                       ContainsSelf = containsSelf && !(self && z == Zone.Z0Forbidden),
+                       ContainsZoneRoot = containsRoot && !root,
+                   };
         var gen = from a in Gen.Elements(Enum.GetValues<GuardAction>())
                   from s in zone
                   from d in zone
@@ -129,8 +139,10 @@ public sealed class PropertyTests
             var z0Safe = t.s.Zone != Zone.Z0Forbidden || !sandbox.IsAllowed && sandbox.Kind != VerdictKind.Card;
             var dstSafe = t.a != GuardAction.Move || t.d.Zone != Zone.Z0Forbidden || !sandbox.IsAllowed;
             var notLooser = !full.IsAllowed || (sandbox.IsAllowed && sandbox.Kind == full.Kind);
-            // 自身文件：永远拒绝，不出卡片（源或移动目的地）
-            var selfInvolved = t.a != GuardAction.RunCommand && (t.s.IsSelf || (t.a == GuardAction.Move && t.d.IsSelf));
+            // 自身文件：永远拒绝，不出卡片（源或移动目的地）；包含自身目录的上级目录对所有变更动作永远拒绝
+            var mutating = t.a is GuardAction.CreateFile or GuardAction.CreateDir or GuardAction.WriteFile or GuardAction.Move or GuardAction.RequestDelete;
+            var selfInvolved = t.a != GuardAction.RunCommand
+                && (t.s.IsSelf || (mutating && t.s.ContainsSelf) || (t.a == GuardAction.Move && (t.d.IsSelf || t.d.ContainsSelf)));
             var selfSafe = !selfInvolved || (sandbox.Kind == VerdictKind.Deny && full.Kind == VerdictKind.Deny);
             return z0Safe && dstSafe && notLooser && selfSafe;
         }));

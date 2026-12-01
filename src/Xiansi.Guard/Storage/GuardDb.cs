@@ -113,10 +113,14 @@ public sealed class GuardDb : IDisposable
             CREATE TABLE IF NOT EXISTS breakers(name TEXT PRIMARY KEY, tripped_at TEXT NOT NULL, reason TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS delete_requests(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, original_path TEXT NOT NULL, snapshot_path TEXT NOT NULL,
-                kind TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL, purged INTEGER NOT NULL DEFAULT 0);
+                kind TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL, purged INTEGER NOT NULL DEFAULT 0, zone TEXT NOT NULL DEFAULT 'Z3Free');
+            CREATE TABLE IF NOT EXISTS guard_moves(id INTEGER PRIMARY KEY AUTOINCREMENT, volume_serial TEXT NOT NULL, file_id TEXT NOT NULL,
+                original_path TEXT NOT NULL, new_path TEXT NOT NULL, is_dir INTEGER NOT NULL, moved_at TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS ix_guard_moves_fid ON guard_moves(volume_serial, file_id);
+            CREATE INDEX IF NOT EXISTS ix_guard_moves_at ON guard_moves(moved_at);
             CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0);
             """);
-        // 旧库补列（M1 第一次提交时还没有越权卡片）
+        // 旧库补列（M1 第一次提交时还没有越权卡片；M1 修复轮补快照原分区）
         var cols = Query("PRAGMA table_info(cards)", r => r.GetString(1));
         foreach (var col in new[] { "payload_json", "result_json" })
         {
@@ -124,6 +128,12 @@ public sealed class GuardDb : IDisposable
             {
                 Exec("ALTER TABLE cards ADD COLUMN " + col + " TEXT;");
             }
+        }
+
+        var snapCols = Query("PRAGMA table_info(snapshots)", r => r.GetString(1));
+        if (!snapCols.Contains("zone"))
+        {
+            Exec("ALTER TABLE snapshots ADD COLUMN zone TEXT NOT NULL DEFAULT 'Z3Free';");
         }
 
         if (GetMeta("schema_version") == null)
@@ -208,6 +218,11 @@ public sealed class AuditLog
     /// </summary>
     public string? Verify(long fromSeq = 1)
     {
+        if (fromSeq < 1)
+        {
+            return "audit_rebase_invalid";
+        }
+
         var prev = Genesis;
         long expectSeq = fromSeq;
         string? err = null;
@@ -226,6 +241,13 @@ public sealed class AuditLog
 
                 if (seq == fromSeq && fromSeq > 1)
                 {
+                    // RT-12a：重新锚定的起点必须是 Shell 显式确认完整性后写入的 integrity_accepted 记录
+                    if (r.GetString(2) != "integrity_accepted" || r.GetString(3) != "shell")
+                    {
+                        err = $"audit_rebase_invalid at seq {seq}";
+                        break;
+                    }
+
                     prev = r.GetString(5);
                 }
 
@@ -251,6 +273,11 @@ public sealed class AuditLog
         if (err != null)
         {
             return err;
+        }
+
+        if (fromSeq > 1 && lastSeq == 0)
+        {
+            return "audit_rebase_invalid";
         }
 
         if (!File.Exists(_anchorPath))

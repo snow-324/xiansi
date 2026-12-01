@@ -57,14 +57,27 @@ public enum HandleAccess
     Write = 8,
 }
 
-/// <summary>回收站。生产实现走 Shell；测试里用替身（不能碰真实回收站）。</summary>
+/// <summary>移入回收站的凭据：回收站里的新项（$R…）、元数据文件（$I…）、原路径与原始大小（RT-01）。</summary>
+public sealed record RecycleReceipt(string BinItemPath, string InfoFilePath, string OriginalPath, long OriginalSize);
+
+/// <summary>回收站。生产实现走短命辅助进程 + IFileOperation 进度回调；测试里用替身（不能碰真实回收站）。</summary>
 public interface IRecycleBin
 {
-    /// <summary>把文件或文件夹移入回收站。放不进（容量不够、该卷禁用回收站）时必须抛异常，绝不能退化为永久删除。</summary>
+    /// <summary>把文件或文件夹移入回收站。放不进（容量不够、该卷禁用回收站、路径过长）时必须抛异常，绝不能退化为永久删除。</summary>
     void Recycle(string path);
 
     /// <summary>回收站里是否有该项；不能确定时返回 null。</summary>
     bool? Contains(string originalPath);
+
+    /// <summary>
+    /// 移入回收站并返回可核验凭据；若原项已消失但无法证实进入回收站，返回 null（引擎必须判定为 DeletedUnverified 并告警）。
+    /// 未覆写本方法的测试替身退化为调用 <see cref="Recycle"/> 后用 <see cref="Contains"/> 核验。
+    /// </summary>
+    RecycleReceipt? RecycleVerified(string path, string? expectedFileId = null)
+    {
+        Recycle(path);
+        return Contains(path) == true ? new RecycleReceipt("", "", path, 0) : null;
+    }
 }
 
 /// <summary>游戏检查（流水线第 7 步）留接口：M2 接入 ADR-007 的判定。</summary>

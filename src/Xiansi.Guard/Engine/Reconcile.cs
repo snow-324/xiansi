@@ -10,8 +10,9 @@ public sealed partial class GuardEngine
     /// <summary>
     /// 启动对账（崩溃安全）：对每条「已开始未完成」的意图，看磁盘上的实际情况，决定回滚还是补完；
     /// 判断不了的告警。保证强杀之后不丢文件，也不残留半完成的状态。
+    /// RT-11：完整性锁定时只判定并告警，不做任何破坏性文件操作（不删临时文件、不覆盖恢复快照）。
     /// </summary>
-    private void Reconcile()
+    private void Reconcile(bool integrityLocked)
     {
         var open = _db.Query("SELECT id,kind,payload_json FROM intents WHERE state='begun' ORDER BY created_at",
             r => (Id: r.GetString(0), Kind: Enum.Parse<IntentKind>(r.GetString(1)), Payload: r.GetString(2)));
@@ -38,51 +39,67 @@ public sealed partial class GuardEngine
             }
 
             ReconcileOutcome outcome;
-            switch (kind)
+            if (integrityLocked)
             {
-                case IntentKind.WriteViaTemp:
-                    {
-                        var temp = S("temp");
-                        var tempExists = temp != null && _svc.Fs.Exists(temp);
-                        outcome = ReconcilePolicy.Decide(kind, tempExists, target != null && _svc.Fs.Exists(target), !tempExists, null);
-                        if (outcome == ReconcileOutcome.RolledBack && tempExists)
+                // RT-11：完整性锁定时不做破坏性对账动作，一律告警留给人工核查
+                outcome = ReconcileOutcome.NeedsAttention;
+            }
+            else
+            {
+                switch (kind)
+                {
+                    case IntentKind.WriteViaTemp:
                         {
-                            DeleteOwnTemp(temp!);
+                            var temp = S("temp");
+                            var tempExists = temp != null && _svc.Fs.Exists(temp);
+                            outcome = ReconcilePolicy.Decide(kind, tempExists, target != null && _svc.Fs.Exists(target), !tempExists, null);
+                            if (outcome == ReconcileOutcome.RolledBack && tempExists)
+                            {
+                                // RT-11：只删符合 Guard 命名规则（~xiansi-<24hex>.tmp）且位于目标同目录的临时文件
+                                if (PathSyntax.IsGuardTempPath(temp, target))
+                                {
+                                    DeleteOwnTemp(temp!);
+                                }
+                                else
+                                {
+                                    outcome = ReconcileOutcome.NeedsAttention;
+                                }
+                            }
+
+                            break;
                         }
 
+                    case IntentKind.CreateDir:
+                        outcome = ReconcilePolicy.Decide(kind, false, target != null && _svc.Fs.Exists(target), true, null);
                         break;
-                    }
 
-                case IntentKind.CreateDir:
-                    outcome = ReconcilePolicy.Decide(kind, false, target != null && _svc.Fs.Exists(target), true, null);
-                    break;
-
-                case IntentKind.WriteInPlace:
-                    {
-                        var snap = S("snapshot");
-                        outcome = ReconcilePolicy.Decide(kind, snap != null && _svc.Fs.Exists(snap), false, false, null);
-                        if (outcome == ReconcileOutcome.RolledBack && !RestoreFromSnapshot(target!, fileId, snap!))
+                    case IntentKind.WriteInPlace:
                         {
-                            outcome = ReconcileOutcome.NeedsAttention;
+                            var snap = S("snapshot");
+                            outcome = ReconcilePolicy.Decide(kind, snap != null && _svc.Fs.Exists(snap), false, false, null);
+                            if (outcome == ReconcileOutcome.RolledBack && !RestoreFromSnapshot(target!, fileId, snap!))
+                            {
+                                outcome = ReconcileOutcome.NeedsAttention;
+                            }
+
+                            break;
                         }
 
-                        break;
-                    }
+                    case IntentKind.Recycle:
+                        {
+                            var srcSame = Same(source);
+                            outcome = ReconcilePolicy.Decide(kind, srcSame, false, false, srcSame ? null : _svc.RecycleBin.Contains(source!));
+                            break;
+                        }
 
-                case IntentKind.Recycle:
-                    {
-                        var srcSame = Same(source);
-                        outcome = ReconcilePolicy.Decide(kind, srcSame, false, false, srcSame ? null : _svc.RecycleBin.Contains(source!));
+                    default:
+                        outcome = ReconcilePolicy.Decide(kind, Same(source), Same(target), Same(target), null);
                         break;
-                    }
-
-                default:
-                    outcome = ReconcilePolicy.Decide(kind, Same(source), Same(target), Same(target), null);
-                    break;
+                }
             }
 
             using var tx = _db.Begin();
-            if (card != null)
+            if (card != null && !integrityLocked)
             {
                 var fixedCard = ReconcileCard(card, kind, outcome, target);
                 UpdateCard(tx, fixedCard);
@@ -94,20 +111,30 @@ public sealed partial class GuardEngine
 
             if (outcome == ReconcileOutcome.NeedsAttention)
             {
-                AddAlert(tx, "reconcile", $"{kind} {source ?? target}: needs attention");
+                var msg = integrityLocked
+                    ? $"{kind} {source ?? target}: skipped destructive reconcile while integrity locked"
+                    : $"{kind} {source ?? target}: needs attention";
+                AddAlert(tx, "reconcile", msg);
             }
 
-            _db.Exec("UPDATE intents SET state='reconciled', outcome=$o, updated_at=$a WHERE id=$i", tx,
-                ("$o", outcome.ToString()), ("$a", GuardDb.Ts(Now)), ("$i", id));
-            _audit.Append(tx, "reconciled", "guard", new { intent = id, kind = kind.ToString(), outcome = outcome.ToString(), card_id = cardId, source, target });
+            if (!integrityLocked)
+            {
+                _db.Exec("UPDATE intents SET state='reconciled', outcome=$o, updated_at=$a WHERE id=$i", tx,
+                    ("$o", outcome.ToString()), ("$a", GuardDb.Ts(Now)), ("$i", id));
+            }
+
+            _audit.Append(tx, "reconciled", "guard", new { intent = id, kind = kind.ToString(), outcome = outcome.ToString(), card_id = cardId, source, target, integrity_locked = integrityLocked });
             tx.Commit();
             _audit.FlushAnchor();
         }
 
-        // 理论上不会出现：卡片停在 Executing 但没有对应的未完成意图 → 退回待确认
-        foreach (var c in LoadCards("state='Executing'"))
+        if (!integrityLocked)
         {
-            UpdateCard(null, c with { State = CardState.Pending, Action = CardAction.None, LastError = "reconciled_without_intent" });
+            // 理论上不会出现：卡片停在 Executing 但没有对应的未完成意图 → 退回待确认
+            foreach (var c in LoadCards("state='Executing'"))
+            {
+                UpdateCard(null, c with { State = CardState.Pending, Action = CardAction.None, LastError = "reconciled_without_intent" });
+            }
         }
     }
 
@@ -126,10 +153,20 @@ public sealed partial class GuardEngine
                     : card with { State = CardState.Pending, Action = CardAction.None, LastError = "interrupted" };
 
             case IntentKind.Recycle:
+                if (outcome == ReconcileOutcome.RolledForward)
+                {
+                    return card with { State = CardState.Recycled, Action = CardAction.None };
+                }
+
+                // RT-01b：无法证实进回收站绝不按已回收补完，记为 DeletedUnverified
+                return outcome == ReconcileOutcome.RolledBack
+                    ? card with { State = CardState.Pending, Action = CardAction.None, LastError = "interrupted" }
+                    : card with { State = CardState.DeletedUnverified, Action = CardAction.None, LastError = "recycle_unverified_after_crash" };
+
             case IntentKind.PermanentDelete:
                 if (outcome == ReconcileOutcome.RolledForward)
                 {
-                    return card with { State = kind == IntentKind.Recycle ? CardState.Recycled : CardState.PermanentlyDeleted, Action = CardAction.None };
+                    return card with { State = CardState.PermanentlyDeleted, Action = CardAction.None };
                 }
 
                 // 回滚：回到待确认，需要你重新确认（永久删除也要重新走两次确认）
@@ -161,11 +198,27 @@ public sealed partial class GuardEngine
         {
             using var t = _svc.Fs.OpenVerified(target, fileId, HandleAccess.Write);
             using var s = _svc.Fs.OpenVerified(snapshot, null, HandleAccess.ReadShared);
-            var data = _svc.Fs.Read(s, int.MaxValue, out _);
-            _svc.Fs.Write(t, data);
+            // 流式复制恢复快照，避免大文件一次读进内存
+            var len = RandomAccess.GetLength(s.Handle);
+            RandomAccess.SetLength(t.Handle, len);
+            var buf = new byte[81920];
+            long off = 0;
+            while (off < len)
+            {
+                var r = RandomAccess.Read(s.Handle, buf, off);
+                if (r == 0)
+                {
+                    break;
+                }
+
+                RandomAccess.Write(t.Handle, buf.AsSpan(0, r), off);
+                off += r;
+            }
+
+            RandomAccess.FlushToDisk(t.Handle);
             return true;
         }
-        catch (GuardIoException)
+        catch (Exception ex) when (ex is GuardIoException or IOException)
         {
             return false;
         }

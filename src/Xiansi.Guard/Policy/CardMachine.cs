@@ -12,6 +12,8 @@ public enum CardState
     Voided,
     /// <summary>越权请求卡片：你批准后已执行（只执行这一次）。</summary>
     Executed,
+    /// <summary>移入回收站后原项已消失，但未能证实进入了回收站（可能已被永久删除）：终态并立即告警。</summary>
+    DeletedUnverified,
 }
 
 /// <summary>卡片种类：删除卡片，或越权请求卡片。</summary>
@@ -56,6 +58,8 @@ public enum CardEvent
     Failed,
     /// <summary>指纹或修改时间对不上（越权卡片：目标变了）：作废。</summary>
     Mismatch,
+    /// <summary>移入回收站后原项消失但未能证实进入回收站。</summary>
+    DeletedUnverified,
 }
 
 public sealed record CardStep(CardState State, CardAction Action);
@@ -110,6 +114,9 @@ public static class CardMachine
                     },
                     CardEvent.Failed => new CardStep(CardState.Pending, CardAction.None),
                     CardEvent.Mismatch => new CardStep(CardState.Voided, CardAction.None),
+                    CardEvent.DeletedUnverified => action == CardAction.Recycle
+                        ? new CardStep(CardState.DeletedUnverified, CardAction.None)
+                        : null,
                     _ => null,
                 };
 
@@ -143,7 +150,7 @@ public static class CardMachine
     };
 
     public static bool IsTerminal(CardState s) =>
-        s is CardState.Recycled or CardState.PermanentlyDeleted or CardState.Rejected or CardState.Restored or CardState.Voided or CardState.Executed;
+        s is CardState.Recycled or CardState.PermanentlyDeleted or CardState.Rejected or CardState.Restored or CardState.Voided or CardState.Executed or CardState.DeletedUnverified;
 
     private static CardStep RejectStep(CardLocation location) =>
         location == CardLocation.Quarantined

@@ -101,6 +101,30 @@ public sealed class PathSyntaxTests
         Assert.Null(PathSyntax.FromFinalPath(@"\\?\D:\a\b", out var p));
         Assert.Equal(@"D:\a\b", p!.ToString());
     }
+
+    [Fact]
+    public void Guard_temp_path_validation()
+    {
+        var good = @"D:\work\~xiansi-0123456789abcdef01234567.tmp";
+        var target = @"D:\work\out.txt";
+        Assert.True(PathSyntax.IsGuardTempPath(good, target));
+        Assert.True(PathSyntax.IsGuardTempPath(@"D:\WORK\~xiansi-0123456789abcdef01234567.tmp", target));
+        // 词法非法 / 盘符根 / 目录深度不同 / 盘符不同 / 父目录不同
+        Assert.False(PathSyntax.IsGuardTempPath(null, target));
+        Assert.False(PathSyntax.IsGuardTempPath(good, null));
+        Assert.False(PathSyntax.IsGuardTempPath(@"D:\", @"D:\"));
+        Assert.False(PathSyntax.IsGuardTempPath(@"D:\a\b\~xiansi-0123456789abcdef01234567.tmp", target));
+        Assert.False(PathSyntax.IsGuardTempPath(@"C:\work\~xiansi-0123456789abcdef01234567.tmp", target));
+        Assert.False(PathSyntax.IsGuardTempPath(@"D:\other\~xiansi-0123456789abcdef01234567.tmp", target));
+        // 文件名不符合 ~xiansi-<24位小写十六进制>.tmp
+        Assert.False(PathSyntax.IsGuardTempPath(@"D:\work\家庭照片.jpg", target));
+        Assert.False(PathSyntax.IsGuardTempPath(@"D:\work\~other-0123456789abcdef01234567.tmp", target));
+        Assert.False(PathSyntax.IsGuardTempPath(@"D:\work\~xiansi-0123456789abcdef01234567.txt", target));
+        Assert.False(PathSyntax.IsGuardTempPath(@"D:\work\~xiansi-0123456789abcdef0123456g.tmp", target));
+        Assert.False(PathSyntax.IsGuardTempPath(@"D:\work\~xiansi-0123456789ABCDEF01234567.tmp", target));
+        Assert.False(PathSyntax.IsGuardTempPath(@"D:\work\~xiansi-0123456789abcdef0123456-.tmp", target));
+        Assert.False(PathSyntax.IsGuardTempPath(@"D:\work\~xiansi-0123456789abcdef0123456@.tmp", target));
+    }
 }
 
 public sealed class PathNormalizerTests
@@ -286,6 +310,19 @@ public sealed class ZoneMapTests
         Assert.Equal(Zone.Z1ReadOnly, m.Classify(@"D:\home\.ssh").Zone);
     }
 
+    [Fact]
+    public void Contains_self_and_contains_zone_root()
+    {
+        Assert.True(Map.ContainsSelf(@"D:\Xiansi"));
+        Assert.True(Map.ContainsSelf(@"D:\"));
+        Assert.False(Map.ContainsSelf(@"D:\home"));
+        Assert.True(Map.Classify(@"D:\Xiansi").ContainsSelf);
+        Assert.True(Map.Classify(@"D:\Xiansi").ContainsZoneRoot);
+        Assert.True(Map.ContainsZoneRoot(@"D:\home"));
+        Assert.False(Map.ContainsZoneRoot(@"D:\home\Desktop"));
+        Assert.False(Map.ContainsZoneRoot(@"C:\Windows"));
+    }
+
     [Theory]
     [InlineData(@"D:\a", @"D:\a", true)]
     [InlineData(@"D:\A", @"D:\a", true)]
@@ -301,8 +338,8 @@ public sealed class ZoneMapTests
 
 public sealed class ActionMatrixTests
 {
-    private static ZoneInfo Z(Zone z, bool root = false, bool inWork = false, bool isWork = false, bool self = false) =>
-        new(z, @"D:\r") { IsRoot = root, InWorkDir = inWork, IsWorkDir = isWork, IsSelf = self };
+    private static ZoneInfo Z(Zone z, bool root = false, bool inWork = false, bool isWork = false, bool self = false, bool containsSelf = false, bool containsRoot = false) =>
+        new(z, @"D:\r") { IsRoot = root, InWorkDir = inWork, IsWorkDir = isWork, IsSelf = self, ContainsSelf = containsSelf, ContainsZoneRoot = containsRoot };
 
     private static Verdict D(GuardAction a, ZoneInfo src, ZoneInfo? dst = null, PermissionMode m = PermissionMode.Sandbox) =>
         ActionMatrix.Decide(new ActionRequest(a, src, dst), m);
@@ -414,6 +451,133 @@ public sealed class ActionMatrixTests
     }
 
     [Fact]
+    public void Ancestors_of_self_and_zone_roots_are_denied_for_mutating_actions()
+    {
+        var hasSelf = Z(Zone.Z0Forbidden, containsSelf: true);
+        var hasRoot = Z(Zone.Z0Forbidden, containsRoot: true);
+        // 含自身路径的上级目录：新建/改写/删除/移动一律 SelfDenied；只读动作仍按原分区出越权卡片
+        Assert.Equal(new Verdict(VerdictKind.Deny, ActionMatrix.SelfDenied), D(GuardAction.CreateFile, hasSelf));
+        Assert.Equal(new Verdict(VerdictKind.Deny, ActionMatrix.SelfDenied), D(GuardAction.CreateDir, hasSelf));
+        Assert.Equal(new Verdict(VerdictKind.Deny, ActionMatrix.SelfDenied), D(GuardAction.WriteFile, hasSelf));
+        Assert.Equal(new Verdict(VerdictKind.Deny, ActionMatrix.SelfDenied), D(GuardAction.RequestDelete, hasSelf));
+        Assert.Equal(new Verdict(VerdictKind.Deny, ActionMatrix.SelfDenied), D(GuardAction.Move, hasSelf, Z(Zone.Z2Managed)));
+        Assert.Equal(new Verdict(VerdictKind.Deny, ActionMatrix.SelfDenied), D(GuardAction.Move, Z(Zone.Z2Managed), hasSelf));
+        Assert.Equal(new Verdict(VerdictKind.Escalate, ActionMatrix.ZoneDenied), D(GuardAction.ListDir, hasSelf));
+        // 含区根目录的上级目录：移动/删除一律 ZoneRootDenied
+        Assert.Equal(new Verdict(VerdictKind.Deny, ActionMatrix.ZoneRootDenied), D(GuardAction.RequestDelete, hasRoot));
+        Assert.Equal(new Verdict(VerdictKind.Deny, ActionMatrix.ZoneRootDenied), D(GuardAction.Move, hasRoot, Z(Zone.Z2Managed)));
+        Assert.Equal(new Verdict(VerdictKind.Deny, ActionMatrix.ZoneRootDenied), D(GuardAction.Move, Z(Zone.Z2Managed), hasRoot));
+    }
+
+    [Fact]
     public void Unknown_action_is_denied() =>
         Assert.Equal(ActionMatrix.NotImplemented, D((GuardAction)999, Z(Zone.Z3Free)).Code);
+}
+
+public sealed class DisplaySanitizerTests
+{
+    [Fact]
+    public void Detects_bidi_zero_width_linebreaks_and_controls()
+    {
+        foreach (var c in new[] { '\u061C', '\u200E', '\u200F', '\u202A', '\u202E', '\u2066', '\u2069' })
+        {
+            Assert.True(DisplaySanitizer.IsBidiControl(c));
+        }
+
+        Assert.False(DisplaySanitizer.IsBidiControl('a'));
+        Assert.False(DisplaySanitizer.IsBidiControl('\u2029'));
+        Assert.False(DisplaySanitizer.IsBidiControl('\u202F'));
+        Assert.False(DisplaySanitizer.IsBidiControl('\u2065'));
+        Assert.False(DisplaySanitizer.IsBidiControl('\u206A'));
+
+        foreach (var c in new[] { '\u200B', '\u200C', '\u200D', '\u2060', '\uFEFF' })
+        {
+            Assert.True(DisplaySanitizer.IsZeroWidth(c));
+        }
+
+        Assert.False(DisplaySanitizer.IsZeroWidth('a'));
+
+        foreach (var c in new[] { '\r', '\n', '\u0085', '\u2028', '\u2029' })
+        {
+            Assert.True(DisplaySanitizer.IsLineBreak(c));
+        }
+
+        Assert.False(DisplaySanitizer.IsLineBreak(' '));
+
+        foreach (var c in new[] { '\u0001', '\u001F', '\u007F', '\u0080', '\u009F' })
+        {
+            Assert.True(DisplaySanitizer.IsControlChar(c));
+        }
+
+        Assert.False(DisplaySanitizer.IsControlChar(' '));
+        Assert.False(DisplaySanitizer.IsControlChar('\u00A0'));
+    }
+
+    [Fact]
+    public void Sanitizes_paths_and_reasons_and_records_warnings()
+    {
+        Assert.Equal(@"D:\a\clean.txt", DisplaySanitizer.SanitizePath(@"D:\a\clean.txt", out var cleanW));
+        Assert.Empty(cleanW);
+
+        var p = DisplaySanitizer.SanitizePath("D:\\a\\发票\u202Efdp\u200B\u0007\n\u2028.exe", out var pw);
+        Assert.Contains("⟦U+202E⟧", p);
+        Assert.Contains("⟦U+200B⟧", p);
+        Assert.Contains("⟦U+0007⟧", p);
+        Assert.Contains("⟦U+000A⟧", p);
+        Assert.Contains("⟦U+2028⟧", p);
+        Assert.Equal([DisplaySanitizer.WarnBidi, DisplaySanitizer.WarnControl, DisplaySanitizer.WarnZeroWidth], pw);
+
+        // 混合文字告警（Latin + Cyrillic / Latin + Greek）
+        DisplaySanitizer.SanitizePath(@"D:\a\D" + "\u0435" + "sktop", out var cyrW);
+        Assert.Contains(DisplaySanitizer.WarnMixedScript, cyrW);
+        DisplaySanitizer.SanitizePath(@"D:\a\alpha" + "\u03B1" + ".txt", out var grkW);
+        Assert.Contains(DisplaySanitizer.WarnMixedScript, grkW);
+        DisplaySanitizer.SanitizePath(@"D:\a\UPPER" + "\u0410" + ".txt", out var upW);
+        Assert.Contains(DisplaySanitizer.WarnMixedScript, upW);
+        DisplaySanitizer.SanitizePath(@"D:\a\纯中文.txt", out var cnW);
+        Assert.Empty(cnW);
+
+        // 理由净化：连续换行压成单空格、双向/零宽/控制字符显式转义
+        Assert.Equal("正常理由", DisplaySanitizer.SanitizeReason("正常理由", out var rClean));
+        Assert.Empty(rClean);
+        var r = DisplaySanitizer.SanitizeReason("第一行\r\n\n第二行\u202E\u200B\u0001结尾", out var rw);
+        Assert.Equal("第一行 第二行⟦U+202E⟧⟦U+200B⟧⟦U+0001⟧结尾", r);
+        Assert.DoesNotContain('\n', r);
+        Assert.DoesNotContain('\r', r);
+        Assert.Equal([DisplaySanitizer.WarnBidi, DisplaySanitizer.WarnControl, DisplaySanitizer.WarnZeroWidth], rw);
+        var rLead = DisplaySanitizer.SanitizeReason("开头 \n后", out _);
+        Assert.Equal("开头 后", rLead);
+        var rControlOnly = DisplaySanitizer.SanitizeReason("a\u0001b", out _);
+        Assert.Equal("a⟦U+0001⟧b", rControlOnly);
+        var rZwOnly = DisplaySanitizer.SanitizeReason("a\u200Bb", out _);
+        Assert.Equal("a⟦U+200B⟧b", rZwOnly);
+    }
+
+    [Fact]
+    public void Classifies_autostart_executables_and_consequences()
+    {
+        Assert.True(DisplaySanitizer.IsAutostartPath(@"D:\u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\a.cmd"));
+        Assert.True(DisplaySanitizer.IsAutostartPath(@"D:\u\Startup\run.bat"));
+        Assert.True(DisplaySanitizer.IsAutostartPath(@"D:\u\Documents\PowerShell\profile.ps1"));
+        Assert.False(DisplaySanitizer.IsAutostartPath(@"D:\u\Desktop\note.txt"));
+        Assert.True(DisplaySanitizer.IsExecutableExtension(@"D:\a\run.cmd"));
+        Assert.False(DisplaySanitizer.IsExecutableExtension(@"D:\a\note.txt"));
+
+        var moveFreeAutoExe = DisplaySanitizer.ClassifyConsequences("move", @"D:\d\a.cmd", Zone.Z2Managed, @"D:\p\Startup\a.cmd", Zone.Z3Free);
+        Assert.Equal(["into_free_zone", "autostart_location", "creates_executable"], moveFreeAutoExe);
+        Assert.Empty(DisplaySanitizer.ClassifyConsequences("move", @"D:\d\a.txt", Zone.Z2Managed, @"D:\d\b.txt", Zone.Z2Managed));
+        Assert.Empty(DisplaySanitizer.ClassifyConsequences("move", @"D:\d\a.txt", Zone.Z2Managed));
+
+        var writeAll = DisplaySanitizer.ClassifyConsequences("write_text", @"D:\r\profile.ps1", Zone.Z1ReadOnly, writeMode: "overwrite", exceedsSnapshotLimit: true);
+        Assert.Equal(["overwrites_existing", "modifies_non_free_file", "exceeds_snapshot_limit", "autostart_location"], writeAll);
+        Assert.Empty(DisplaySanitizer.ClassifyConsequences("write_text", @"D:\p\a.txt", Zone.Z3Free, writeMode: "append", exceedsSnapshotLimit: false));
+
+        var createAutoExe = DisplaySanitizer.ClassifyConsequences("create_new_file", @"D:\Startup\x.ps1", Zone.Z0Forbidden);
+        Assert.Equal(["autostart_location", "creates_executable"], createAutoExe);
+        Assert.Empty(DisplaySanitizer.ClassifyConsequences("create_new_file", @"D:\d\a.txt", Zone.Z2Managed));
+
+        Assert.Equal(["reads_forbidden_zone"], DisplaySanitizer.ClassifyConsequences("read_text", @"D:\f\a.txt", Zone.Z0Forbidden));
+        Assert.Empty(DisplaySanitizer.ClassifyConsequences("list_dir", @"D:\r", Zone.Z1ReadOnly));
+        Assert.Empty(DisplaySanitizer.ClassifyConsequences("stat", @"D:\f", Zone.Z0Forbidden));
+    }
 }

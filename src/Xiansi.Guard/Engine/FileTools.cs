@@ -194,13 +194,21 @@ public sealed partial class GuardEngine
             data = add;
         }
 
-        // 先快照（单个文件超过上限就不做快照，并在结果里说明）
+        // 先快照：非自由区文件超过快照上限时拒绝执行，绝不做不可逆覆盖（RT-08a）；
+        // 自由区超过上限则按总方案第 9 节跳过快照并在结果里注明。
         string? snap = null;
-        if (h.Facts.Size <= _settings.SnapshotMaxBytes)
+        if (h.Facts.Size > _settings.SnapshotMaxBytes)
+        {
+            if (zone.Zone != Zone.Z3Free)
+            {
+                return ToolOutcome.Denied("snapshot_required", "file exceeds snapshot limit; refusing irreversible overwrite outside free zone");
+            }
+        }
+        else
         {
             snap = NewSnapshotPath(rp.LeafName);
             _svc.Fs.CopyTo(h, snap);
-            RecordSnapshot(rp.FullPath, snap, "write", h.Facts.Size);
+            RecordSnapshot(rp.FullPath, snap, "write", h.Facts.Size, zone.Zone);
         }
 
         RunWithIntent(IntentKind.WriteInPlace, new { target = rp.FullPath, snapshot = snap, file_id = h.Facts.FileId }, "write",
@@ -236,18 +244,25 @@ public sealed partial class GuardEngine
             return ToolOutcome.Denied(v.Code);
         }
 
-        Escalation(v, GuardAction.Move, ("source", src, sz), ("destination", dst, dz));
-
+        // RT-18：在出越权卡片之前先拦截「移入自身」和「跨卷移动」，避免出永远执行不成的卡片
         if (ZoneMap.IsUnder(dst.FullPath, src.FullPath))
         {
             return ToolOutcome.Denied("move_into_itself");
         }
 
-        var dstParent = _svc.Fs.Probe(dst.Path.Prefix(dst.Path.Segments.Count - 1));
+        var dstParentPath = dst.Path.Prefix(dst.Path.Segments.Count - 1);
+        var dstParent = _svc.Fs.Probe(dstParentPath);
+        if (dstParent.Status != ProbeStatus.Exists || dstParent.IsReparsePoint)
+        {
+            return ToolOutcome.Denied(IoCodes.Race);
+        }
+
         if (dstParent.VolumeSerial != src.Info!.VolumeSerial)
         {
-            return ToolOutcome.Denied(IoCodes.CrossVolume);
+            return ToolOutcome.Denied(IoCodes.CrossVolume, "跨卷移动不支持，请分别处理");
         }
+
+        Escalation(v, GuardAction.Move, ("source", src, sz), ("destination", dst, dz));
 
         if (src.IsDirectory)
         {
@@ -256,11 +271,25 @@ public sealed partial class GuardEngine
         }
 
         _svc.Faults.Hit("move.before_open");
-        RunWithIntent(IntentKind.Move, new { source = src.FullPath, target = dst.FullPath, file_id = src.Info.FileId }, "move", () =>
+        try
         {
-            using var h = _svc.Fs.OpenVerified(src.FullPath, src.Info.FileId, HandleAccess.Delete);
-            _svc.Fs.Rename(h, dst.FullPath, replace: false);
-        }, "moved", new { source = src.FullPath, destination = dst.FullPath, zone = sz.Zone.ToString() });
+            RunWithIntent(IntentKind.Move, new { source = src.FullPath, target = dst.FullPath, file_id = src.Info.FileId }, "move", () =>
+            {
+                // RT-10：先钉住目的地父目录（校验文件 ID、非重解析点、不共享删除），再打开源并相对改名
+                using var dstParentPin = _svc.Fs.OpenVerified(dstParentPath, dstParent.FileId, HandleAccess.ReadShared);
+                using var h = _svc.Fs.OpenVerified(src.FullPath, src.Info.FileId, HandleAccess.Delete);
+                _svc.Faults.Hit("move.before_rename");
+                _svc.Fs.Rename(h, dst.FullPath, replace: false);
+            }, "moved", new { source = src.FullPath, destination = dst.FullPath, zone = sz.Zone.ToString() });
+        }
+        catch (GuardIoException ex) when (ex.Code == IoCodes.Race && ex.Message.Contains("rename-back failed", StringComparison.Ordinal))
+        {
+            AddAlert(null, "rename_back_failed", $"{src.FullPath} -> {dst.FullPath}: {ex.Message}");
+            throw;
+        }
+
+        // RT-09：记录 Guard 执行过的移动/改名，防止借同区改名绕过票据和自动规则
+        RecordGuardMove(src.Info.VolumeSerial, src.Info.FileId, src.FullPath, dst.FullPath, src.IsDirectory);
         return ToolOutcome.Ok(new JsonObject { ["source"] = src.FullPath, ["destination"] = dst.FullPath });
     }
 
@@ -280,9 +309,18 @@ public sealed partial class GuardEngine
         return dir + "\\" + leaf;
     }
 
-    private void RecordSnapshot(string original, string snap, string kind, long size) =>
-        _db.Exec("INSERT INTO snapshots(id,original_path,snapshot_path,kind,size,created_at) VALUES($i,$o,$s,$k,$z,$a)", null,
-            ("$i", NewId("S")), ("$o", original), ("$s", snap), ("$k", kind), ("$z", size), ("$a", GuardDb.Ts(Now)));
+    private void RecordSnapshot(string original, string snap, string kind, long size, Zone zone) =>
+        _db.Exec("INSERT INTO snapshots(id,original_path,snapshot_path,kind,size,created_at,zone) VALUES($i,$o,$s,$k,$z,$a,$zn)", null,
+            ("$i", NewId("S")), ("$o", original), ("$s", snap), ("$k", kind), ("$z", size), ("$a", GuardDb.Ts(Now)), ("$zn", zone.ToString()));
+
+    private void RecordGuardMove(ulong volumeSerial, string fileId, string originalPath, string newPath, bool isDir) =>
+        _db.Exec("INSERT INTO guard_moves(volume_serial,file_id,original_path,new_path,is_dir,moved_at) VALUES($v,$f,$o,$n,$d,$a)", null,
+            ("$v", volumeSerial.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            ("$f", fileId),
+            ("$o", originalPath),
+            ("$n", newPath),
+            ("$d", isDir ? 1 : 0),
+            ("$a", GuardDb.Ts(Now)));
 
     private void TryMarkDelete(VerifiedHandle h)
     {

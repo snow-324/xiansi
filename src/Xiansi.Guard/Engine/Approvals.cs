@@ -27,8 +27,10 @@ public sealed partial class GuardEngine
         new("cards.cancel_permanent", new ArgSchema(Id("card_id")), (e, a) => e.ApCard(a.Str("card_id"), CardEvent.CancelPermanent, null)),
         new("cards.reject", new ArgSchema(Id("card_id")), (e, a) => e.ApCard(a.Str("card_id"), CardEvent.Reject, null)),
         new("cards.restore", new ArgSchema(Id("card_id")), (e, a) => e.ApCard(a.Str("card_id"), CardEvent.Restore, null)),
-        new("batches.confirm_all", new ArgSchema(Id("batch_id")), (e, a) => e.ApBatch(a.Str("batch_id"), CardEvent.Confirm)),
-        new("batches.reject_all", new ArgSchema(Id("batch_id")), (e, a) => e.ApBatch(a.Str("batch_id"), CardEvent.Reject)),
+        new("batches.confirm_all", new ArgSchema(Id("batch_id"), new ArgSpec("card_ids", ArgType.StringArray) { MinItems = 1, MaxItems = 200, MaxLength = 64 }),
+            (e, a) => e.ApBatchConfirm(a.Str("batch_id"), a.Arr("card_ids"))),
+        new("batches.reject_all", new ArgSchema(Id("batch_id"), new ArgSpec("card_ids", ArgType.StringArray, false) { MaxItems = 200, MaxLength = 64 }),
+            (e, a) => e.ApBatchReject(a.Str("batch_id"), a.Arr("card_ids"))),
         new("tickets.create", new ArgSchema(
                 new ArgSpec("source", ArgType.String) { Enum = ["console", "owner_qq"] },
                 new ArgSpec("text", ArgType.String) { MinLength = 1, MaxLength = 2000 },
@@ -123,12 +125,55 @@ public sealed partial class GuardEngine
         return card == null ? ToolOutcome.Denied("card_not_found") : ExecuteCard(card, ev, ShellActor, nonce);
     }
 
-    private ToolOutcome ApBatch(string batchId, CardEvent ev)
+    /// <summary>
+    /// RT-05：批量确认必须由调用方显式给出看过的 card_ids，只执行仍属于该批次、仍待批准的删除卡片；
+    /// 越权请求卡片不参与批量确认，只能逐张批准；未列出的后加入卡片绝不执行。
+    /// </summary>
+    private ToolOutcome ApBatchConfirm(string batchId, IReadOnlyList<string> cardIds)
     {
         var results = new JsonArray();
-        foreach (var c in LoadCards("batch_id=$b AND state='Pending'", ("$b", batchId)))
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var id in cardIds)
         {
-            var r = ExecuteCard(c, ev, ShellActor + ":batch", null);
+            if (!seen.Add(id))
+            {
+                continue;
+            }
+
+            var c = LoadCard(id);
+            if (c == null || c.BatchId != batchId || c.State != CardState.Pending)
+            {
+                continue;
+            }
+
+            if (c.Kind == CardKind.Escalation)
+            {
+                results.Add(new JsonObject
+                {
+                    ["card_id"] = c.Id,
+                    ["ok"] = false,
+                    ["status"] = c.State.ToString(),
+                    ["code"] = "escalation_requires_individual_confirm",
+                });
+                continue;
+            }
+
+            var r = ExecuteCard(c, CardEvent.Confirm, ShellActor + ":batch", null);
+            results.Add(new JsonObject { ["card_id"] = c.Id, ["ok"] = !r.IsError, ["status"] = r.Body["status"]?.DeepClone(), ["code"] = r.Code });
+        }
+
+        return ToolOutcome.Ok(new JsonObject { ["batch_id"] = batchId, ["results"] = results });
+    }
+
+    private ToolOutcome ApBatchReject(string batchId, IReadOnlyList<string> cardIds)
+    {
+        var results = new JsonArray();
+        IEnumerable<CardRow> targets = cardIds.Count > 0
+            ? cardIds.Distinct(StringComparer.Ordinal).Select(id => LoadCard(id)).OfType<CardRow>().Where(c => c.BatchId == batchId && c.State == CardState.Pending)
+            : LoadCards("batch_id=$b AND state='Pending'", ("$b", batchId));
+        foreach (var c in targets)
+        {
+            var r = ExecuteCard(c, CardEvent.Reject, ShellActor + ":batch", null);
             results.Add(new JsonObject { ["card_id"] = c.Id, ["ok"] = !r.IsError, ["status"] = r.Body["status"]?.DeepClone(), ["code"] = r.Code });
         }
 
@@ -322,7 +367,7 @@ public sealed partial class GuardEngine
         _audit.FlushAnchor();
         _config = cfg;
         _configHash = hash;
-        _zones = new ZoneMap(RuntimeZones(cfg, _settings));
+        _zones = new ZoneMap(RuntimeZones(cfg, _settings, _svc.Fs));
         return ApModeGet();
     }
 
@@ -375,33 +420,129 @@ public sealed partial class GuardEngine
         return ToolOutcome.Ok(new JsonObject { ["reminded"] = due.Count, ["snapshots_purged"] = purged });
     }
 
+    /// <summary>
+    /// RT-08b：清理超过保留期的快照。
+    /// 自由区（Z3Free）的快照到期后永久删除；非自由区（托管区/只读区/禁区）原件的旧版本快照绝不永久删除，
+    /// 而是经安全回收站移入回收站（回收站不可用则保留原位并告警）。
+    /// </summary>
     private int PurgeSnapshots()
     {
         var cutoff = Now - _settings.SnapshotRetention;
         var purged = 0;
-        foreach (var dayDir in Directory.EnumerateDirectories(_config.SnapshotRoot))
+        var rows = _db.Query("SELECT id, original_path, snapshot_path, zone, created_at FROM snapshots WHERE purged=0 ORDER BY created_at",
+            r => (Id: r.GetString(0), Original: r.GetString(1), SnapPath: r.GetString(2), Zone: r.GetString(3), CreatedAt: GuardDb.ParseTs(r.GetString(4))));
+
+        foreach (var row in rows)
         {
-            var name = Path.GetFileName(dayDir);
-            if (!DateTime.TryParseExact(name, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var day)
-                || day.AddDays(1) > cutoff.UtcDateTime)
+            if (row.CreatedAt > cutoff)
             {
                 continue;
             }
 
+            var isFree = string.Equals(row.Zone, nameof(Zone.Z3Free), StringComparison.Ordinal);
+            var longSnap = Platform.Win32.Long(row.SnapPath);
+            var existsFile = File.Exists(longSnap);
+            var existsDir = Directory.Exists(longSnap);
+            var slotDir = Path.GetDirectoryName(row.SnapPath);
+
             try
             {
-                // 快照区在禁区里；仍先确认里面没有重解析点再整目录删除
-                _svc.Fs.HashDirectoryManifest(dayDir, int.MaxValue);
-                Directory.Delete(Platform.Win32.Long(dayDir), recursive: true);
-                _db.Exec("UPDATE snapshots SET purged=1 WHERE snapshot_path LIKE $p", null, ("$p", dayDir + "\\%"));
-                purged++;
+                if (!existsFile && !existsDir)
+                {
+                    _db.Exec("UPDATE snapshots SET purged=1 WHERE id=$i", null, ("$i", row.Id));
+                    TryDeleteEmptyDir(slotDir);
+                    continue;
+                }
+
+                if (isFree)
+                {
+                    if (existsDir)
+                    {
+                        _svc.Fs.HashDirectoryManifest(row.SnapPath, int.MaxValue);
+                        Directory.Delete(longSnap, recursive: true);
+                    }
+                    else
+                    {
+                        var info = _svc.Fs.Probe(row.SnapPath);
+                        if (info.IsReparsePoint)
+                        {
+                            throw new Platform.GuardIoException(Platform.IoCodes.DirHasReparse, 0, row.SnapPath);
+                        }
+
+                        File.Delete(longSnap);
+                    }
+
+                    TryDeleteEmptyDir(slotDir);
+                    _db.Exec("UPDATE snapshots SET purged=1 WHERE id=$i", null, ("$i", row.Id));
+                    purged++;
+                }
+                else
+                {
+                    // 非自由区原件快照：到期后走安全回收站，绝不永久删除
+                    var receipt = _svc.RecycleBin.RecycleVerified(row.SnapPath, null);
+                    if (receipt == null)
+                    {
+                        using var tx = _db.Begin();
+                        _db.Exec("UPDATE snapshots SET purged=1 WHERE id=$i", tx, ("$i", row.Id));
+                        AddAlert(tx, "recycle_unverified", $"非自由区快照可能已被永久删除，未能证实进入回收站：{row.Original} ({row.SnapPath})");
+                        _audit.Append(tx, "snapshot_recycle_unverified", "guard", new { snapshot_id = row.Id, original = row.Original, snap = row.SnapPath });
+                        tx.Commit();
+                        _audit.FlushAnchor();
+                    }
+                    else
+                    {
+                        TryDeleteEmptyDir(slotDir);
+                        using var tx = _db.Begin();
+                        _db.Exec("UPDATE snapshots SET purged=1 WHERE id=$i", tx, ("$i", row.Id));
+                        _audit.Append(tx, "snapshot_recycled", "guard", new { snapshot_id = row.Id, original = row.Original, bin_item = receipt.BinItemPath, info_file = receipt.InfoFilePath });
+                        tx.Commit();
+                        _audit.FlushAnchor();
+                        purged++;
+                    }
+                }
             }
             catch (Exception ex) when (ex is Platform.GuardIoException or IOException or UnauthorizedAccessException)
             {
-                AddAlert(null, "snapshot_purge_failed", dayDir + ": " + ex.Message);
+                AddAlert(null, isFree ? "snapshot_purge_failed" : "snapshot_recycle_deferred", row.SnapPath + ": " + ex.Message);
+            }
+        }
+
+        // 只清理已经完全清空的日期目录（绝不递归删除仍保留快照的目录）
+        if (Directory.Exists(_config.SnapshotRoot))
+        {
+            foreach (var dayDir in Directory.EnumerateDirectories(_config.SnapshotRoot))
+            {
+                var name = Path.GetFileName(dayDir);
+                if (!DateTime.TryParseExact(name, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var day)
+                    || day.AddDays(1) > cutoff.UtcDateTime)
+                {
+                    continue;
+                }
+
+                TryDeleteEmptyDir(dayDir);
             }
         }
 
         return purged;
+    }
+
+    private static void TryDeleteEmptyDir(string? dir)
+    {
+        if (string.IsNullOrEmpty(dir))
+        {
+            return;
+        }
+
+        var longDir = Platform.Win32.Long(dir);
+        try
+        {
+            if (Directory.Exists(longDir) && !Directory.EnumerateFileSystemEntries(longDir).Any())
+            {
+                Directory.Delete(longDir, recursive: false);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 }

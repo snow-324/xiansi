@@ -137,6 +137,8 @@ public sealed class CardMachineTests
         Assert.Null(N(s, CardEvent.Succeeded, a: CardAction.None));
         Assert.Equal(CardState.Pending, N(s, CardEvent.Failed, a: CardAction.Recycle)!.State);
         Assert.Equal(CardState.Voided, N(s, CardEvent.Mismatch, a: CardAction.Recycle)!.State);
+        Assert.Equal(CardState.DeletedUnverified, N(s, CardEvent.DeletedUnverified, a: CardAction.Recycle)!.State);
+        Assert.Null(N(s, CardEvent.DeletedUnverified, a: CardAction.PermanentDelete));
         Assert.Null(N(s, CardEvent.Confirm, a: CardAction.Recycle));
     }
 
@@ -146,6 +148,7 @@ public sealed class CardMachineTests
     [InlineData(CardState.Rejected)]
     [InlineData(CardState.Restored)]
     [InlineData(CardState.Voided)]
+    [InlineData(CardState.DeletedUnverified)]
     public void Terminal_states_accept_nothing(CardState s)
     {
         Assert.True(CardMachine.IsTerminal(s));
@@ -255,6 +258,10 @@ public sealed class TicketPolicyTests
         Assert.Equal(TicketCheck.Approved, C(T(), v: SemanticVerdict.NotConfigured));
         Assert.Equal(TicketCheck.SemanticBlocked, C(T(), v: SemanticVerdict.Block));
         Assert.Equal(TicketCheck.SemanticBlocked, C(T(), v: SemanticVerdict.Unsure));
+        // RT-09：带扩展名过滤的票据不匹配文件夹；被 Guard 近期移动/改名过的项退回卡片
+        Assert.Equal(TicketCheck.OutOfScope, TicketPolicy.Check(T(), @"D:\Downloads\dir.exe", Zone.Z2Managed, PermissionMode.Sandbox, T0.AddMinutes(5), SemanticVerdict.Pass, isDirectory: true));
+        Assert.Equal(TicketCheck.Approved, TicketPolicy.Check(T() with { Extensions = [] }, @"D:\Downloads\dir", Zone.Z2Managed, PermissionMode.Sandbox, T0.AddMinutes(5), SemanticVerdict.Pass, isDirectory: true));
+        Assert.Equal(TicketCheck.RecentlyMoved, TicketPolicy.Check(T(), @"D:\Downloads\a.exe", Zone.Z2Managed, PermissionMode.Sandbox, T0.AddMinutes(5), SemanticVerdict.Pass, recentlyMovedByGuard: true));
     }
 }
 
@@ -295,6 +302,9 @@ public sealed class AutoRuleTests
         Assert.False(M(r, size: 11));
         Assert.True(M(r, size: 10));
         Assert.True(M(r with { Extensions = [], MaxSizeBytes = null }, p: @"D:\d\x.iso", size: long.MaxValue));
+        // MinAgeDays=0 不因微小时间偏差拒绝；被 Guard 近期改名/移动的项不匹配自动规则
+        Assert.True(AutoRulePolicy.Matches(r with { MinAgeDays = 0 }, Zone.Z2Managed, @"D:\d\a.tmp", false, 5, Now.AddSeconds(5), Now));
+        Assert.False(AutoRulePolicy.Matches(r, Zone.Z2Managed, @"D:\d\a.tmp", false, 5, Now.AddDays(-8), Now, recentlyMovedByGuard: true));
     }
 }
 
@@ -358,7 +368,8 @@ public sealed class SmallPolicyTests
     {
         Assert.Equal(ReconcileOutcome.RolledBack, ReconcilePolicy.Decide(IntentKind.Recycle, true, false, false, null));
         Assert.Equal(ReconcileOutcome.RolledForward, ReconcilePolicy.Decide(IntentKind.Recycle, false, false, false, true));
-        Assert.Equal(ReconcileOutcome.RolledForward, ReconcilePolicy.Decide(IntentKind.Recycle, false, false, false, null));
+        // RT-01b：无法证实进回收站（null）绝不静默按已回收补完，必须告警
+        Assert.Equal(ReconcileOutcome.NeedsAttention, ReconcilePolicy.Decide(IntentKind.Recycle, false, false, false, null));
         Assert.Equal(ReconcileOutcome.NeedsAttention, ReconcilePolicy.Decide(IntentKind.Recycle, false, false, false, false));
     }
 }
@@ -418,6 +429,9 @@ public sealed class ArgSchemaTests
     {
         var odd = new ArgSchema(new ArgSpec("x", (ArgType)99));
         Assert.Equal("arg_type: x", odd.Validate(A(new { x = 1 })));
+        var nonEmpty = new ArgSchema(new ArgSpec("ids", ArgType.StringArray) { MinItems = 1, MaxItems = 2 });
+        Assert.Equal("arg_too_few_items: ids", nonEmpty.Validate(A(new { ids = Array.Empty<string>() })));
+        Assert.Null(nonEmpty.Validate(A(new { ids = new[] { "a" } })));
     }
 
     [Fact]

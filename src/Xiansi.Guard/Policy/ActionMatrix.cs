@@ -55,6 +55,11 @@ public static class ActionMatrix
 
             case GuardAction.CreateFile:
             case GuardAction.CreateDir:
+                if (src.ContainsSelf)
+                {
+                    return Deny(SelfDenied);
+                }
+
                 return src.Zone switch
                 {
                     Zone.Z3Free => src.IsRoot ? Deny(ZoneRootDenied) : Allow(),
@@ -66,6 +71,11 @@ public static class ActionMatrix
                 };
 
             case GuardAction.WriteFile:
+                if (src.ContainsSelf)
+                {
+                    return Deny(SelfDenied);
+                }
+
                 if (src.IsRoot)
                 {
                     return Deny(ZoneRootDenied);
@@ -79,7 +89,12 @@ public static class ActionMatrix
                 return DecideMove(src, req.Destination);
 
             case GuardAction.RequestDelete:
-                if (src.IsRoot || src.IsWorkDir)
+                if (src.ContainsSelf)
+                {
+                    return Deny(SelfDenied);
+                }
+
+                if (src.IsRoot || src.IsWorkDir || src.ContainsZoneRoot)
                 {
                     return Deny(ZoneRootDenied);
                 }
@@ -104,12 +119,12 @@ public static class ActionMatrix
             return Deny(MissingDestination);
         }
 
-        if (dst.IsSelf)
+        if (src.ContainsSelf || dst.IsSelf || dst.ContainsSelf)
         {
             return Deny(SelfDenied);
         }
 
-        if (src.IsRoot || src.IsWorkDir || dst.IsRoot)
+        if (src.IsRoot || src.IsWorkDir || src.ContainsZoneRoot || dst.IsRoot || dst.ContainsZoneRoot)
         {
             return Deny(ZoneRootDenied);
         }

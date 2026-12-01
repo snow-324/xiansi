@@ -36,6 +36,8 @@ public static class IoCodes
     public const string DirHasHardLink = "dir_contains_hardlink";
     public const string DirTooLarge = "dir_too_many_entries";
     public const string RecycleUnavailable = "recycle_bin_unavailable";
+    public const string RecyclePathTooLong = "recycle_path_too_long";
+    public const string RecycleUnverified = "recycle_unverified";
 }
 
 /// <summary>由 Guard 打开并已核验身份的句柄（核验内容：最终路径、文件 ID、不是重解析点、硬链接数）。</summary>
@@ -188,13 +190,58 @@ internal static unsafe class Win32
     public static int Rename(SafeFileHandle h, string newFullPath, bool replace)
     {
         var name = Long(newFullPath);
+        return RenameCore(h, HANDLE.Null, name, replace);
+    }
+
+    /// <summary>
+    /// 经句柄相对已钉住的父目录句柄改名（RT-10）：
+    /// Win32 SetFileInformationByHandle(FileRenameInfo) 会在 kernelbase 层拒绝非空 RootDirectory（ERROR_INVALID_PARAMETER=87），
+    /// 因此直接调用 ntdll!NtSetInformationFile(FileRenameInformation=10) 传 RootDirectory=父目录句柄 与相对叶子名，
+    /// 由内核直接落入钉住的目录对象，不重走路径解析。
+    /// </summary>
+    public static int RenameRelative(SafeFileHandle h, SafeFileHandle parentDir, string leafName, bool replace)
+    {
+        var size = sizeof(FILE_RENAME_INFO) + (leafName.Length * sizeof(char));
+        var buf = new byte[size];
+        fixed (byte* b = buf)
+        {
+            var info = (FILE_RENAME_INFO*)b;
+            info->Anonymous.ReplaceIfExists = replace;
+            info->RootDirectory = new HANDLE((void*)parentDir.DangerousGetHandle());
+            info->FileNameLength = (uint)(leafName.Length * sizeof(char));
+            var dst = (char*)&info->FileName;
+            leafName.AsSpan().CopyTo(new Span<char>(dst, leafName.Length));
+            IO_STATUS_BLOCK iosb = default;
+            const int FileRenameInformation = 10;
+            var status = NtSetInformationFile(h.DangerousGetHandle(), &iosb, b, (uint)size, FileRenameInformation);
+            GC.KeepAlive(h);
+            GC.KeepAlive(parentDir);
+            return status >= 0 ? 0 : (int)RtlNtStatusToDosError(status);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_STATUS_BLOCK
+    {
+        public nint Status;
+        public nuint Information;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtSetInformationFile(nint fileHandle, IO_STATUS_BLOCK* ioStatusBlock, void* fileInformation, uint length, int fileInformationClass);
+
+    [DllImport("ntdll.dll")]
+    private static extern uint RtlNtStatusToDosError(int status);
+
+    private static int RenameCore(SafeFileHandle h, HANDLE rootDir, string name, bool replace)
+    {
         var size = sizeof(FILE_RENAME_INFO) + (name.Length * sizeof(char));
         var buf = new byte[size];
         fixed (byte* b = buf)
         {
             var info = (FILE_RENAME_INFO*)b;
             info->Anonymous.ReplaceIfExists = replace;
-            info->RootDirectory = HANDLE.Null;
+            info->RootDirectory = rootDir;
             info->FileNameLength = (uint)(name.Length * sizeof(char));
             var dst = (char*)&info->FileName;
             name.AsSpan().CopyTo(new Span<char>(dst, name.Length));
@@ -205,6 +252,40 @@ internal static unsafe class Win32
         }
 
         return 0;
+    }
+
+    /// <summary>
+    /// 读取文件的 NTFS USN（FSCTL_READ_FILE_USN_DATA）。若卷未启用 USN 日志或不支持，返回 false / usn=0。
+    /// </summary>
+    public static bool TryReadUsn(SafeFileHandle h, out long usn)
+    {
+        usn = 0;
+        const uint FSCTL_READ_FILE_USN_DATA = 0x000900EB;
+        Span<byte> buf = stackalloc byte[1024];
+        fixed (byte* p = buf)
+        {
+            uint returned = 0;
+            if (!PInvoke.DeviceIoControl(new HANDLE((void*)h.DangerousGetHandle()), FSCTL_READ_FILE_USN_DATA, null, 0, p, (uint)buf.Length, &returned, null)
+                || returned < 40)
+            {
+                return false;
+            }
+
+            var majorVersion = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(buf.Slice(4, 2));
+            if (majorVersion == 2 && returned >= 40)
+            {
+                usn = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(buf.Slice(32, 8));
+                return usn > 0;
+            }
+
+            if (majorVersion == 3 && returned >= 56)
+            {
+                usn = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(buf.Slice(48, 8));
+                return usn > 0;
+            }
+
+            return false;
+        }
     }
 
     /// <summary>标记删除（关闭句柄后生效）。只用于 Guard 自己刚建的临时项和你二次确认过的永久删除。</summary>

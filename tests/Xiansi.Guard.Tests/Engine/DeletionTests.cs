@@ -272,7 +272,9 @@ public sealed class DeletionTests : IDisposable
     {
         var ids = Enumerable.Range(0, 3).Select(i => Request(g.MakeFile(g.Downloads, $"b{i}.tmp"))).ToList();
         var batch = g.Cards().Select(c => c!["batch_id"]!.GetValue<string>()).Distinct().Single();
-        var r = g.Ap("batches.confirm_all", ("batch_id", batch));
+        // RT-05：批量确认必须显式列出用户看过的 card_ids
+        Assert.Equal("invalid_args", g.Ap("batches.confirm_all", ("batch_id", batch)).Code);
+        var r = g.Ap("batches.confirm_all", ("batch_id", batch), ("card_ids", ids));
         Assert.All(r.Body["results"]!.AsArray(), x => Assert.Equal("Recycled", x!["status"]!.GetValue<string>()));
         Assert.Equal(3, g.Bin.Count);
 
@@ -280,7 +282,6 @@ public sealed class DeletionTests : IDisposable
         g.Clock.Advance(TimeSpan.FromHours(1));
         Request(g.MakeFile(g.Downloads, "later.tmp"));
         Assert.Equal(2, g.Cards().Select(c => c!["batch_id"]!.GetValue<string>()).Distinct().Count());
-        _ = ids;
     }
 
     [Fact]

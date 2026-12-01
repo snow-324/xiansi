@@ -37,28 +37,102 @@ public sealed record CardRow
     public string? SupersededBy { get; init; }
     public required string Origin { get; init; }
 
-    public JsonObject ToJson() => new()
+    public JsonObject ToJson()
     {
-        ["card_id"] = Id,
-        ["kind"] = Kind == CardKind.Escalation ? "escalation" : "delete",
-        ["state"] = State.ToString(),
-        ["batch_id"] = BatchId,
-        ["original_path"] = OriginalPath,
-        ["current_path"] = CurrentPath,
-        ["location"] = Location.ToString(),
-        ["is_dir"] = IsDir,
-        ["reason"] = Reason,
-        ["zone"] = Zone.ToString(),
-        ["size"] = Fp.Size,
-        ["last_write_utc"] = new DateTimeOffset(Fp.LastWriteUtcTicks, TimeSpan.Zero).ToString("O"),
-        ["created_at"] = CreatedAt.ToString("O"),
-        ["origin"] = Origin,
-        ["ticket_id"] = TicketId,
-        ["note"] = Note,
-        ["last_error"] = LastError,
-        ["reminder_due"] = Reminded,
-        ["superseded_by"] = SupersededBy,
-    };
+        var warnings = new HashSet<string>(StringComparer.Ordinal);
+        var shownOrig = DisplaySanitizer.SanitizePath(OriginalPath, out var wOrig);
+        var shownCur = DisplaySanitizer.SanitizePath(CurrentPath, out var wCur);
+        var shownReason = DisplaySanitizer.SanitizeReason(Reason, out var wReason);
+        warnings.UnionWith(wOrig);
+        warnings.UnionWith(wCur);
+        warnings.UnionWith(wReason);
+
+        var obj = new JsonObject
+        {
+            ["card_id"] = Id,
+            ["kind"] = Kind == CardKind.Escalation ? "escalation" : "delete",
+            ["state"] = State.ToString(),
+            ["batch_id"] = BatchId,
+            ["original_path"] = shownOrig,
+            ["current_path"] = shownCur,
+            ["location"] = Location.ToString(),
+            ["is_dir"] = IsDir,
+            ["reason"] = shownReason,
+            ["zone"] = Zone.ToString(),
+            ["size"] = Fp.Size,
+            ["last_write_utc"] = new DateTimeOffset(Fp.LastWriteUtcTicks, TimeSpan.Zero).ToString("O"),
+            ["created_at"] = CreatedAt.ToString("O"),
+            ["origin"] = Origin,
+            ["ticket_id"] = TicketId,
+            ["note"] = Note,
+            ["last_error"] = LastError,
+            ["reminder_due"] = Reminded,
+            ["superseded_by"] = SupersededBy,
+        };
+
+        if (Kind == CardKind.Escalation && Payload != null)
+        {
+            var actionObj = BuildDisplayAction(Payload, warnings);
+            if (actionObj != null)
+            {
+                obj["action"] = actionObj;
+            }
+        }
+        else if (Kind == CardKind.Delete && Result != null)
+        {
+            try
+            {
+                obj["recycle_receipt"] = JsonNode.Parse(Result);
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        obj["display_warnings"] = new JsonArray([.. warnings.OrderBy(x => x, StringComparer.Ordinal).Select(w => (JsonNode)w)]);
+        return obj;
+    }
+
+    private static JsonObject? BuildDisplayAction(string payloadJson, HashSet<string> warnings)
+    {
+        try
+        {
+            var root = JsonNode.Parse(payloadJson)?.AsObject();
+            if (root == null || root["summary"] is not JsonObject rawSummary)
+            {
+                return null;
+            }
+
+            var summary = rawSummary.DeepClone().AsObject();
+            SanitizePathProp(summary, "source", warnings);
+            SanitizePathProp(summary, "destination", warnings);
+            if (summary["targets"] is JsonArray targets)
+            {
+                foreach (var item in targets)
+                {
+                    if (item is JsonObject t)
+                    {
+                        SanitizePathProp(t, "path", warnings);
+                    }
+                }
+            }
+
+            return summary;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static void SanitizePathProp(JsonObject obj, string prop, HashSet<string> warnings)
+    {
+        if (obj[prop] is JsonValue v && v.TryGetValue<string>(out var raw))
+        {
+            obj[prop] = DisplaySanitizer.SanitizePath(raw, out var w);
+            warnings.UnionWith(w);
+        }
+    }
 }
 
 internal sealed class FingerprintMismatchException(string diff) : Exception(diff)
@@ -118,7 +192,8 @@ public sealed partial class GuardEngine
             var ticketSemantic = semanticBlocks
                 ? SemanticVerdict.Block
                 : _svc.Reviewer.Review(new SemanticReviewRequest("ticket_delete", rp.FullPath, reason, t?.Text));
-            var check = TicketPolicy.Check(t, rp.FullPath, zone.Zone, mode, Now, ticketSemantic);
+            var recentlyMoved = WasRecentlyMovedByGuard(rp, _settings.GuardMoveTicketWindow);
+            var check = TicketPolicy.Check(t, rp.FullPath, zone.Zone, mode, Now, ticketSemantic, rp.IsDirectory, recentlyMoved);
             if (check == TicketCheck.Approved)
             {
                 origin = "ticket:" + t!.Id;
@@ -179,7 +254,7 @@ public sealed partial class GuardEngine
             using var h = _svc.Fs.OpenVerified(rp.FullPath, rp.Info.FileId, HandleAccess.Delete);
             _svc.Fs.Rename(h, target, replace: false);
         }, "free_zone_deleted", new { path = rp.FullPath, snapshot = target });
-        RecordSnapshot(rp.FullPath, target, "delete", rp.Info.Size);
+        RecordSnapshot(rp.FullPath, target, "delete", rp.Info.Size, zone.Zone);
         return ToolOutcome.Ok(new JsonObject { ["status"] = "deleted_with_snapshot", ["path"] = rp.FullPath, ["zone"] = zone.Zone.ToString() });
     }
 
@@ -202,13 +277,45 @@ public sealed partial class GuardEngine
     {
         foreach (var r in LoadRules())
         {
-            if (AutoRulePolicy.Matches(r, zone.Zone, rp.FullPath, rp.IsDirectory, fp.Size, new DateTimeOffset(fp.LastWriteUtcTicks, TimeSpan.Zero), Now))
+            var window = TimeSpan.FromDays(Math.Max(_settings.GuardMoveRuleMinDays, r.MinAgeDays));
+            var recentlyMoved = WasRecentlyMovedByGuard(rp, window);
+            if (AutoRulePolicy.Matches(r, zone.Zone, rp.FullPath, rp.IsDirectory, fp.Size, new DateTimeOffset(fp.LastWriteUtcTicks, TimeSpan.Zero), Now, recentlyMoved))
             {
                 return r;
             }
         }
 
         return null;
+    }
+
+    /// <summary>RT-09：检查目标本身、其上级目录或（当目标为目录时）其子项是否在窗口内被 Guard 移动/改名过。</summary>
+    private bool WasRecentlyMovedByGuard(ResolvedPath rp, TimeSpan window)
+    {
+        var cutoff = GuardDb.Ts(Now - window);
+        var vol = rp.Info!.VolumeSerial.ToString(CultureInfo.InvariantCulture);
+        var byId = _db.Scalar("SELECT 1 FROM guard_moves WHERE volume_serial=$v AND file_id=$f AND moved_at >= $c LIMIT 1", null,
+            ("$v", vol), ("$f", rp.Info.FileId), ("$c", cutoff));
+        if (byId != null)
+        {
+            return true;
+        }
+
+        var recent = _db.Query("SELECT new_path, is_dir FROM guard_moves WHERE moved_at >= $c",
+            r => (NewPath: r.GetString(0), IsDir: r.GetInt64(1) != 0), null, ("$c", cutoff));
+        foreach (var (newPath, isDir) in recent)
+        {
+            if (isDir && ZoneMap.IsUnder(rp.FullPath, newPath))
+            {
+                return true;
+            }
+
+            if (rp.IsDirectory && ZoneMap.IsUnder(newPath, rp.FullPath))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private string BatchFor(string session)
@@ -367,6 +474,7 @@ public sealed partial class GuardEngine
         }
 
         _svc.Faults.Hit("card.after_intent");
+        RecycleReceipt? receipt = null;
         try
         {
             switch (kind)
@@ -394,7 +502,7 @@ public sealed partial class GuardEngine
                         }
 
                         _svc.Faults.Hit("card.before_recycle");
-                        _svc.RecycleBin.Recycle(card.CurrentPath);
+                        receipt = _svc.RecycleBin.RecycleVerified(card.CurrentPath, card.Fp.FileId);
                         break;
                     }
             }
@@ -425,15 +533,56 @@ public sealed partial class GuardEngine
         }
 
         _svc.Faults.Hit("card.after_io");
-        var done = Finish(executing, intent, restoreTarget, actor);
+        if (kind == IntentKind.Recycle && receipt == null)
+        {
+            return FinishUnverifiedRecycle(executing, intent, actor);
+        }
+
+        var done = Finish(executing, intent, restoreTarget, receipt, actor);
         var ok = done.ToJson();
         ok["status"] = done.State.ToString();
         return ToolOutcome.Ok(ok);
     }
 
-    private CardRow Finish(CardRow executing, string intent, string? restoreTarget, string actor)
+    /// <summary>RT-01：移入回收站后原项已消失但拿不到回收站凭据 → 判定为可能已被永久删除，立即告警，卡片记为 DeletedUnverified。</summary>
+    private ToolOutcome FinishUnverifiedRecycle(CardRow executing, string intent, string actor)
+    {
+        var next = CardMachine.Next(CardState.Executing, executing.Location, executing.Action, CardEvent.DeletedUnverified, executing.IsDir)!;
+        var done = executing with
+        {
+            State = next.State,
+            Action = CardAction.None,
+            LastError = IoCodes.RecycleUnverified,
+            Note = Append(executing.Note, "deleted_unverified"),
+        };
+        using var tx = _db.Begin();
+        UpdateCard(tx, done);
+        EndIntent(tx, intent, "unverified_delete");
+        AddAlert(tx, "recycle_unverified", $"文件可能已被永久删除，未能证实进入回收站：{executing.OriginalPath}");
+        Decide(tx, done, "executed", actor, done.State.ToString());
+        _audit.Append(tx, "card_deleted_unverified", actor, new { card_id = done.Id, path = executing.CurrentPath, original_path = executing.OriginalPath });
+        tx.Commit();
+        _audit.FlushAnchor();
+
+        var body = done.ToJson();
+        body["ok"] = false;
+        body["code"] = IoCodes.RecycleUnverified;
+        body["status"] = done.State.ToString();
+        return new ToolOutcome(true, body);
+    }
+
+    private CardRow Finish(CardRow executing, string intent, string? restoreTarget, RecycleReceipt? receipt, string actor)
     {
         var next = CardMachine.Next(CardState.Executing, executing.Location, executing.Action, CardEvent.Succeeded, executing.IsDir)!;
+        var receiptJson = receipt == null
+            ? executing.Result
+            : JsonSerializer.Serialize(new
+            {
+                bin_item = receipt.BinItemPath,
+                info_file = receipt.InfoFilePath,
+                original_path = receipt.OriginalPath,
+                original_size = receipt.OriginalSize,
+            });
         var done = executing with
         {
             State = next.State,
@@ -441,12 +590,20 @@ public sealed partial class GuardEngine
             CurrentPath = restoreTarget ?? executing.CurrentPath,
             Location = restoreTarget != null ? CardLocation.InPlace : executing.Location,
             LastError = null,
+            Result = receiptJson,
         };
         using var tx = _db.Begin();
         UpdateCard(tx, done);
         EndIntent(tx, intent, "done");
         Decide(tx, done, "executed", actor, done.State.ToString());
-        _audit.Append(tx, "card_" + done.State.ToString().ToLowerInvariant(), actor, new { card_id = done.Id, path = executing.CurrentPath, restored_to = restoreTarget });
+        _audit.Append(tx, "card_" + done.State.ToString().ToLowerInvariant(), actor, new
+        {
+            card_id = done.Id,
+            path = executing.CurrentPath,
+            restored_to = restoreTarget,
+            bin_item = receipt?.BinItemPath,
+            info_file = receipt?.InfoFilePath,
+        });
         tx.Commit();
         _audit.FlushAnchor();
         return done;

@@ -21,6 +21,12 @@ public sealed record GuardSettings
     public int ListMax { get; init; } = 1000;
     public int DirManifestMax { get; init; } = 10000;
     public TimeSpan CardReminderAge { get; init; } = TimeSpan.FromDays(14);
+    /// <summary>可选：由 Supervisor 经标准输入传入的预期配置哈希（提供时，即使首次启动也会校验，防止删库重置 TOFU）。</summary>
+    public string? ExpectedConfigHash { get; init; }
+    /// <summary>RT-09：被 Guard 移动/改名后的项，在此窗口内不能凭指令票据直接删除。</summary>
+    public TimeSpan GuardMoveTicketWindow { get; init; } = TimeSpan.FromHours(24);
+    /// <summary>RT-09：被 Guard 移动/改名后的项，至少在此天数内不能被自动确认规则匹配。</summary>
+    public int GuardMoveRuleMinDays { get; init; } = 7;
 }
 
 public sealed class GuardServices
@@ -89,7 +95,7 @@ public sealed partial class GuardEngine : IDisposable
         _svc = svc;
         _config = config;
         _configHash = configHash;
-        _zones = new ZoneMap(RuntimeZones(config, settings));
+        _zones = new ZoneMap(RuntimeZones(config, settings, svc.Fs));
         _norm = new PathNormalizer(svc.Fs);
         Directory.CreateDirectory(settings.DataDir);
         _db = new GuardDb(Path.Combine(settings.DataDir, "guard.db"));
@@ -135,10 +141,14 @@ public sealed partial class GuardEngine : IDisposable
             // 1) 审计链（先于一切写审计的动作）
             var auditErr = _audit.Verify(AuditFrom());
 
-            // 2) 配置哈希：首次启动登记（TOFU），之后必须一致
+            // 2) 配置哈希：若 Supervisor 传入了预期哈希则先比对；否则首次启动登记（TOFU），之后必须一致
             var known = _db.GetMeta("config_hash");
             string? configErr = null;
-            if (known == null)
+            if (_settings.ExpectedConfigHash != null && !string.Equals(_settings.ExpectedConfigHash, _configHash, StringComparison.OrdinalIgnoreCase))
+            {
+                configErr = "config_hash_mismatch";
+            }
+            else if (known == null)
             {
                 _db.SetMeta("config_hash", _configHash);
                 AuditNow("config_baselined", "guard", new { hash = _configHash });
@@ -160,7 +170,7 @@ public sealed partial class GuardEngine : IDisposable
             }
 
             PrepareStores();
-            Reconcile();
+            Reconcile(integrityLocked: LoadMode(null).IntegrityLocked);
         }
     }
 
@@ -194,19 +204,34 @@ public sealed partial class GuardEngine : IDisposable
 
     /// <summary>
     /// 运行时的分区：在配置之外，把 Guard 自己的数据目录、配置所在目录、隔离区、快照区和程序目录一律加进「闲思自身文件」（永远拒绝，不出卡片）。
+    /// 对磁盘上已存在的路径同时取其最终路径写法（RT-19，防止 8.3 短名导致匹配落空）。
     /// </summary>
-    private static ZoneConfig RuntimeZones(GuardConfigFile cfg, GuardSettings settings)
+    private static ZoneConfig RuntimeZones(GuardConfigFile cfg, GuardSettings settings, IGuardFileSystem fs)
     {
         var z = cfg.ToZoneConfig();
         var self = new List<string>(z.SelfPaths);
+        var seen = new HashSet<string>(self, StringComparer.OrdinalIgnoreCase);
+
+        void AddSelf(string candidate)
+        {
+            if (PathSyntax.TryParse(candidate, out var lp) == null && seen.Add(lp!.ToString()))
+            {
+                self.Add(lp.ToString());
+            }
+        }
+
         foreach (var p in cfg.QuarantineRoots.Append(cfg.SnapshotRoot)
                      .Append(settings.DataDir)
                      .Append(Path.GetDirectoryName(Path.GetFullPath(settings.ConfigPath))!)
                      .Append(AppContext.BaseDirectory))
         {
-            if (PathSyntax.TryParse(Path.GetFullPath(p), out var lp) == null)
+            var full = Path.GetFullPath(p);
+            AddSelf(full);
+            var probe = fs.Probe(full);
+            if (probe.Status == ProbeStatus.Exists && probe.FinalPath != null
+                && PathSyntax.FromFinalPath(probe.FinalPath, out var finalLp) == null)
             {
-                self.Add(lp!.ToString());
+                AddSelf(finalLp!.ToString());
             }
         }
 
@@ -281,6 +306,17 @@ public sealed partial class GuardEngine : IDisposable
         lock (_gate)
         {
             AuditNow("channel", "guard", new { channel, pid, image, accepted, reason });
+        }
+    }
+
+    /// <summary>Guard 内部定时维护入口：以 guard:maintenance 身份记审计，不冒用 shell 身份（RT-19）。</summary>
+    public ToolOutcome RunScheduledMaintenance()
+    {
+        lock (_gate)
+        {
+            var outcome = ApMaintenance();
+            AuditNow("maintenance", "guard:maintenance", new { ok = !outcome.IsError, code = outcome.Code });
+            return outcome;
         }
     }
 

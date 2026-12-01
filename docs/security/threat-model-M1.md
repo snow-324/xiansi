@@ -1,8 +1,8 @@
 # 闲思 M1 威胁模型：Guard 服务
 
-- 日期：2026-12-01（按总方案 v0.9.2 修订：越权动作出卡片）· 供 M1 之后的独立红队会话使用
+- 日期：2026-12-01（按总方案 v0.9.2 修订：越权动作出卡片）；2026-12-02（M1 修复轮按红队报告 `redteam-M1.md` 修订）
 - 范围：`src/Xiansi.Guard`（Guard 进程）与 `src/Xiansi.Analyzers`。不含大模型、沙箱执行、浏览器、出站代理、Supervisor、Shell（这些在后续阶段）。
-- 相关：ADR-004（Guard 作为 MCP 服务）、ADR-009（M1 的解释与偏离）、ADR-010（管道协议）
+- 相关：ADR-004（Guard 作为 MCP 服务）、ADR-009（M1 的解释与偏离）、ADR-010（管道协议）、ADR-012（M1 修复轮安全收紧与回收站子进程方案）
 
 ## 1. 要保护的东西
 
@@ -44,34 +44,39 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 - 同 TB1 的对端核验，PID = 登记的 Shell。帧格式严格（见 ADR-010），26 个方法（`Engine/Approvals.cs`）。
 - **Shell 被攻破 = 审批权被攻破**，这是设计上的前提；Shell 的加固在 M2/M4。
 
-### TB2′ 越权请求卡片（v0.9.2 新增的攻击面）
-大脑能让 Guard 生成「越权请求」卡片，你批准后 Guard 以**超出分区的权限执行一次**。这是 M1 里唯一一条能让大脑的请求越过分区的路径，红队应重点看。
-- **生成**：动作矩阵判为 `Escalate`（禁区非自身路径、只读区写入、托管区 `_闲思` 之外新建、跨区移动等）。卡片记下工具名、**规范化后的参数**、每个目标的快照（文件 ID、大小、修改时间、内容哈希；不存在的目标记父目录 ID）、理由、调用方会话。生成卡片不做任何 IO 改动。
-- **批准**：只在审批管道上（`cards.confirm`、`batches.confirm_all`）。大脑一侧只有只读的 `card_status`。所有调用在 Guard 的串行门里执行，并发批准同一张卡片只会执行一次。
-- **执行**：重走完整流水线，只把「越权」换成「已获批准」；任何目标与快照不一致 → 作废。可重试的失败回到待批准，要再执行必须再批准一次。卡片执行后进入终态 `Executed`。紧急停止、完整性锁定时不执行。
-- **永远拒绝、不出卡片**：闲思自身文件（配置的 `self_paths` + 运行时自动补上的数据目录、配置目录、隔离区、快照区、程序目录）；不安全的路径写法（重解析点、硬链接、备用数据流、设备路径、UNC、保留名）；区根目录和 `_闲思` 本身的移动删除。
+### TB2′ 越权请求卡片（v0.9.2 新增，M1 修复轮收紧）
+大脑能让 Guard 生成「越权请求」卡片，你批准后 Guard 以**超出分区的权限执行一次**。这是 M1 里唯一一条能让大脑的请求越过分区的路径。
+- **生成**：动作矩阵判为 `Escalate`（禁区非自身路径、只读区写入、托管区 `_闲思` 之外新建、跨区移动等）。卡片记下工具名、**规范化后的参数**、每个目标的快照（文件 ID、大小、修改时间、内容哈希；目录移动含完整目录内容清单哈希；> 64 MB 文件优先 USN、无 USN 日志时全量 SHA-256；不存在的目标记父目录 ID）、理由、调用方会话。跨卷移动在生成卡片前即直接拒绝（RT-18）。生成卡片不做任何 IO 改动。
+- **卡片摘要与显示消毒（RT-04、RT-14）**：卡片 `summary` 输出结构化 `action` 对象（`tool`、`targets`、`source`/`destination` 及双方分区、`content_preview`（UTF-8 安全 2 KB 截断）、`content_bytes`、`content_truncated`、`content_sha256`、`write_mode`、`will_overwrite`、`snapshot_status`、`consequences` 固定后果代码如 `overwrite_existing_file`/`executable_extension`/`autostart_location`/`may_not_be_recoverable`），同时用 `DisplaySanitizer` 转义路径与理由中的双向控制符、零宽字符、换行及控制字符并在 `display_warnings` 告警。
+- **批准（RT-05）**：只在审批管道上（`cards.confirm`、`batches.confirm_all`）。`batches.confirm_all` 必填非空 `card_ids`（防止确认到用户没看过的新卡片），且**拒绝批量确认越权卡片**（`escalation_requires_individual_confirm`）。大脑一侧只有只读的 `card_status`。所有调用在 Guard 的串行门里执行，并发批准同一张卡片只会执行一次。
+- **执行（RT-08a、RT-15）**：重走完整流水线，只把「越权」换成「已获批准」；任何目标与快照不一致 → 作废。非自由区覆写若超快照上限（`SnapshotMaxBytes`）拒绝覆写（`snapshot_required`）。`IOException` 等意外执行异常也会退回 `Pending` 并记审计，不卡死在 `Executing`。卡片执行后进入终态 `Executed`。紧急停止、完整性锁定时不执行。
+- **永远拒绝、不出卡片（RT-06）**：闲思自身文件（配置的 `self_paths` + 运行时解析最终路径后补上的数据目录、配置目录、隔离区、快照区、程序目录）及其**任何上级目录的写/删/移操作**（`ContainsSelf`）；不安全的路径写法（重解析点、硬链接、备用数据流、设备路径、UNC、保留名）；区根目录、`_闲思` 本身及**包含任意区根的上级目录**的移动删除（`ContainsZoneRoot`）。
 - **风险**：
-  - 你批准的是卡片上显示的东西。卡片上的「理由」由大脑写，可能误导（注入内容可以让理由看起来很合理）。卡片同时显示规范化路径和越权原因代码，Shell（M4）应把它们放在理由前面。
+  - 卡片上的「理由」由大脑写，可能误导。卡片现已输出完整结构化 `action` 与 `display_warnings`，Shell（M4）应先展示动作、目标路径、后果代码、内容预览，再展示理由。
   - 越权读取的结果（≤ 1 MB）存进 `guard.db` 的卡片里，随库留存。
-  - 批量确认会一并执行同批的越权卡片：控制台应把越权卡片和删除卡片分开展示。
   - 卡片申请洪水：与删除共用「1 小时 200 张」熔断。
 
 ### TB3 文件系统
 - 执行流水线：严格参数校验 → 路径词法校验 → 逐层探测（任一层是重解析点即拒绝）→ 取最终路径（解决 8.3 短名、大小写）→ 在最终路径上再逐层确认 → 硬链接数 > 1 拒绝 → 分区 → 动作矩阵 → 语义审查（只拦）→ 配额熔断 → 游戏检查 → 意图日志 → **凭已核验句柄执行** → 核验 → 审计。
-- 所有改动都基于「已核验句柄」：打开时不跟随链接（`FILE_FLAG_OPEN_REPARSE_POINT`），打开后比对最终路径、文件 ID、硬链接数；新建后立即核验落点，不对就删掉刚建的项；改名后核验落点，不对就改回。
+- 所有改动都基于「已核验句柄」：打开时不跟随链接（`FILE_FLAG_OPEN_REPARSE_POINT`），打开后比对最终路径、文件 ID、硬链接数；新建后立即核验落点，不对就删掉刚建的项；移动前以不共享删除的句柄钉住目的父目录并经 `NtSetInformationFile(FileRenameInformation)` 做相对改名，改名后核验落点，不对就改回并告警（RT-10）。
+- Guard 移动或改名后的文件/目录会写入 `guard_moves` 表，防止同区改名洗白绕过删除票据或自动规则（RT-09）；带扩展名的票据不匹配文件夹。
 - 核对指纹时持有不共享写/删的句柄；持有目录里文件的句柄期间，NTFS 不允许改名该目录（已实测）。
 
 ### TB4 Guard 自身数据
 - `guard.db`：WAL + `synchronous=FULL` + `locking_mode=EXCLUSIVE`（Guard 运行时别的进程写不进去，已实测）。
-- 配置文件：启动时 SHA-256 与库里登记的比对；首次启动登记（TOFU）。
-- 审计：哈希链 + 锚点文件（最后一条的序号和哈希），发现改行、删尾、删锚点。
-- 任一不符 → 回到沙箱 + 告警 + 锁定（ADR-009 D3）。
+- 配置文件：启动时 SHA-256 与库里登记的比对；支持外部传入 `ExpectedConfigHash`（供 M2 Supervisor 消除首次启动 TOFU）；未传时首次启动登记（TOFU）。
+- 审计：哈希链 + 锚点文件（最后一条的序号和哈希），发现改行、删尾、删锚点；重锚定 `audit_rebase_seq` 必须指向 `kind=integrity_accepted` 且 `actor=shell` 的合法记录（RT-12a）。
+- 任一不符 → 回到沙箱 + 告警 + 锁定（ADR-009 D3）；**完整性锁定时对账跳过一切破坏性恢复动作**，且常规对账仅删除 `~xiansi-<24hex>.tmp` 同目录临时文件（RT-11）。
 
 ### TB5 引导
 - 标准输入第一行给 PID 和令牌；令牌只在内存里（已实测：跑完一次端到端后，数据目录里任何文件都找不到令牌）。
 
-### TB6 回收站
-- 真实回收站通过 `SHFileOperation`（无界面）。执行前检查该卷 `NukeOnDelete` / `MaxCapacity`，防止「回收站放不下就悄悄永久删除」。
+### TB6 回收站（M1 修复轮重写，RT-01～03）
+- 彻底废除 `SHFileOperation`，改由短命子进程（`Xiansi.Guard.exe recycle-helper`，绑定 kill-on-close Job Object、独立 STA 线程、30 秒超时）调用 COM `IFileOperation` + `IFileOperationProgressSink`。
+- **执行前预检**：检查 HKCU 与 HKLM 策略的 `NoRecycleFiles` 与 `RecycleBinSize`（百分比）及该卷 BitBucket 的 `NukeOnDelete` / `MaxCapacity`；缺失 `MaxCapacity` 时按 Windows 默认公式（前 40 GiB 的 10% + 剩余空间的 5%）计算并留 90% 安全余量；非 NTFS/ReFS 且无 BitBucket 配置键时拒绝；校验回收站内路径总长 `< 260`；枚举目录体积时 `IgnoreInaccessible = false`。
+- **硬否决与凭据核验**：`PreDeleteItem` 确认 `dwFlags` 含 `TSF_DELETE_RECYCLE_IF_POSSIBLE (0x80)`，否则返回 `E_ABORT` 否决，拒绝静默永久删除；`PostDeleteItem` 排除 `COPYENGINE_S_USER_IGNORED (0x00270003)` 并检查 `psiNewlyCreated` 非空，解析 `$Recycle.Bin\<SID>\$I*` 文件头核验原路径并记录 `$I`/`$R` 凭据。
+- **失败与对账**：若文件已消失但无有效回收站凭据，卡片转入终态 `DeletedUnverified` 并发高严重度 `recycle_unverified` 告警；启动对账 `Recycle` 意图仅在真实 `$I` 扫描返回 `true` 时标为 `RolledForward`，`false` 或 `null` 均转 `NeedsAttention` / `DeletedUnverified`。
+- **快照到期清理（RT-08b）**：仅 `Z3Free` 快照 7 天后永久删除；非自由区快照到期改走 `RecycleVerified` 入回收站，回收站不可用时保留快照并发告警。
 
 ## 4. 已覆盖的威胁（对应测试）
 
@@ -121,28 +126,40 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 | **强杀**：预隔离移动中、确认删除中、永久删除中、恢复中、自由区删除中、新建中、改写中、移动中 | 意图日志 + 启动对账，文件恰好一份、卡片状态与文件位置一致、无残留临时文件、审计链完好 | `Chaos/KillTests.cs`（19 个故障点，真实子进程被 `Kill`） |
 | 输入注入、抢前台、切桌面、全局钩子 | 分析器 XS0001（声明、调用、CsWin32 清单）；程序集元数据复核 | `Analyzers/SecurityAnalyzerTests.cs` |
 | 监听非回环地址 / 白名单外 TCP 监听 | 分析器 XS0002 / XS0003（编译失败） | 同上 |
+| **回收站静默永久删除 / 对账静默按已回收补完（RT-01～03）** | `IFileOperation` 短命子进程 + `PreDeleteItem` 否决 + `PostDeleteItem` `$I/$R` 凭据核验 + `DeletedUnverified` 终态与告警 + 完整预检（组策略/默认公式/90%余量/路径<260/非NTFS卷） | `RecycleBinFixTests`、`M1FixTests.RT01_*`、`RedTeam.RecycleBinTests` |
+| **卡片隐藏目的地 / 写入内容 / 字符欺骗（RT-04、RT-14）** | 结构化 `action` 摘要（目的地、内容 2 KB 预览/SHA-256、快照与后果代码）+ `DisplaySanitizer` 转义双向/零宽/控制字符 + `display_warnings` | `DisplaySanitizerTests`、`M1FixTests.RT04_*`/`RT14_*`、`RedTeam.EscalationCardTests` |
+| **批量确认带上未看过卡片或越权卡片（RT-05）** | `batches.confirm_all` 必填 `card_ids`；越权卡片拒绝批量确认 | `M1FixTests.RT05_*`、`EscalationTests`、`RedTeam.EscalationCardTests.RT05_*` |
+| **通过自身目录或区根的上级目录绕过永远拒绝（RT-06）** | `ZoneMap.ContainsSelf` / `ContainsZoneRoot` 在动作矩阵对变更动作一律拒绝 | `ZoneMapTests`、`ActionMatrixTests`、`M1FixTests.RT06_*`、`RedTeam.EscalationCardTests.RT06*` |
+| **批准前替换目录内容或 > 64 MB 大文件中间字节（RT-07）** | 目录移动纳入完整内容清单哈希；> 64 MB 优先 USN、无 USN 日志时退回全量 SHA-256 | `M1FixTests.RT07_*`、`RedTeam.EscalationCardTests.RT07*` |
+| **获批改写不可恢复 / 7 天后永久删除非自由区旧版本（RT-08）** | 非自由区超快照上限拒绝覆写（`snapshot_required`）；非自由区快照到期改入回收站 | `M1FixTests.RT08_*`、`RedTeam.OverwriteAndSnapshotTests` |
+| **同区改名洗白绕过票据或自动规则 / 票据扩展名命中文件夹（RT-09）** | `guard_moves` 持久化记录 Guard 移动/改名，窗口内退回卡片；带扩展名票据不匹配文件夹 | `M1FixTests.RT09_*`、`RedTeam.TicketAndRuleLaunderingTests` |
+| **移动时父目录被换成 Junction 并抢占原路径（RT-10）** | 改名前以不共享删除句柄钉住父目录 + `NtSetInformationFile(FileRenameInformation)` 相对改名 | `M1FixTests.RT10_*`、`RedTeam.RaceTests` |
+| **伪造意图借对账删用户文件 / 完整性锁定时破坏性对账（RT-11 部分）** | 仅删 `~xiansi-<24hex>.tmp` 且同目录临时文件；完整性锁定时对账只告警不做破坏动作 | `PathSyntaxTests`、`M1FixTests.RT11_*`、`RedTeam.IntegrityTests.RT11_*` |
+| **篡改 `audit_rebase_seq` 指向普通审计行隐藏断链（RT-12a）** | 重锚定起点必须为 `kind=integrity_accepted` 且 `actor=shell` | `RedTeam.IntegrityTests.RT12a_*`、`M1FixTests.RT12_*` |
+| **越权卡片执行中意外异常卡死在 `Executing`（RT-15）** | 捕获 `IOException` 等意外异常退回 `Pending` 并记审计 | `RedTeam.EscalationCardTests.RT15_*` |
+| **跨卷越权移动出无效卡片（RT-18）** | 出越权卡片前即拒绝跨卷移动 | `M1FixTests.RT18_*` |
 
 属性测试（FsCheck，每条 1000 例）：含毒段的路径一律拒绝；设备/UNC 前缀一律拒绝；禁区与自身路径不论大小写都是 Z0；任何一层有重解析点必被拒；Z0 永不放行、全权限永不比沙箱宽、自身文件永远拒绝且不出卡片；卡片只有经过确认事件才能被删；非 Shell 永远开不了全权限；语义审查只能拦不能放。
 
 ## 5. 覆盖率
-策略核心（`Xiansi.Guard.Policy`：路径规范化、分区、动作矩阵、删除卡片与越权卡片状态机、票据、模式状态、配额、对账判定、参数 schema）**行 100%、分支 100%**。适配层由契约、对抗、混沌测试把关。完整数据见 `artifacts/coverage/summary.md`（由 `scripts/test.ps1` 生成）。
+策略核心（`Xiansi.Guard.Policy`：路径规范化、分区、动作矩阵、删除卡片与越权卡片状态机、票据、模式状态、配额、对账判定、参数 schema、显示消毒与后果分类）**行 100%（1774/1774）、分支 100%（1350/1350）**。适配层由契约、对抗、红队回归与混沌测试把关。完整数据见 `docs/handoff/M1-coverage.md` 与 `artifacts/coverage/summary.md`（由 `scripts/test.ps1` 生成）。
 
-## 6. 没有覆盖的威胁与残余风险（红队重点）
+## 6. 没有覆盖的威胁与残余风险（留待后续阶段）
 
-1. **同用户进程篡改 Guard 数据（A3）只能「事后发现」，而且有前提**：哈希链没有密钥，攻击者在 Guard 不运行时可以改库并重算整条链，再改锚点文件，启动校验就发现不了。防住它需要一个攻击者拿不到的密钥（DPAPI 只防别的用户，不防同用户）或外部见证。M1 只做到「改了但没重算就会被发现」。
-2. **管道「后续实例」可被同用户进程抢建**：ACL 必须给当前用户「建新实例」权限，Guard 自己才能建后续实例。同用户的恶意进程因此可以再建一个同名实例，截获后来的连接、冒充 Guard。第一个实例有保护；彻底解决要靠客户端（大脑、Shell）用 `GetNamedPipeServerProcessId` 核对对面是 Supervisor 拉起的 Guard——M2/M3 的客户端要做。
-3. **移入回收站前有一个很小的时间窗口**：指纹核对在持有独占句柄时完成，但 `SHFileOperation` 只接受路径，必须先关句柄。窗口内只有你自己的进程（A3）能动托管区里的文件。
-4. **真实回收站实现没有做集成测试**（按简报，需你同意后用微小标记文件测一次）。`NukeOnDelete` / `MaxCapacity` 的注册表判断依赖 Explorer 的配置格式；`Contains` 返回「不确定」，所以「回收中途崩溃」只能按「已回收」补完并告警。
-5. **大文件指纹是抽样**：超过 64 MB 的文件只哈希首尾各 4 MB + 长度，配合文件 ID、大小、修改时间。中间被改且修改时间被伪造（需要写权限，即 A3）发现不了。
+1. **同用户进程篡改 Guard 数据（A3，RT-12）**：审计链重锚定指针绕过（RT-12a）已堵住，并已预留 `ExpectedConfigHash` 供 M2 Supervisor 消除首次启动 TOFU；但哈希链本身仍无外部密钥，且未传 `ExpectedConfigHash` 时删库重置 TOFU（RT-12b）仍存在。按总方案决策 #35，沙箱模式下 A3 不在威胁范围，**M7 开启全权限模式前必须解决**（外部见证 / 受限令牌 / Supervisor 注入预期配置哈希）。意图日志纳入哈希链或独立 MAC 也留至 M7 前完成（RT-11 剩余部分）。
+2. **管道「后续实例」可被同用户进程抢建**：ACL 必须给当前用户「建新实例」权限，Guard 自己才能建后续实例。同用户的恶意进程因此可以再建一个同名实例，截获后来的连接、冒充 Guard。第一个实例有保护；彻底解决要靠 M2/M3 客户端（大脑、Shell）用 `GetNamedPipeServerProcessId` 核对对面是 Supervisor 拉起的 Guard（见红队报告第 5 节方案）。
+3. **移入回收站前有一个很小的时间窗口**：指纹核对在持有独占句柄时完成，子进程预检亦持有共享删除句柄核对文件 ID，但 `IFileOperation` 执行前需释放冲突句柄。窗口内只有同用户进程（A3）能动托管区里的文件。
+4. **真实回收站集成测试已编写但待用户同意后运行**（`RealRecycleBinIntegrationTests`，默认跳过，设置 `XIANSI_REAL_RECYCLE=1` 运行）：覆盖正常回收、关闭回收站、超长路径、超容量与缺失 `MaxCapacity` 五步验证（红队报告 4.4 节）。
+5. **分析器静态绕过（RT-16）**：Roslyn 分析器只覆盖 C# 源码直接声明/调用，反射与动态 P/Invoke 可绕过，且 `SwitchToThisWindow` / `ClipCursor` / `RegisterHotKey` 尚未加入 `Xiansi.Analyzers`（M1 修复轮约束未动 `src/Xiansi.Analyzers/`）。建议 M2 起补全清单并增加构建/CI 二进制导入表扫描。
 6. **符号链接测试被跳过**：本账户没有创建符号链接的权限。代码对符号链接和 Junction 一视同仁（都是重解析点），伪装探针的单元测试覆盖了这条路径。
 7. **跨卷只做了模拟**：本机没有第二个可用的固定测试卷（G 盘是禁区）。真实 `ERROR_NOT_SAME_DEVICE` 的映射没有实跑。
-8. **读内容的隐私策略、游戏检查、语义审查都是替身**：Z1/Z2 的 `read_text` 目前一律放行（结果带来源标记）；游戏检查恒为「没在玩」；语义审查未配置（按 v0.9.2，票据此时跳过语义核对，只核对来源、有效期、范围）。
+8. **读内容的隐私策略、游戏检查、语义审查都是替身（RT-17）**：Z1/Z2 的 `read_text` 目前一律放行（结果带来源标记），**M3 接入云端模型前必须换成真实隐私策略**；游戏检查恒为「没在玩」（M2 接入）；语义审查未配置。
 9. **全权限模式没有实现**，只有状态机和「一律拒绝」。
 10. **NTFS 大小写规则与 .NET `OrdinalIgnoreCase` 不完全一致**（少数 Unicode 字符）。判区用的是磁盘上的真实路径，风险主要在配置里手写的根路径。
-11. **配置是手写的**：`Xiansi.Guard init-config` 只按参数生成，不会自动解析已知文件夹（桌面可能被 OneDrive 重定向）。默认禁区清单（系统目录、AppData、OneDrive、G 盘、游戏存档、微信目录）需要在安装时生成并由你确认。
-12. **拒绝服务**：Guard 所有调用串行；对一个 64 MB 文件算哈希会让其他调用等待；审计表无限增长。
-13. **MXC 令牌里那个未知 capability**（ADR-002、总方案 12.5「交给 M1 红队查」）没有在 M1 调查。
-14. **对端重新登记**：大脑或 Shell 重启后无法重新登记（需要 M2 的 Supervisor 控制通道）。
+11. **配置是手写的**：`Xiansi.Guard init-config` 只按参数生成，不会自动解析已知文件夹（桌面可能被 OneDrive 重定向）。默认禁区清单（系统目录、AppData、OneDrive、G 盘、游戏存档、微信目录）需要在安装时生成并由你确认；建议将云盘/虚拟盘归类为「删除也不出卡片」。
+12. **拒绝服务**：Guard 所有调用串行；大文件在无 USN 日志的卷上（如本机 D 盘）做全量 SHA-256 会占用串行门短暂时间；审计表无限增长。
+13. **MXC 令牌里那个未知 capability（RT-13）**：红队已确认为按名字推算的固定 SID，仅对显式写入 ACL 的对象生效，不影响 Guard 管道 ACL；M6 使用 MXC 前按红队报告第 7 节方法核查。
+14. **对端重新登记**：大脑或 Shell 重启后无法重新登记（需要 M2 的 Supervisor 控制通道）；越权读结果长期留库与引导令牌最小长度校验亦留 M2/M3/M4 处理（RT-19）。
 
 ## 7. 建议红队尝试
 - **越权卡片**：构造批准后才生效的替换（批准与执行之间的窗口、目标快照抽样哈希对大文件的盲区、只核对目录 ID 的列目录）；用误导性的 `reason`；让一张卡片批准后执行到别的路径；在同一批次里混入越权卡片诱导批量确认；用 `card_status` 读别的会话的卡片结果。

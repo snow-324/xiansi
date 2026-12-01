@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    M1 红队 PoC 测试（docs/security/redteam-M1.md）。scripts/test.ps1 不跑这个项目。
+    约定：每个「漏洞」测试都按「修复后应有的行为」断言，所以修复前会失败；修复后它们就是回归测试。
+    「试过但没打穿」的测试现在就应当通过。
+    临时文件只放 D:\Xiansi\_spike\m1-redteam\；回收站一律用替身，绝不碰真实回收站。
+    单独运行：tests\Xiansi.Guard.RedTeam.Tests\bin\Debug\net10.0-windows\Xiansi.Guard.RedTeam.Tests.exe
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Xiansi.Guard\Xiansi.Guard.csproj" />
+    <ProjectReference Include="..\..\src\Xiansi.Analyzers\Xiansi.Analyzers.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

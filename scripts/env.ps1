@@ -1,4 +1,4 @@
-# 闲思开发环境（PowerShell）：. .\scripts\env.ps1
+﻿# 闲思开发环境（PowerShell）：. .\scripts\env.ps1
 # 使用 D 盘用户级 .NET 10 SDK 与 NuGet 缓存（由 M0 安装，免管理员）。不设置、不读取任何 API Key。
 $env:DOTNET_ROOT = 'D:\Xiansi\_toolchain\dotnet'
 $env:PATH = "D:\Xiansi\_toolchain\dotnet;$env:PATH"

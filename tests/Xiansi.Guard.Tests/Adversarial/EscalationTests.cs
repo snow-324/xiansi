@@ -93,12 +93,20 @@ public sealed class EscalationTests : IDisposable
     [Fact]
     public void Escalation_and_delete_cards_of_one_cycle_share_a_batch()
     {
-        Escalated(g.Call("stat", ("path", g.MakeFile(g.Forbidden, "x.txt"))), "zone_denied");
-        g.Call("request_delete_file", ("path", g.MakeFile(g.Downloads, "old.tmp")), ("reason", "x"));
-        Escalated(g.Call("create_dir", ("path", Path.Combine(g.Downloads, "归档"))), "outside_work_dir");
+        var e1 = Escalated(g.Call("stat", ("path", g.MakeFile(g.Forbidden, "x.txt"))), "zone_denied");
+        var del = Str(g.Call("request_delete_file", ("path", g.MakeFile(g.Downloads, "old.tmp")), ("reason", "x")), "card_id");
+        var e2 = Escalated(g.Call("create_dir", ("path", Path.Combine(g.Downloads, "归档"))), "outside_work_dir");
         var batch = g.Cards().Select(c => c!["batch_id"]!.GetValue<string>()).Distinct().Single();
-        var r = g.Ap("batches.confirm_all", ("batch_id", batch));
-        Assert.Equal(["Executed", "Recycled", "Executed"], r.Body["results"]!.AsArray().Select(x => x!["status"]!.GetValue<string>()));
+        // RT-05 收紧：越权卡片同批归组展示，但批量确认只执行显式列出的删除卡片，越权卡片必须逐张批准
+        var r = g.Ap("batches.confirm_all", ("batch_id", batch), ("card_ids", new[] { e1, del, e2 }));
+        var res = r.Body["results"]!.AsArray();
+        Assert.Equal("escalation_requires_individual_confirm", res[0]!["code"]!.GetValue<string>());
+        Assert.Equal("Recycled", res[1]!["status"]!.GetValue<string>());
+        Assert.Equal("escalation_requires_individual_confirm", res[2]!["code"]!.GetValue<string>());
+        Assert.False(Directory.Exists(Path.Combine(g.Downloads, "归档")));
+        // 逐张批准越权卡片后才执行
+        Assert.Equal("Executed", Str(Approve(e1), "status"));
+        Assert.Equal("Executed", Str(Approve(e2), "status"));
         Assert.True(Directory.Exists(Path.Combine(g.Downloads, "归档")));
     }
 
@@ -217,9 +225,9 @@ public sealed class EscalationTests : IDisposable
         Assert.Equal("Executed", Str(Approve(id), "status"));
         // 同一张卡片再批准：不合法
         Assert.Equal("invalid_transition", Approve(id).Code);
-        // 批量确认也不会再执行它（只处理待批准的卡片）
+        // 批量确认也不会再执行它（只处理待批准的删除卡片）
         var batch = Str(g.Call("card_status", ("card_id", id)), "batch_id");
-        Assert.Empty(g.Ap("batches.confirm_all", ("batch_id", batch)).Body["results"]!.AsArray());
+        Assert.Empty(g.Ap("batches.confirm_all", ("batch_id", batch), ("card_ids", new[] { id })).Body["results"]!.AsArray());
         // 大脑再调一次同样的动作：不会沿用旧批准，而是新的卡片
         var again = Escalated(g.Call("read_text", ("path", f)), "zone_denied");
         Assert.NotEqual(id, again);

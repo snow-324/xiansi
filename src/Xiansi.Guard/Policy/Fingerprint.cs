@@ -154,8 +154,8 @@ public static class ReconcilePolicy
                     return ReconcileOutcome.RolledBack;
                 }
 
-                // 回收站能确认收到就补完；确认不了（真实回收站不提供可靠查询）也只能补完，但要告警
-                return inRecycleBin == false ? ReconcileOutcome.NeedsAttention : ReconcileOutcome.RolledForward;
+                // 只有回收站明确证实收到（true）才按已回收补完；false 或 null（不确定）一律告警，绝不静默补完
+                return inRecycleBin == true ? ReconcileOutcome.RolledForward : ReconcileOutcome.NeedsAttention;
 
             case IntentKind.PermanentDelete:
                 return sourceExists ? ReconcileOutcome.RolledBack : ReconcileOutcome.RolledForward;

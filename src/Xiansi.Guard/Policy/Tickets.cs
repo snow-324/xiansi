@@ -46,6 +46,7 @@ public enum TicketCheck
     OutOfZone,
     OutOfScope,
     SemanticBlocked,
+    RecentlyMoved,
 }
 
 /// <summary>
@@ -58,7 +59,15 @@ public static class TicketPolicy
     public static readonly TimeSpan Validity = TimeSpan.FromHours(2);
     public static readonly TimeSpan ClockSkew = TimeSpan.FromMinutes(1);
 
-    public static TicketCheck Check(InstructionTicket? t, string path, Zone zone, PermissionMode mode, DateTimeOffset now, SemanticVerdict semantic)
+    public static TicketCheck Check(
+        InstructionTicket? t,
+        string path,
+        Zone zone,
+        PermissionMode mode,
+        DateTimeOffset now,
+        SemanticVerdict semantic,
+        bool isDirectory = false,
+        bool recentlyMovedByGuard = false)
     {
         if (t == null)
         {
@@ -97,12 +106,19 @@ public static class TicketPolicy
             return TicketCheck.OutOfZone;
         }
 
+        // 被 Guard 近期移动或改名过的项，不得凭票据直接删除，防止借同区改名绕过范围与扩展名（RT-09）
+        if (recentlyMovedByGuard)
+        {
+            return TicketCheck.RecentlyMoved;
+        }
+
         if (t.ScopeRoots.Count > 0 && !t.ScopeRoots.Any(r => ZoneMap.IsUnder(path, r)))
         {
             return TicketCheck.OutOfScope;
         }
 
-        if (t.Extensions.Count > 0 && !t.Extensions.Contains(Path.GetExtension(path).ToLowerInvariant()))
+        // 带扩展名过滤的票据不匹配文件夹（RT-09c）
+        if (t.Extensions.Count > 0 && (isDirectory || !t.Extensions.Contains(Path.GetExtension(path).ToLowerInvariant())))
         {
             return TicketCheck.OutOfScope;
         }
@@ -159,10 +175,18 @@ public static class AutoRulePolicy
         return null;
     }
 
-    /// <summary>规则只匹配文件（不匹配文件夹）。</summary>
-    public static bool Matches(AutoRule r, Zone zone, string path, bool isDirectory, long size, DateTimeOffset lastWrite, DateTimeOffset now)
+    /// <summary>规则只匹配文件（不匹配文件夹，且不匹配被 Guard 近期改名或移动过的项）。</summary>
+    public static bool Matches(
+        AutoRule r,
+        Zone zone,
+        string path,
+        bool isDirectory,
+        long size,
+        DateTimeOffset lastWrite,
+        DateTimeOffset now,
+        bool recentlyMovedByGuard = false)
     {
-        if (!r.Enabled || isDirectory || !r.Zones.Contains(zone))
+        if (!r.Enabled || isDirectory || recentlyMovedByGuard || !r.Zones.Contains(zone))
         {
             return false;
         }
@@ -172,7 +196,7 @@ public static class AutoRulePolicy
             return false;
         }
 
-        if (now - lastWrite < TimeSpan.FromDays(r.MinAgeDays))
+        if (r.MinAgeDays > 0 && now - lastWrite < TimeSpan.FromDays(r.MinAgeDays))
         {
             return false;
         }

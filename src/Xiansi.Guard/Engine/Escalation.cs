@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xiansi.Guard.Platform;
@@ -38,6 +40,8 @@ internal sealed class EscalationTargetChanged(string why) : Exception(why)
 
 public sealed partial class GuardEngine
 {
+    private const int ContentPreviewMaxBytes = 2048;
+
     /// <summary>正在执行一张已获批准的越权卡片时，这里是卡片记下的目标快照（只在串行门内设置）。</summary>
     private Dictionary<string, TargetSnap>? _approvedTargets;
 
@@ -53,7 +57,7 @@ public sealed partial class GuardEngine
         {
             foreach (var t in targets)
             {
-                VerifyApproved(t.Rp);
+                VerifyApproved(action, t.Rp);
             }
 
             if (v.Kind == VerdictKind.Escalate)
@@ -66,13 +70,13 @@ public sealed partial class GuardEngine
 
         if (v.Kind == VerdictKind.Escalate && action != GuardAction.RequestDelete)
         {
-            throw new EscalationRequired(v.Code, [.. targets.Select(t => Snap(t.Arg, t.Rp, t.Zone))]);
+            throw new EscalationRequired(v.Code, [.. targets.Select(t => Snap(action, t.Arg, t.Rp, t.Zone))]);
         }
 
         return v;
     }
 
-    private TargetSnap Snap(string arg, ResolvedPath rp, ZoneInfo zone)
+    private TargetSnap Snap(GuardAction action, string arg, ResolvedPath rp, ZoneInfo zone)
     {
         if (!rp.Exists)
         {
@@ -82,7 +86,15 @@ public sealed partial class GuardEngine
 
         var info = rp.Info!;
         var hash = "";
-        if (!info.IsDirectory)
+        if (info.IsDirectory)
+        {
+            // RT-07a：目录移动（例如自由区成果交付到桌面）必须记录并重算整个目录的内容清单哈希，防止批准前换掉里面内容
+            if (action == GuardAction.Move)
+            {
+                hash = _svc.Fs.HashDirectoryManifest(rp.FullPath, _settings.DirManifestMax);
+            }
+        }
+        else
         {
             try
             {
@@ -109,8 +121,8 @@ public sealed partial class GuardEngine
         };
     }
 
-    /// <summary>目标是否仍是批准时的那一个（文件：身份 + 大小 + 修改时间 + 内容；目录：身份；不存在的目标：仍不存在且父目录没换）。</summary>
-    private void VerifyApproved(ResolvedPath rp)
+    /// <summary>目标是否仍是批准时的那一个（文件：身份 + 大小 + 修改时间 + 内容；目录移动：身份 + 完整目录清单；不存在的目标：仍不存在且父目录没换）。</summary>
+    private void VerifyApproved(GuardAction action, ResolvedPath rp)
     {
         if (!_approvedTargets!.TryGetValue(rp.FullPath, out var s))
         {
@@ -133,7 +145,7 @@ public sealed partial class GuardEngine
             return;
         }
 
-        var now = Snap(s.Arg, rp, new ZoneInfo(Zone.Z0Forbidden, null));
+        var now = Snap(action, s.Arg, rp, new ZoneInfo(Zone.Z0Forbidden, null));
         if (now.Hash == "unavailable")
         {
             // 文件正被别的程序独占：核对不了，不算目标变了，按可重试的失败处理（卡片回到待批准）
@@ -169,8 +181,24 @@ public sealed partial class GuardEngine
         }
 
         var primary = er.Targets[0];
+        var primaryZone = Enum.Parse<Zone>(primary.Zone);
         var reason = stored.TryGetValue("reason", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString()! : "（未说明理由）";
-        var payload = JsonSerializer.Serialize(new { tool = def.Name, args = stored, targets = er.Targets, session = ctx.SessionId, pid = ctx.Pid });
+        var summary = BuildActionSummary(def.Name, stored, er.Targets, primaryZone, out var exceedsNonFreeSnapshot);
+        var note = er.Code;
+        if (exceedsNonFreeSnapshot)
+        {
+            note = Append(note, "snapshot_required");
+        }
+
+        var payload = JsonSerializer.Serialize(new
+        {
+            tool = def.Name,
+            args = stored,
+            targets = er.Targets,
+            summary,
+            session = ctx.SessionId,
+            pid = ctx.Pid,
+        });
         var card = new CardRow
         {
             Id = NewId("E"),
@@ -183,11 +211,11 @@ public sealed partial class GuardEngine
             Location = CardLocation.InPlace,
             IsDir = primary.IsDir,
             Reason = reason,
-            Zone = Enum.Parse<Zone>(primary.Zone),
+            Zone = primaryZone,
             Ext = primary.IsDir ? "" : Path.GetExtension(primary.Path).ToLowerInvariant(),
             Fp = new Fingerprint(0, primary.FileId, primary.Size, primary.LastWrite, primary.Hash),
             CreatedAt = Now,
-            Note = er.Code,
+            Note = note,
             Origin = "escalation:" + def.Name,
             Payload = payload,
         };
@@ -208,6 +236,107 @@ public sealed partial class GuardEngine
             ["code"] = er.Code,
             ["paths"] = new JsonArray([.. er.Targets.Select(t => (JsonNode)t.Path)]),
         });
+    }
+
+    /// <summary>生成越权卡片的完整结构化动作摘要（RT-04、RT-08）：目的地、写入内容预览/字节数/SHA-256、快照与后果代码。</summary>
+    private JsonObject BuildActionSummary(
+        string tool,
+        Dictionary<string, JsonElement> stored,
+        IReadOnlyList<TargetSnap> targets,
+        Zone primaryZone,
+        out bool exceedsNonFreeSnapshot)
+    {
+        exceedsNonFreeSnapshot = false;
+        var primary = targets[0];
+        var dst = targets.Count > 1 ? targets[1] : null;
+        Zone? dstZone = dst != null ? Enum.Parse<Zone>(dst.Zone) : null;
+
+        var targetNodes = new JsonArray();
+        foreach (var t in targets)
+        {
+            targetNodes.Add(new JsonObject
+            {
+                ["arg"] = t.Arg,
+                ["path"] = t.Path,
+                ["zone"] = t.Zone,
+                ["exists"] = t.Existed,
+                ["is_dir"] = t.IsDir,
+                ["size"] = t.Size,
+            });
+        }
+
+        var summary = new JsonObject
+        {
+            ["tool"] = tool,
+            ["targets"] = targetNodes,
+        };
+
+        if (tool == "move" && dst != null)
+        {
+            summary["source"] = primary.Path;
+            summary["source_zone"] = primary.Zone;
+            summary["destination"] = dst.Path;
+            summary["destination_zone"] = dst.Zone;
+        }
+
+        string? writeMode = null;
+        var exceedsSnap = false;
+        if (tool is "write_text" or "create_new_file")
+        {
+            var content = stored.TryGetValue("content", out var cv) && cv.ValueKind == JsonValueKind.String ? cv.GetString()! : "";
+            var bytes = Encoding.UTF8.GetBytes(content);
+            var preview = PreviewUtf8(content, ContentPreviewMaxBytes, out var truncated);
+            var sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            writeMode = tool == "write_text" && stored.TryGetValue("mode", out var mv) && mv.ValueKind == JsonValueKind.String
+                ? mv.GetString()!
+                : "create_new";
+            var willOverwrite = tool == "write_text" && writeMode == "overwrite";
+
+            summary["write_mode"] = writeMode;
+            summary["content_preview"] = preview;
+            summary["content_bytes"] = bytes.Length;
+            summary["content_truncated"] = truncated;
+            summary["content_sha256"] = sha256;
+            summary["will_overwrite"] = willOverwrite;
+
+            if (tool == "write_text")
+            {
+                exceedsSnap = primary.Size > _settings.SnapshotMaxBytes;
+                exceedsNonFreeSnapshot = exceedsSnap && primaryZone != Zone.Z3Free;
+                summary["snapshot_status"] = exceedsSnap
+                    ? (primaryZone == Zone.Z3Free ? "skipped_above_limit" : "snapshot_required")
+                    : "will_snapshot";
+                summary["snapshot_retention_until"] = (Now + _settings.SnapshotRetention).ToString("O");
+                summary["snapshot_policy"] = primaryZone == Zone.Z3Free
+                    ? "free_zone_purge_after_retention"
+                    : "non_free_recycled_after_retention";
+            }
+        }
+
+        var consequences = DisplaySanitizer.ClassifyConsequences(
+            tool, primary.Path, primaryZone, dst?.Path, dstZone, writeMode, exceedsSnap);
+        summary["consequences"] = new JsonArray([.. consequences.Select(c => (JsonNode)c)]);
+        return summary;
+    }
+
+    private static string PreviewUtf8(string content, int maxBytes, out bool truncated)
+    {
+        var bytes = Encoding.UTF8.GetBytes(content);
+        if (bytes.Length <= maxBytes)
+        {
+            truncated = false;
+            return content;
+        }
+
+        truncated = true;
+        var len = maxBytes;
+        // 避免在多字节 UTF-8 字符中间截断（跳过尾部续字节 10xxxxxx）
+        while (len > 0 && (bytes[len] & 0xC0) == 0x80)
+        {
+            len--;
+        }
+
+        return Encoding.UTF8.GetString(bytes, 0, len);
     }
 
     // ------------------------------------------------------------------ 执行（只经审批管道）
@@ -271,6 +400,11 @@ public sealed partial class GuardEngine
         catch (GuardIoException ex)
         {
             outcome = ToolOutcome.Denied(ex.Code);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            // RT-15：快照磁盘满、SQLite 异常等意外错误按可重试失败回退到 Pending，绝不让卡片卡在 Executing
+            outcome = ToolOutcome.Denied("internal_error", ex.GetType().Name + ": " + ex.Message);
         }
         finally
         {

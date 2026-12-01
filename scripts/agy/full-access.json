@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "command(*)",
+      "write_file(*)",
+      "read_file(*)",
+      "read_url(*)"
+    ],
+    "deny": [
+      "command(git push*)",
+      "command(*Clear-RecycleBin*)",
+      "write_file(C:/Users/snow/Desktop)",
+      "write_file(C:/Users/snow/Downloads)"
+    ]
+  }
+}

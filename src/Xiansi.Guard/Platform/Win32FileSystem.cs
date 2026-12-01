@@ -118,6 +118,15 @@ public sealed unsafe class Win32FileSystem : IGuardFileSystem
 
     public VerifiedHandle CreateNew(string path, bool directory)
     {
+        // RT-10：先钉住父目录（不共享删除），阻止创建前/创建中被换成 Junction
+        var parent = Path.GetDirectoryName(path)
+            ?? throw new GuardIoException(IoCodes.Failed, 0, "missing parent directory");
+        using var parentPin = OpenVerified(parent, null, HandleAccess.ReadShared);
+        if (!parentPin.Facts.IsDirectory)
+        {
+            throw new GuardIoException(IoCodes.Failed, 0, "parent is not a directory");
+        }
+
         SafeFileHandle? h;
         if (directory)
         {
@@ -193,17 +202,26 @@ public sealed unsafe class Win32FileSystem : IGuardFileSystem
     {
         var len = RandomAccess.GetLength(h.Handle);
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buf = new byte[81920];
+        var buf = new byte[262144];
         if (len <= FullHashLimit)
         {
             HashRange(h.Handle, 0, len, sha, buf);
             return "full:" + Convert.ToHexStringLower(sha.GetHashAndReset());
         }
 
-        HashRange(h.Handle, 0, PartialChunk, sha, buf);
-        HashRange(h.Handle, len - PartialChunk, PartialChunk, sha, buf);
-        sha.AppendData(BitConverter.GetBytes(len));
-        return "partial:" + Convert.ToHexStringLower(sha.GetHashAndReset());
+        // RT-07b：超过 64 MB 的文件优先用 NTFS USN（任何写入都会严格递增且用户态无法伪造）；
+        // 若该卷未启用 USN 日志（usn == 0），退回全量 SHA-256，绝不退化为仅抽样首尾。
+        if (Win32.TryReadUsn(h.Handle, out var usn) && usn > 0)
+        {
+            HashRange(h.Handle, 0, PartialChunk, sha, buf);
+            HashRange(h.Handle, len - PartialChunk, PartialChunk, sha, buf);
+            sha.AppendData(BitConverter.GetBytes(len));
+            sha.AppendData(BitConverter.GetBytes(usn));
+            return $"usn:{usn:x16}:{Convert.ToHexStringLower(sha.GetHashAndReset())}";
+        }
+
+        HashRange(h.Handle, 0, len, sha, buf);
+        return "full:" + Convert.ToHexStringLower(sha.GetHashAndReset());
     }
 
     private static void HashRange(SafeFileHandle h, long offset, long count, IncrementalHash sha, byte[] buf)
@@ -265,14 +283,36 @@ public sealed unsafe class Win32FileSystem : IGuardFileSystem
                     throw new GuardIoException(IoCodes.DirHasHardLink, 0, rel + e.Name);
                 }
 
-                lines.Add($"f|{rel}{e.Name}|{info.FileId}|{info.Size}|{info.LastWriteUtcTicks}");
+                string fileHash;
+                using (var fh = OpenVerified(full, info.FileId, HandleAccess.ReadShared))
+                {
+                    fileHash = HashContent(fh);
+                }
+
+                lines.Add($"f|{rel}{e.Name}|{info.FileId}|{info.Size}|{info.LastWriteUtcTicks}|{fileHash}");
             }
         }
     }
 
     public void Rename(VerifiedHandle h, string newPath, bool replace)
     {
-        var err = Win32.Rename(h.Handle, newPath, replace);
+        // RT-10：改名前用不共享删除的句柄钉住目的地父目录，避免改名瞬间父目录或其上级被换成 Junction；
+        // 并优先用 FILE_RENAME_INFO.RootDirectory + 相对叶子名改名。
+        var dstParent = Path.GetDirectoryName(newPath)
+            ?? throw new GuardIoException(IoCodes.Failed, 0, "missing destination parent");
+        var leaf = Path.GetFileName(newPath);
+        using var parentPin = OpenVerified(dstParent, null, HandleAccess.ReadShared);
+        if (!parentPin.Facts.IsDirectory)
+        {
+            throw new GuardIoException(IoCodes.Failed, 0, "destination parent is not a directory");
+        }
+
+        var err = Win32.RenameRelative(h.Handle, parentPin.Handle, leaf, replace);
+        if (err == 87 /* ERROR_INVALID_PARAMETER：部分文件系统驱动不支持非空 RootDirectory 时，仍在钉住父目录的前提下退回完整路径 */)
+        {
+            err = Win32.Rename(h.Handle, newPath, replace);
+        }
+
         if (err != 0)
         {
             throw err switch
@@ -289,9 +329,9 @@ public sealed unsafe class Win32FileSystem : IGuardFileSystem
         var facts = Win32.Facts(h.Handle);
         if (!SamePath(facts.FinalPath, newPath))
         {
-            // 目标的父目录在检查之后被偷换：改回原处
+            // 防御性兜底：落点仍不符则改回原处；改回失败在详情中记下当前真实位置以便告警
             var back = Win32.Rename(h.Handle, h.Path, false);
-            throw new GuardIoException(IoCodes.Race, back, back == 0 ? "renamed back" : "rename-back failed");
+            throw new GuardIoException(IoCodes.Race, back, back == 0 ? "renamed back" : $"rename-back failed; current={facts.FinalPath}");
         }
 
         h.Update(newPath, facts);

@@ -22,8 +22,13 @@ internal static class Program
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         if (args.Length == 0)
         {
-            Console.Error.WriteLine("usage: Xiansi.Guard run|init-config ...");
+            Console.Error.WriteLine("usage: Xiansi.Guard run|init-config|recycle-helper ...");
             return 2;
+        }
+
+        if (args[0] == "recycle-helper")
+        {
+            return RecycleHelper.RunFromStdin();
         }
 
         var opts = ParseOptions(args.Skip(1).ToArray());
@@ -85,7 +90,7 @@ internal static class Program
             await Task.WhenAny(stdinClosed, Task.Delay(TimeSpan.FromHours(1), stop.Token).ContinueWith(_ => { }, TaskScheduler.Default)).ConfigureAwait(false);
             if (!stop.IsCancellationRequested && !stdinClosed.IsCompleted)
             {
-                engine.Approve("maintenance.run", null);
+                engine.RunScheduledMaintenance();
             }
         }
 

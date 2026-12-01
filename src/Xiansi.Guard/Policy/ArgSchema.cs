@@ -19,6 +19,7 @@ public sealed record ArgSpec(string Name, ArgType Type, bool Required = true)
     public long Min { get; init; } = long.MinValue;
     public long Max { get; init; } = long.MaxValue;
     public IReadOnlyList<string>? Enum { get; init; }
+    public int MinItems { get; init; }
     public int MaxItems { get; init; } = 32;
     public string Description { get; init; } = "";
 }
@@ -98,7 +99,13 @@ public sealed class ArgSchema
                     return "arg_type";
                 }
 
-                if (v.GetArrayLength() > spec.MaxItems)
+                var count = v.GetArrayLength();
+                if (count < spec.MinItems)
+                {
+                    return "arg_too_few_items";
+                }
+
+                if (count > spec.MaxItems)
                 {
                     return "arg_too_many_items";
                 }

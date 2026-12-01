@@ -189,4 +189,50 @@ public static class PathSyntax
         var err = TryParse(finalPath[prefix.Length..], out path);
         return err == null ? null : RejectCodes.FinalPathInvalid;
     }
+
+    /// <summary>
+    /// 校验路径是否符合 Guard 自己的临时文件命名（~xiansi-&lt;24 位小写十六进制&gt;.tmp）且与目标位于同一父目录。
+    /// 用于崩溃对账，防止伪造的 WriteViaTemp 意图让对账删除用户文件（RT-11）。
+    /// </summary>
+    public static bool IsGuardTempPath(string? tempPath, string? targetPath)
+    {
+        if (TryParse(tempPath, out var t) != null || TryParse(targetPath, out var dst) != null)
+        {
+            return false;
+        }
+
+        if (t!.Segments.Count == 0 || t.Segments.Count != dst!.Segments.Count || t.Drive != dst.Drive)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < t.Segments.Count - 1; i++)
+        {
+            if (!string.Equals(t.Segments[i], dst.Segments[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        var leaf = t.Segments[^1];
+        const string prefix = "~xiansi-";
+        const string suffix = ".tmp";
+        if (leaf.Length != prefix.Length + 24 + suffix.Length
+            || !leaf.StartsWith(prefix, StringComparison.Ordinal)
+            || !leaf.EndsWith(suffix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        for (var i = prefix.Length; i < prefix.Length + 24; i++)
+        {
+            var c = leaf[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 }
