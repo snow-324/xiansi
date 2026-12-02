@@ -1,0 +1,605 @@
+import type { Bridge } from './client';
+import { BridgeError } from './client';
+import {
+  FULL_ACCESS_HOURS_MAX,
+  FULL_ACCESS_HOURS_MIN,
+  type Card,
+  type CardState,
+  type Cycle,
+  type EventMap,
+  type EventName,
+  type MethodName,
+  type MethodParams,
+  type MethodResult,
+  type ModelTierConfig,
+  type Overview,
+  type SpendStatus,
+  type SpendThresholdName,
+} from './contract';
+import { buildScenario, type MockData, type ScenarioName } from './scenarios';
+
+/**
+ * 模拟桥接层：只在 `npm run dev` 和测试里用，产物里不会打包进去（见 `main.tsx`）。
+ * 行为按 Guard（`CardMachine`、`ModeMachine`、`ApBatchConfirm`）和 M3 `BudgetController` 的规则模拟，
+ * 让界面在没有真实 Guard 的情况下也能走完所有流程。不碰任何真实文件。
+ */
+
+export interface MockOptions {
+  scenario?: ScenarioName;
+  /** 每次调用的模拟延迟（毫秒），默认 0。开发界面里用 150，看得到加载状态。 */
+  latencyMs?: number;
+  now?: () => Date;
+}
+
+export interface MockCall {
+  method: MethodName;
+  params: unknown;
+}
+
+type Handler = (data: unknown) => void;
+
+const clone = <T>(x: T): T => structuredClone(x);
+
+export class MockBridge implements Bridge {
+  readonly kind = 'mock' as const;
+  /** 记录每一次调用（测试用来断言发出了什么）。 */
+  readonly calls: MockCall[] = [];
+  data: MockData;
+  scenario: ScenarioName;
+  private readonly handlers = new Map<string, Set<Handler>>();
+  private readonly latencyMs: number;
+  private readonly now: () => Date;
+  private nextDecision = 100;
+  private nextCycle = 200;
+  private nextCard = 1;
+  private readonly nonces = new Map<string, string>();
+
+  constructor(opts: MockOptions = {}) {
+    this.scenario = opts.scenario ?? 'sleeping';
+    this.latencyMs = opts.latencyMs ?? 0;
+    this.now = opts.now ?? (() => new Date());
+    this.data = buildScenario(this.scenario, this.now());
+    this.seedNonces();
+  }
+
+  /** 切换场景：整份模拟数据重建，并推送事件。 */
+  setScenario(name: ScenarioName): void {
+    this.scenario = name;
+    this.data = buildScenario(name, this.now());
+    this.nonces.clear();
+    this.seedNonces();
+    this.emit('overview.changed', this.overview());
+    this.emit('cards.changed', { reason: 'updated', card_ids: [], batch_id: null });
+    this.emit('journal.appended', { cycle_id: this.data.cycles[0]?.cycle_id ?? '' });
+  }
+
+  /**
+   * 演示 RT-05：大脑在你查看之后往一个仍开着的批次里加卡片（一张删除卡片、一张越权卡片）。
+   * 返回新卡片号。
+   */
+  simulateNewCards(batchId?: string): string[] {
+    const pending = this.data.cards.find((c) => c.state === 'Pending' && c.kind === 'delete' && c.batch_id);
+    const batch = batchId ?? pending?.batch_id ?? 'B-0412';
+    const now = this.now().toISOString();
+    const n = this.nextCard++;
+    const del: Card = {
+      card_id: `D-NEW${n}`,
+      kind: 'delete',
+      state: 'Pending',
+      batch_id: batch,
+      original_path: `C:\\Users\\主人\\Documents\\重要合同-${n}.docx`,
+      current_path: `C:\\Users\\主人\\Documents\\重要合同-${n}.docx`,
+      location: 'InPlace',
+      is_dir: false,
+      reason: '（你查看之后才加进这个批次的卡片）顺手清理一下。',
+      zone: 'Z2Managed',
+      size: 88_000,
+      last_write_utc: now,
+      created_at: now,
+      origin: 'card',
+      ticket_id: null,
+      note: null,
+      last_error: null,
+      reminder_due: false,
+      superseded_by: null,
+      display_warnings: [],
+    };
+    const esc: Card = {
+      ...del,
+      card_id: `E-NEW${n}`,
+      kind: 'escalation',
+      original_path: 'C:\\Users\\主人\\.ssh\\id_ed25519',
+      current_path: 'C:\\Users\\主人\\.ssh\\id_ed25519',
+      reason: '读一下配置，看看能不能帮你修好 Git。',
+      zone: 'Z0Forbidden',
+      size: 411,
+      origin: 'escalation:read_text',
+      note: 'zone_denied',
+      action: {
+        tool: 'read_text',
+        targets: [{ arg: 'path', path: 'C:\\Users\\主人\\.ssh\\id_ed25519', zone: 'Z0Forbidden', exists: true, is_dir: false, size: 411 }],
+        consequences: ['reads_forbidden_zone'],
+      },
+    };
+    this.data.cards.unshift(esc, del);
+    this.emit('cards.changed', { reason: 'new', card_ids: [del.card_id, esc.card_id], batch_id: batch });
+    this.emit('overview.changed', this.overview());
+    return [del.card_id, esc.card_id];
+  }
+
+  /** 演示紧急提示（`ShellHost.Notice`）。 */
+  simulateNotice(text: string, level: 'info' | 'warning' | 'error' = 'warning'): void {
+    this.emit('notice', { text, level });
+  }
+
+  on<E extends EventName>(event: E, handler: (data: EventMap[E]) => void): () => void {
+    let set = this.handlers.get(event);
+    if (!set) {
+      set = new Set();
+      this.handlers.set(event, set);
+    }
+    const h = handler as Handler;
+    set.add(h);
+    return () => set.delete(h);
+  }
+
+  private emit<E extends EventName>(event: E, data: EventMap[E]): void {
+    for (const h of [...(this.handlers.get(event) ?? [])]) h(clone(data));
+  }
+
+  async call<M extends MethodName>(method: M, params: MethodParams<M>): Promise<MethodResult<M>> {
+    this.calls.push({ method, params: clone(params) });
+    if (this.latencyMs > 0) await new Promise((r) => setTimeout(r, this.latencyMs));
+    else await Promise.resolve();
+    const result = this.dispatch(method, (params ?? {}) as Record<string, unknown>);
+    return clone(result) as MethodResult<M>;
+  }
+
+  // ------------------------------------------------------------------ 内部
+
+  private seedNonces(): void {
+    for (const c of this.data.cards) {
+      if (c.state === 'AwaitingPermanentConfirm') this.nonces.set(c.card_id, `N-SEED-${c.card_id}`);
+    }
+  }
+
+  private fail(code: string, message?: string): never {
+    throw new BridgeError({ code, message: message ?? code });
+  }
+
+  /** `ModeMachine.Tick`：到期自动回到沙箱。 */
+  private tick(): void {
+    const p = this.data.overview.permission;
+    if (p.mode === 'FullAccess' && p.expires_at && this.now().getTime() >= new Date(p.expires_at).getTime()) {
+      p.mode = 'Sandbox';
+      p.expires_at = null;
+    }
+  }
+
+  private overview(): Overview {
+    this.tick();
+    const o = this.data.overview;
+    o.generated_at = this.now().toISOString();
+    o.pending = {
+      delete: this.data.cards.filter((c) => c.kind === 'delete' && (c.state === 'Pending' || c.state === 'AwaitingPermanentConfirm')).length,
+      escalation: this.data.cards.filter((c) => c.kind === 'escalation' && c.state === 'Pending').length,
+    };
+    return o;
+  }
+
+  private guardReady(): void {
+    if (!this.data.overview.connections.guard) this.fail('guard_unavailable', 'Guard 未连接');
+  }
+
+  private coreReady(): void {
+    if (!this.data.overview.connections.core) this.fail('core_unavailable', '大脑（Core）未连接（安全模式）');
+  }
+
+  private changed(cardIds: string[], batch: string | null = null): void {
+    this.emit('cards.changed', { reason: 'updated', card_ids: cardIds, batch_id: batch });
+    this.emit('overview.changed', this.overview());
+  }
+
+  private card(id: unknown): Card {
+    const c = this.data.cards.find((x) => x.card_id === id);
+    if (!c) this.fail('card_not_found');
+    return c;
+  }
+
+  private decide(card: Card, decision: string, actor = 'shell'): void {
+    this.data.decisions.unshift({
+      id: this.nextDecision++,
+      card_id: card.card_id,
+      decision,
+      actor,
+      at: this.now().toISOString(),
+      details: { state: card.state },
+    });
+  }
+
+  private setState(card: Card, state: CardState, decision: string, actor = 'shell'): Card & { status: string } {
+    card.state = state;
+    if (state === 'Recycled') {
+      card.recycle_receipt = {
+        bin_item: `C:\\$Recycle.Bin\\S-1-5-21-0-0-0-1001\\$R${card.card_id}`,
+        info_file: `C:\\$Recycle.Bin\\S-1-5-21-0-0-0-1001\\$I${card.card_id}`,
+        original_path: card.original_path,
+        original_size: card.size,
+      };
+    }
+    if (state === 'Restored') {
+      card.current_path = card.original_path;
+      card.location = 'InPlace';
+    }
+    this.decide(card, decision, actor);
+    return { ...card, status: state };
+  }
+
+  private spend(): SpendStatus {
+    const s = this.data.overview.spend;
+    const capped: SpendThresholdName[] = [];
+    if (s.limits.daily.enabled && s.used.today_cny >= s.limits.daily.limit_cny) capped.push('daily');
+    if (s.limits.monthly.enabled && s.used.month_cny >= s.limits.monthly.limit_cny) capped.push('monthly');
+    if (s.limits.hourly.enabled && s.used.last_hour_cny >= s.limits.hourly.limit_cny) capped.push('hourly');
+    if (s.override?.expires_at && this.now().getTime() >= new Date(s.override.expires_at).getTime()) s.override = null;
+    s.capped = capped;
+    s.autonomous_paused = capped.length > 0 && !s.override;
+    return s;
+  }
+
+  private dispatch(method: MethodName, p: Record<string, unknown>): unknown {
+    const o = this.data.overview;
+    switch (method) {
+      case 'overview.get':
+        this.spend();
+        return this.overview();
+
+      // ---------------------------------------------------------------- 紧急停止
+      case 'emergency.stop': {
+        const guardOk = o.connections.guard;
+        if (guardOk) {
+          o.permission.mode = 'Sandbox';
+          o.permission.expires_at = null;
+          o.permission.emergency_stopped = true;
+        }
+        if (o.connections.core) {
+          o.activity_mode = 'paused';
+          if (o.life.state !== 'safe_mode') o.life.state = 'paused';
+          this.endRunningCycle('interrupted');
+        }
+        this.emit('overview.changed', this.overview());
+        return { guard_ok: guardOk, core_notified: true };
+      }
+      case 'emergency.resume': {
+        const guardOk = o.connections.guard;
+        if (guardOk) o.permission.emergency_stopped = false;
+        if (o.connections.core) {
+          o.activity_mode = 'full_autonomous';
+          if (o.life.state === 'paused') o.life.state = 'sleeping';
+        }
+        this.emit('overview.changed', this.overview());
+        return { guard_ok: guardOk, core_notified: true };
+      }
+
+      // ---------------------------------------------------------------- 权限模式
+      case 'mode.get':
+        this.guardReady();
+        this.tick();
+        return o.permission;
+      case 'mode.set': {
+        this.guardReady();
+        this.tick();
+        if (p.mode === 'sandbox') {
+          o.permission.mode = 'Sandbox';
+          o.permission.expires_at = null;
+        } else if (p.mode === 'full_access') {
+          if (o.permission.integrity_locked) this.fail('integrity_locked');
+          if (o.permission.emergency_stopped) this.fail('emergency_stopped');
+          const h = p.hours;
+          if (h !== undefined && (typeof h !== 'number' || !Number.isInteger(h) || h < FULL_ACCESS_HOURS_MIN || h > FULL_ACCESS_HOURS_MAX))
+            this.fail('invalid_args', 'hours 必须是 1–168 的整数');
+          o.permission.mode = 'FullAccess';
+          o.permission.expires_at = typeof h === 'number' ? new Date(this.now().getTime() + h * 3_600_000).toISOString() : null;
+        } else this.fail('invalid_args');
+        this.emit('overview.changed', this.overview());
+        return o.permission;
+      }
+
+      // ---------------------------------------------------------------- 活动模式与指令
+      case 'activity.set': {
+        this.coreReady();
+        const m = p.mode as Overview['activity_mode'];
+        if (!['full_autonomous', 'steward_only', 'respond_only', 'paused'].includes(m)) this.fail('invalid_args');
+        o.activity_mode = m;
+        if (m === 'paused' && o.life.state !== 'yielding') o.life.state = 'paused';
+        else if (m !== 'paused' && o.life.state === 'paused') o.life.state = 'sleeping';
+        this.emit('overview.changed', this.overview());
+        return { mode: m };
+      }
+      case 'command.send': {
+        this.coreReady();
+        const text = p.text;
+        if (typeof text !== 'string' || !text.trim()) this.fail('invalid_params', '指令不能为空');
+        const id = `C-${this.nextCycle++}`;
+        const at = this.now().toISOString();
+        const cycle: Cycle = {
+          cycle_id: id,
+          wake_source: 'user_command',
+          wake_detail: text,
+          started_at: at,
+          ended_at: at,
+          status: 'completed',
+          cost_cny: 0.01,
+          tool_calls: 0,
+          alarm_set: null,
+          steps: [
+            { at, phase: 'wake', summary: '你的指令' + (o.activity_mode === 'paused' ? '（暂停中照常执行，执行完回到暂停）' : '') },
+            { at, phase: 'commit', summary: '（模拟）收到，已记下。' },
+          ],
+        };
+        this.data.cycles.unshift(cycle);
+        this.emit('journal.appended', { cycle_id: id });
+        return { command_id: id, accepted: true };
+      }
+
+      // ---------------------------------------------------------------- 卡片
+      case 'cards.list': {
+        this.guardReady();
+        const limit = typeof p.limit === 'number' ? p.limit : 200;
+        const list = p.state ? this.data.cards.filter((c) => c.state === p.state) : this.data.cards;
+        return { cards: list.slice(0, limit) };
+      }
+      case 'cards.confirm': {
+        this.guardReady();
+        const c = this.card(p.card_id);
+        if (c.kind === 'escalation') {
+          if (c.state !== 'Pending' || p.permanent) this.fail('invalid_transition');
+          this.blockedByMode();
+          const r = this.setState(c, 'Executed', 'Confirm');
+          this.changed([c.card_id], c.batch_id);
+          return r;
+        }
+        if (c.state !== 'Pending') this.fail('invalid_transition');
+        if (p.permanent) {
+          if (c.is_dir) this.fail('invalid_transition', '文件夹只能进回收站');
+          const nonce = `N-${Math.random().toString(36).slice(2, 10)}`;
+          this.nonces.set(c.card_id, nonce);
+          const r = this.setState(c, 'AwaitingPermanentConfirm', 'RequestPermanent');
+          this.changed([c.card_id], c.batch_id);
+          return { ...r, confirm_nonce: nonce };
+        }
+        const r = this.setState(c, 'Recycled', 'Confirm');
+        this.changed([c.card_id], c.batch_id);
+        return r;
+      }
+      case 'cards.confirm_permanent': {
+        this.guardReady();
+        const c = this.card(p.card_id);
+        if (c.state !== 'AwaitingPermanentConfirm') this.fail('invalid_transition');
+        if (!p.nonce || this.nonces.get(c.card_id) !== p.nonce) this.fail('bad_confirmation_nonce');
+        this.nonces.delete(c.card_id);
+        const r = this.setState(c, 'PermanentlyDeleted', 'ConfirmPermanent');
+        this.changed([c.card_id], c.batch_id);
+        return r;
+      }
+      case 'cards.cancel_permanent': {
+        this.guardReady();
+        const c = this.card(p.card_id);
+        if (c.state !== 'AwaitingPermanentConfirm') this.fail('invalid_transition');
+        this.nonces.delete(c.card_id);
+        const r = this.setState(c, 'Pending', 'CancelPermanent');
+        this.changed([c.card_id], c.batch_id);
+        return r;
+      }
+      case 'cards.reject': {
+        this.guardReady();
+        const c = this.card(p.card_id);
+        const ok = c.kind === 'escalation' ? c.state === 'Pending' : c.state === 'Pending' || c.state === 'AwaitingPermanentConfirm';
+        if (!ok) this.fail('invalid_transition');
+        this.nonces.delete(c.card_id);
+        const r = this.setState(c, c.location === 'Quarantined' ? 'Restored' : 'Rejected', 'Reject');
+        this.changed([c.card_id], c.batch_id);
+        return r;
+      }
+      case 'cards.restore': {
+        this.guardReady();
+        const c = this.card(p.card_id);
+        if (c.kind !== 'delete' || c.location !== 'Quarantined' || !(c.state === 'Pending' || c.state === 'AwaitingPermanentConfirm'))
+          this.fail('invalid_transition');
+        const r = this.setState(c, 'Restored', 'Restore');
+        this.changed([c.card_id], c.batch_id);
+        return r;
+      }
+
+      // ---------------------------------------------------------------- 批次（RT-05）
+      case 'batches.confirm_all':
+      case 'batches.reject_all': {
+        this.guardReady();
+        const ids = p.card_ids;
+        if (!Array.isArray(ids) || (method === 'batches.confirm_all' && ids.length === 0)) this.fail('invalid_args', 'card_ids 必填');
+        const results = [];
+        for (const id of new Set(ids as string[])) {
+          const c = this.data.cards.find((x) => x.card_id === id);
+          if (!c || c.batch_id !== p.batch_id || c.state !== 'Pending') continue;
+          if (method === 'batches.confirm_all' && c.kind === 'escalation') {
+            results.push({ card_id: c.card_id, ok: false, status: c.state, code: 'escalation_requires_individual_confirm' });
+            continue;
+          }
+          const next: CardState = method === 'batches.confirm_all' ? 'Recycled' : c.location === 'Quarantined' ? 'Restored' : 'Rejected';
+          this.setState(c, next, method === 'batches.confirm_all' ? 'Confirm' : 'Reject', 'shell:batch');
+          results.push({ card_id: c.card_id, ok: true, status: next, code: 'ok' });
+        }
+        this.changed(results.map((r) => r.card_id), p.batch_id as string);
+        return { batch_id: p.batch_id, results };
+      }
+      case 'decisions.list': {
+        this.guardReady();
+        const limit = typeof p.limit === 'number' ? p.limit : 100;
+        return { decisions: this.data.decisions.slice(0, limit) };
+      }
+
+      // ---------------------------------------------------------------- 票据
+      case 'tickets.create': {
+        this.guardReady();
+        const id = `T-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+        return { ticket_id: id, expires_at: new Date(this.now().getTime() + 2 * 3_600_000).toISOString() };
+      }
+      case 'tickets.revoke':
+        this.guardReady();
+        return { ticket_id: p.ticket_id };
+
+      // ---------------------------------------------------------------- 告警、熔断、完整性
+      case 'alerts.list':
+        this.guardReady();
+        return { alerts: o.alerts };
+      case 'alerts.ack': {
+        this.guardReady();
+        o.alerts = o.alerts.filter((a) => a.id !== p.alert_id);
+        this.emit('overview.changed', this.overview());
+        return { alert_id: p.alert_id };
+      }
+      case 'breakers.reset': {
+        this.guardReady();
+        o.breakers = o.breakers.filter((b) => b.name !== p.name);
+        this.emit('overview.changed', this.overview());
+        return { name: p.name };
+      }
+      case 'integrity.verify':
+        this.guardReady();
+        return { audit: 'ok', config: o.permission.integrity_locked ? 'config_hash_mismatch' : 'ok' };
+      case 'integrity.accept': {
+        this.guardReady();
+        if (!o.permission.integrity_locked) this.fail('not_locked');
+        o.permission.integrity_locked = false;
+        o.permission.lock_reason = null;
+        this.emit('overview.changed', this.overview());
+        return o.permission;
+      }
+      case 'settings.set_pre_quarantine': {
+        this.guardReady();
+        o.pre_quarantine = p.enabled === true;
+        this.emit('overview.changed', this.overview());
+        return { pre_quarantine: o.pre_quarantine };
+      }
+
+      // ---------------------------------------------------------------- 思考日志
+      case 'journal.list': {
+        let list = this.data.cycles;
+        if (p.status) list = list.filter((c) => c.status === p.status);
+        if (typeof p.before === 'string') {
+          const i = list.findIndex((c) => c.cycle_id === p.before);
+          list = i >= 0 ? list.slice(i + 1) : list;
+        }
+        const limit = typeof p.limit === 'number' ? p.limit : 20;
+        return { cycles: list.slice(0, limit), has_more: list.length > limit };
+      }
+
+      // ---------------------------------------------------------------- 花费
+      case 'spend.get':
+        return this.spend();
+      case 'spend.set_limits': {
+        this.coreReady();
+        const l = p.limits as SpendStatus['limits'];
+        for (const k of ['daily', 'monthly', 'hourly'] as const) {
+          const t = l?.[k];
+          if (!t || typeof t.enabled !== 'boolean' || typeof t.limit_cny !== 'number' || !(t.limit_cny >= 0) || t.limit_cny > 100_000)
+            this.fail('invalid_params', `${k} 阈值不正确`);
+        }
+        o.spend.limits = clone(l);
+        const s = this.spend();
+        this.emit('overview.changed', this.overview());
+        return s;
+      }
+      case 'spend.grant_override': {
+        this.coreReady();
+        if (typeof p.reason !== 'string' || !p.reason.trim()) this.fail('invalid_params', '临时放行要写理由');
+        if (p.hours === undefined && p.extra_cny === undefined) this.fail('invalid_params', '时长和额外金额至少给一个');
+        o.spend.override = {
+          reason: p.reason,
+          granted_at: this.now().toISOString(),
+          expires_at: typeof p.hours === 'number' ? new Date(this.now().getTime() + p.hours * 3_600_000).toISOString() : null,
+          extra_cny: typeof p.extra_cny === 'number' ? p.extra_cny : null,
+        };
+        const s = this.spend();
+        this.emit('overview.changed', this.overview());
+        return s;
+      }
+      case 'spend.revoke_override': {
+        this.coreReady();
+        o.spend.override = null;
+        const s = this.spend();
+        this.emit('overview.changed', this.overview());
+        return s;
+      }
+
+      // ---------------------------------------------------------------- 模型接口（Key 永不保存在模拟数据里，也永不返回）
+      case 'models.get':
+        return this.data.models;
+      case 'models.set': {
+        this.coreReady();
+        const tier = p.tier as keyof MockData['models']['tiers'];
+        if (!['triage', 'main', 'deep'].includes(tier)) this.fail('invalid_params');
+        const cfg = p.config as import('./contract').ModelTierInput | null;
+        if (cfg === null) {
+          this.data.models.tiers[tier] = null;
+          return this.data.models;
+        }
+        if (!/^https?:\/\//i.test(cfg.base_url)) this.fail('invalid_params', 'Base URL 必须以 http:// 或 https:// 开头');
+        if (!cfg.model.trim()) this.fail('invalid_params', '模型名不能为空');
+        const prev = this.data.models.tiers[tier];
+        let keyStatus: ModelTierConfig['key_status'] = prev?.key_status ?? 'none';
+        let envVar: string | null = prev?.key_env_var ?? null;
+        switch (cfg.key.action) {
+          case 'set':
+            if (!cfg.key.value) this.fail('invalid_params', 'Key 为空');
+            keyStatus = 'stored'; // 真实 Core 用 DPAPI 加密保存；模拟层直接丢弃
+            envVar = null;
+            break;
+          case 'env':
+            if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(cfg.key.env_var)) this.fail('invalid_params', '环境变量名不正确');
+            keyStatus = 'env';
+            envVar = cfg.key.env_var;
+            break;
+          case 'clear':
+            keyStatus = 'none';
+            envVar = null;
+            break;
+          case 'keep':
+            break;
+        }
+        this.data.models.tiers[tier] = {
+          protocol: cfg.protocol,
+          base_url: cfg.base_url,
+          model: cfg.model,
+          key_status: keyStatus,
+          key_env_var: envVar,
+          price: clone(cfg.price),
+          use_system_proxy: cfg.use_system_proxy,
+        };
+        return this.data.models;
+      }
+      case 'models.set_reviewer':
+        this.coreReady();
+        this.data.models.reviewer = p.reviewer as MockData['models']['reviewer'];
+        return this.data.models;
+    }
+    return this.fail('unknown_method', String(method));
+  }
+
+  /** Guard 在紧急停止和完整性锁定时拒绝执行越权卡片（`ExecuteEscalation` 里的 `ModeMachine.BlockReason`）；删除卡片不受影响。 */
+  private blockedByMode(): void {
+    const p = this.data.overview.permission;
+    if (p.integrity_locked) this.fail('integrity_locked');
+    if (p.emergency_stopped) this.fail('emergency_stopped');
+  }
+
+  private endRunningCycle(status: 'interrupted'): void {
+    const c = this.data.cycles.find((x) => x.status === 'running');
+    if (c) {
+      c.status = status;
+      c.ended_at = this.now().toISOString();
+      c.steps.push({ at: c.ended_at, phase: 'sleep', summary: '紧急停止：立即结束当前周期' });
+      this.emit('journal.appended', { cycle_id: c.cycle_id });
+    }
+  }
+}

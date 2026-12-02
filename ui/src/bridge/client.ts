@@ -1,0 +1,175 @@
+import {
+  CONTRACT_VERSION,
+  EVENT_NAMES,
+  MAX_MESSAGE_BYTES,
+  REQUEST_TIMEOUT_MS,
+  type BridgeErrorInfo,
+  type BridgeRequest,
+  type EventMap,
+  type EventName,
+  type MethodName,
+  type MethodParams,
+  type MethodResult,
+} from './contract';
+
+/** 控制台使用的桥接接口：真实实现（WebView2）和模拟实现都满足它。 */
+export interface Bridge {
+  readonly kind: 'webview2' | 'mock';
+  call<M extends MethodName>(method: M, params: MethodParams<M>): Promise<MethodResult<M>>;
+  on<E extends EventName>(event: E, handler: (data: EventMap[E]) => void): () => void;
+}
+
+export class BridgeError extends Error {
+  readonly code: string;
+  constructor(info: BridgeErrorInfo) {
+    super(info.message ?? info.code);
+    this.name = 'BridgeError';
+    this.code = info.code;
+  }
+}
+
+/** WebView2 注入的 `window.chrome.webview` 中我们用到的部分。 */
+export interface WebViewLike {
+  postMessage(message: unknown): void;
+  addEventListener(type: 'message', listener: (e: { data: unknown }) => void): void;
+  removeEventListener(type: 'message', listener: (e: { data: unknown }) => void): void;
+}
+
+declare global {
+  interface Window {
+    chrome?: { webview?: WebViewLike };
+  }
+}
+
+type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void; timer: ReturnType<typeof setTimeout> };
+
+const eventNames: ReadonlySet<string> = new Set(EVENT_NAMES);
+
+function isObject(x: unknown): x is Record<string, unknown> {
+  return typeof x === 'object' && x !== null && !Array.isArray(x);
+}
+
+/**
+ * 经 WebView2 消息与 Shell 通信。只接受结构正确的消息：版本不对、类型不对、id 对不上的一律丢弃
+ * （网页里的其他脚本无法伪造 Shell 的消息——`chrome.webview` 的 message 事件只来自宿主——但仍做防御性检查）。
+ */
+export class WebViewBridge implements Bridge {
+  readonly kind = 'webview2' as const;
+  private nextId = 1;
+  private readonly pending = new Map<number, Pending>();
+  private readonly handlers = new Map<string, Set<(data: unknown) => void>>();
+  private readonly listener = (e: { data: unknown }) => this.receive(e.data);
+
+  constructor(
+    private readonly webview: WebViewLike,
+    private readonly timeoutMs: number = REQUEST_TIMEOUT_MS,
+  ) {
+    webview.addEventListener('message', this.listener);
+  }
+
+  dispose(): void {
+    this.webview.removeEventListener('message', this.listener);
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new BridgeError({ code: 'internal_error', message: '桥接层已关闭' }));
+    }
+    this.pending.clear();
+  }
+
+  call<M extends MethodName>(method: M, params: MethodParams<M>): Promise<MethodResult<M>> {
+    const id = this.nextId++;
+    const req: BridgeRequest<M> = { v: CONTRACT_VERSION, kind: 'request', id, method, params };
+    const size = new TextEncoder().encode(JSON.stringify(req)).length;
+    if (size > MAX_MESSAGE_BYTES) {
+      return Promise.reject(new BridgeError({ code: 'invalid_params', message: '请求过大' }));
+    }
+    return new Promise<MethodResult<M>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new BridgeError({ code: 'timeout', message: `${method} 超时` }));
+      }, this.timeoutMs);
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+      try {
+        this.webview.postMessage(req);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(new BridgeError({ code: 'internal_error', message: String(err) }));
+      }
+    });
+  }
+
+  on<E extends EventName>(event: E, handler: (data: EventMap[E]) => void): () => void {
+    let set = this.handlers.get(event);
+    if (!set) {
+      set = new Set();
+      this.handlers.set(event, set);
+    }
+    const h = handler as (data: unknown) => void;
+    set.add(h);
+    return () => set.delete(h);
+  }
+
+  private receive(raw: unknown): void {
+    const msg = typeof raw === 'string' ? safeParse(raw) : raw;
+    if (!isObject(msg) || msg.v !== CONTRACT_VERSION) {
+      return;
+    }
+    if (msg.kind === 'response' && typeof msg.id === 'number') {
+      const p = this.pending.get(msg.id);
+      if (!p) {
+        return;
+      }
+      this.pending.delete(msg.id);
+      clearTimeout(p.timer);
+      if (msg.ok === true) {
+        p.resolve(msg.result);
+      } else if (msg.ok === false && isObject(msg.error) && typeof msg.error.code === 'string') {
+        p.reject(
+          new BridgeError({
+            code: msg.error.code,
+            message: typeof msg.error.message === 'string' ? msg.error.message : undefined,
+          }),
+        );
+      } else {
+        p.reject(new BridgeError({ code: 'internal_error', message: '响应格式不正确' }));
+      }
+      return;
+    }
+    if (msg.kind === 'event' && typeof msg.event === 'string' && eventNames.has(msg.event)) {
+      for (const h of this.handlers.get(msg.event) ?? []) {
+        h(msg.data);
+      }
+    }
+  }
+}
+
+function safeParse(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 把桥接错误翻成给人看的中文。 */
+export function describeError(err: unknown): string {
+  if (err instanceof BridgeError) {
+    const known: Record<string, string> = {
+      guard_unavailable: 'Guard 未连接',
+      core_unavailable: '大脑（Core）未连接',
+      timeout: '请求超时',
+      invalid_transition: '卡片状态已变化，这个操作不再适用',
+      card_not_found: '卡片不存在',
+      bad_confirmation_nonce: '确认码无效或已过期，请重新申请永久删除',
+      emergency_stopped: '紧急停止中',
+      integrity_locked: '完整性锁定中',
+      fingerprint_mismatch: '文件已被改动，卡片作废',
+      unknown_method: 'Shell 不认识这个方法',
+      invalid_params: '参数不正确',
+      invalid_args: '参数不正确',
+    };
+    return known[err.code] ? `${known[err.code]}（${err.code}）` : `${err.message}（${err.code}）`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
