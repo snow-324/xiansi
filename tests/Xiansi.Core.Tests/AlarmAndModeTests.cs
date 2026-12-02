@@ -183,7 +183,7 @@ public sealed class ActivityModeTests : IDisposable
     [InlineData(ActivityMode.Paused, WakeSource.Alarm, "mode_paused")]
     [InlineData(ActivityMode.Paused, WakeSource.Boot, "mode_paused")]
     [InlineData(ActivityMode.Paused, WakeSource.Resume, "mode_paused")]
-    [InlineData(ActivityMode.Paused, WakeSource.UserCommand, "mode_paused")]
+    [InlineData(ActivityMode.Paused, WakeSource.UserCommand, null)]
     public void Policy_table(ActivityMode mode, WakeSource src, string? blockedBy)
     {
         Assert.Equal(blockedBy, ActivityPolicy.Blocks(mode, src));

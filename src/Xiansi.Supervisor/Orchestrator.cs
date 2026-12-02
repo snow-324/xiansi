@@ -199,7 +199,7 @@ public sealed class Orchestrator : IDisposable
         _log("launch", $"shell pid={_shell.Pid}");
         _shell.WriteLine(Wire.Line(Wire.Hello,
             ("supervisor_pid", Environment.ProcessId), ("relaunch_exe", _o.RelaunchExe), ("relaunch_args", new JsonArray(_o.RelaunchArgs.Select(a => (JsonNode?)JsonValue.Create(a)).ToArray())),
-            ("safe_mode", _safe)));
+            ("safe_mode", _safe), ("safe_mode_reason", _safe ? _state.SafeModeReason : null)));
         if (_lastCoreStatus != null)
         {
             _shell.WriteLine(_lastCoreStatus);
@@ -268,7 +268,8 @@ public sealed class Orchestrator : IDisposable
 
         if (Wire.TryParse(line) is not { } msg)
         {
-            _log(child.Name + "_line", line);
+            // 不记录 shell 未解析行的原文，防止畸形请求携带 Key 落盘
+            _log(child.Name + "_line", child.Name == "shell" ? $"unparsed len={line.Length}" : line);
             return;
         }
 
@@ -281,7 +282,7 @@ public sealed class Orchestrator : IDisposable
             }
             else if (child.Name == "shell")
             {
-                await HandleShellMessageAsync(msg).ConfigureAwait(false);
+                await HandleShellMessageAsync(msg, line).ConfigureAwait(false);
             }
         }
         finally
@@ -298,13 +299,17 @@ public sealed class Orchestrator : IDisposable
                 _lastCoreStatus = raw;
                 _shell?.WriteLine(raw);
                 break;
+            case Wire.CoreResponse:
+            case Wire.JournalAppended:
+                _shell?.WriteLine(raw);
+                break;
             default:
                 _log("core", raw);
                 break;
         }
     }
 
-    private async Task HandleShellMessageAsync(JsonObject msg)
+    private async Task HandleShellMessageAsync(JsonObject msg, string raw)
     {
         var type = Wire.Type(msg);
         switch (type)
@@ -312,7 +317,26 @@ public sealed class Orchestrator : IDisposable
             case Wire.EmergencyStop:
                 // 紧急停止：Shell 已经经审批管道让 Guard 切回沙箱；这里让 Core 立即结束当前周期并切到「暂停」
                 _log("emergency_stop", $"from shell; core_running={_core != null}");
-                _core?.WriteLine(msg.ToJsonString());
+                _core?.WriteLine(raw);
+                break;
+            case Wire.CoreRequest:
+                // 控制台发往 Core 的请求（可能含 models.set 的 Key）：严格透传，严禁写入任何日志
+                if (_core == null)
+                {
+                    _shell?.WriteLine(Wire.Line(Wire.CoreResponse,
+                        ("id", msg["id"]?.DeepClone()),
+                        ("ok", false),
+                        ("error", new JsonObject
+                        {
+                            ["code"] = "core_unavailable",
+                            ["message"] = _safe ? "安全模式下 Core 未运行" : "Core 正在重启，请稍后重试",
+                        })));
+                }
+                else
+                {
+                    _core.WriteLine(raw);
+                }
+
                 break;
             case Wire.UserCommand or Wire.Resume or Wire.SetMode:
                 if (_core == null)
@@ -321,7 +345,7 @@ public sealed class Orchestrator : IDisposable
                 }
                 else
                 {
-                    _core.WriteLine(msg.ToJsonString());
+                    _core.WriteLine(raw);
                 }
 
                 break;
@@ -332,7 +356,7 @@ public sealed class Orchestrator : IDisposable
                 await ShutdownCoreAsync().ConfigureAwait(false);
                 break;
             default:
-                _log("shell", msg.ToJsonString());
+                _log("shell", $"ignored type={type}");
                 break;
         }
     }
@@ -492,6 +516,7 @@ public sealed class Orchestrator : IDisposable
     {
         _safe = true;
         _state.SafeMode = true;
+        _state.SafeModeReason = reason;
         _log("safe_mode", "enter: " + reason);
         if (_core is { } c)
         {
@@ -500,7 +525,7 @@ public sealed class Orchestrator : IDisposable
             await UnregisterAsync("brain").ConfigureAwait(false);
         }
 
-        _shell?.WriteLine(Wire.Line(Wire.Status, ("safe_mode", true), ("reason", reason)));
+        _shell?.WriteLine(Wire.Line(Wire.Status, ("safe_mode", true), ("reason", reason), ("safe_mode_reason", reason)));
         _shell?.WriteLine(Wire.Line(Wire.Notice, ("text", "闲思进入安全模式：" + reason)));
     }
 
@@ -514,9 +539,10 @@ public sealed class Orchestrator : IDisposable
         _policy.Reset();
         _safe = false;
         _state.SafeMode = false;
+        _state.SafeModeReason = null;
         _state.ClearStarts();
         _log("safe_mode", "leave (manual)");
-        _shell?.WriteLine(Wire.Line(Wire.Status, ("safe_mode", false)));
+        _shell?.WriteLine(Wire.Line(Wire.Status, ("safe_mode", false), ("safe_mode_reason", null)));
         if (_core == null)
         {
             LaunchCore();

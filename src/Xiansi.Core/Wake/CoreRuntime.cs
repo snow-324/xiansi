@@ -19,12 +19,13 @@ public enum CoreState
     Paused,
 }
 
-public sealed record CoreStatus(CoreState State, ActivityMode Mode, string? GameProcess, DateTimeOffset? NextWakeAt, string? ActiveCycle, int PendingAlarms, bool WakeDeferred, string? PausedCycle);
+public sealed record CoreStatus(CoreState State, ActivityMode Mode, string? GameProcess, DateTimeOffset? NextWakeAt, string? ActiveCycle, int PendingAlarms, bool WakeDeferred, string? PausedCycle, string? NextWakeReason = null);
 
 public enum CommandDisposition
 {
     Accepted,
     Queued,
+    /// <summary>保留向后兼容；按总方案 6.4 及第 21 节第 41 条，暂停模式仅停自主唤醒，主人指令照常执行。</summary>
     RejectedPaused,
 }
 
@@ -62,7 +63,8 @@ public sealed class CoreRuntime : IDisposable
     private readonly CoreRuntimeOptions _o;
     private readonly object _sync = new();
     private readonly HashSet<WakeSource> _autoPending = [];
-    private readonly Queue<(string Id, string Text)> _commands = new();
+    private readonly Queue<(string Id, string Text, string? TicketId)> _commands = new();
+    private string? _lastAlarmReason;
     private readonly ConcurrentBag<Task> _inflight = [];
     private ITimer? _timer;
     private CycleRunner? _runner;
@@ -181,19 +183,13 @@ public sealed class CoreRuntime : IDisposable
         Post(PumpAsync);
     }
 
-    /// <summary>用户指令（本阶段由 Shell 经 Supervisor 转发）。暂停中拒绝；正在跑周期时排队。</summary>
-    public CommandDisposition SubmitCommand(string id, string text)
+    /// <summary>用户指令（由 Shell 经 Supervisor 转发）。暂停模式只停自主唤醒，用户指令照常执行（总方案 6.4、第 21 节第 41 条）；正在跑周期时排队。</summary>
+    public CommandDisposition SubmitCommand(string id, string text, string? ticketId = null)
     {
-        if (_modes.Get() == ActivityMode.Paused)
-        {
-            WakeLog("rejected", "mode_paused", WakeSource.UserCommand);
-            return CommandDisposition.RejectedPaused;
-        }
-
         bool busy;
         lock (_sync)
         {
-            _commands.Enqueue((id, text));
+            _commands.Enqueue((id, text, ticketId));
             busy = _pumping;
         }
 
@@ -334,9 +330,11 @@ public sealed class CoreRuntime : IDisposable
             var due = _alarms.TakeDue(now);
             if (due.Count > 0)
             {
+                var summary = string.Join("; ", due.Select(a => a.Reason));
                 WakeLog("alarm_due", string.Join("; ", due.Select(a => $"#{a.Id} {a.Reason}")), WakeSource.Alarm);
                 lock (_sync)
                 {
+                    _lastAlarmReason = summary;
                     _autoPending.Add(WakeSource.Alarm);
                 }
             }
@@ -384,7 +382,7 @@ public sealed class CoreRuntime : IDisposable
     private async Task<bool> StepAsync()
     {
         // 1) 用户指令优先
-        (string Id, string Text)? cmd = null;
+        (string Id, string Text, string? TicketId)? cmd = null;
         lock (_sync)
         {
             if (_commands.Count > 0)
@@ -497,8 +495,15 @@ public sealed class CoreRuntime : IDisposable
             return false;
         }
 
+        string? alarmDetail = null;
         lock (_sync)
         {
+            if (source == WakeSource.Alarm)
+            {
+                alarmDetail = _lastAlarmReason;
+                _lastAlarmReason = null;
+            }
+
             _autoPending.Clear();
             _deferred = false;
             if (_paused == null)
@@ -507,12 +512,12 @@ public sealed class CoreRuntime : IDisposable
             }
         }
 
-        var req = new CycleRequest(source, mode, false);
+        var req = new CycleRequest(source, mode, false, WakeDetail: alarmDetail);
         await RunCycleAsync(() => _runner!.RunAsync(req, ActivityPolicy.Scope(mode, source), _cycleCts!.Token), "run_cycle").ConfigureAwait(false);
         return true;
     }
 
-    private async Task RunCommandAsync((string Id, string Text) cmd)
+    private async Task RunCommandAsync((string Id, string Text, string? TicketId) cmd)
     {
         var mode = _modes.Get();
         if (ActivityPolicy.Blocks(mode, WakeSource.UserCommand) is { } why)
@@ -522,8 +527,9 @@ public sealed class CoreRuntime : IDisposable
         }
 
         var gaming = Game().IsGaming;
-        WakeLog(gaming ? "light_reply" : "command", $"id={cmd.Id}", WakeSource.UserCommand);
-        var req = new CycleRequest(WakeSource.UserCommand, mode, gaming, cmd.Id, cmd.Text);
+        var detail = string.IsNullOrWhiteSpace(cmd.TicketId) ? $"id={cmd.Id}" : $"id={cmd.Id} ticket_id={cmd.TicketId}";
+        WakeLog(gaming ? "light_reply" : "command", detail, WakeSource.UserCommand);
+        var req = new CycleRequest(WakeSource.UserCommand, mode, gaming, cmd.Id, cmd.Text, cmd.TicketId, cmd.Text);
         await RunCycleAsync(() => _runner!.RunAsync(req, ActivityPolicy.Scope(mode, WakeSource.UserCommand), _cycleCts!.Token), "command").ConfigureAwait(false);
     }
 
@@ -598,22 +604,25 @@ public sealed class CoreRuntime : IDisposable
         var mode = _modes.Get();
         lock (_sync)
         {
-            var state = mode == ActivityMode.Paused ? CoreState.Paused
-                : _activeCycle != null ? CoreState.Awake
+            var state = _activeCycle != null ? CoreState.Awake
+                : mode == ActivityMode.Paused ? CoreState.Paused
                 : _deferred || _paused != null ? CoreState.Yielding
                 : CoreState.Sleeping;
             DateTimeOffset? next = null;
+            string? nextReason = null;
             if (ActivityPolicy.Blocks(mode, WakeSource.Alarm) == null && _alarms.NextDue() is { } a)
             {
                 next = a.Due;
+                nextReason = a.Reason;
             }
 
             if (_recheckAt is { } r && (next == null || r < next))
             {
                 next = r;
+                nextReason = "游戏结束后复查";
             }
 
-            return new CoreStatus(state, mode, _lastGame.IsGaming ? _lastGame.Process : null, next, _activeCycle, _alarms.Pending().Count, _deferred, _paused?.Id);
+            return new CoreStatus(state, mode, _lastGame.IsGaming ? _lastGame.Process : null, next, _activeCycle, _alarms.Pending().Count, _deferred, _paused?.Id, nextReason);
         }
     }
 

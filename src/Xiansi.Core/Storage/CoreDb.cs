@@ -10,7 +10,7 @@ namespace Xiansi.Core.Storage;
 /// </summary>
 public sealed class CoreDb : IDisposable
 {
-    public const int SchemaVersion = 3;
+    public const int SchemaVersion = 4;
     private readonly SqliteConnection _conn;
     private readonly object _lock = new();
     private bool _vecLoaded;
@@ -330,6 +330,19 @@ public sealed class CoreDb : IDisposable
                       card_id TEXT PRIMARY KEY,
                       disclosed_at TEXT NOT NULL)
                     """);
+                SetMeta("schema_version", "3");
+                return 0;
+            });
+            current = 3;
+        }
+
+        if (current < 4)
+        {
+            InTransaction(() =>
+            {
+                // M4 桥接：周期表补充唤醒详情（闹钟理由 / 指令原文）与删除票据号，供 journal.list 返回
+                Exec("ALTER TABLE cycles ADD COLUMN wake_detail TEXT NULL");
+                Exec("ALTER TABLE cycles ADD COLUMN ticket_id TEXT NULL");
                 SetMeta("schema_version", SchemaVersion.ToString(CultureInfo.InvariantCulture));
                 return 0;
             });

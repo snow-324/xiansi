@@ -613,13 +613,28 @@ public sealed class EmergencyStopTests : IDisposable
     }
 
     [Fact]
-    public async Task While_paused_user_commands_are_rejected()
+    public async Task While_paused_user_commands_still_run_and_autonomous_wakes_stay_stopped()
     {
+        _r.Alarms.Set(TimeSpan.FromMinutes(15), "stay_paused_alarm");
         await _r.StartAsync();
         await _r.Runtime.EmergencyStopAsync();
-        Assert.Equal(CommandDisposition.RejectedPaused, _r.Runtime.SubmitCommand("c", "hi"));
+        Assert.Equal(ActivityMode.Paused, _r.Modes.Get());
+
+        // 按总方案 6.4 与第 21 节第 41 条：暂停只停自主唤醒，主人指令照常执行，执行完回到暂停
+        Assert.Equal(CommandDisposition.Accepted, _r.Runtime.SubmitCommand("c", "hi"));
         await _r.Runtime.DrainAsync();
-        Assert.Empty(_r.AllCycles());
+        var cmdCycle = Assert.Single(_r.AllCycles());
+        Assert.Equal("UserCommand", cmdCycle.Source);
+        Assert.Equal("completed", cmdCycle.Status);
+        Assert.Equal(ActivityMode.Paused, _r.Modes.Get());
+        Assert.Equal(CoreState.Paused, _r.Runtime.Status.State);
+
+        // 自主唤醒（闹钟、从睡眠恢复）依然被暂停，不会自己恢复自主
+        await _r.AdvanceAsync(TimeSpan.FromHours(5));
+        _r.Power.Raise();
+        await _r.Runtime.DrainAsync();
+        Assert.Single(_r.AllCycles());
+        Assert.Equal(0, _r.Clock.ActiveTimers);
     }
 
     [Fact]

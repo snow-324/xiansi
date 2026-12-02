@@ -1,6 +1,8 @@
 # 控制台桥接层说明（契约版本 1）
 
-给之后实现 Shell 一侧（C#）的人看。类型定义以 [`contract.ts`](./contract.ts) 为准，这里讲传输、校验规则、每个方法映射到哪里，以及 Shell 要补什么。决策见 `docs/adr/ADR-040-控制台桥接层契约.md`。
+给之后实现 Shell 一侧（C#）的人看。类型定义以 [`contract.ts`](./contract.ts) 为准，这里讲传输、校验规则、每个方法映射到哪里，以及 Shell 要补什么。决策见 `docs/adr/ADR-040-控制台桥接层契约.md` 与 `docs/adr/ADR-041-暂停模式照常执行指令与控制台桥接线路.md`。
+
+> **M4 桥接实现状态（2026-12-02）**：Shell（`ConsoleWindow` / `ConsoleBridge` / `BridgeValidator` / `ShellHost`）、Supervisor（`Orchestrator` / `SupervisorState`）与 Core（`CoreHost` / `CoreRequestHandler` / `CoreRuntime`）均已实现。32 个契约方法中 31 个已完整接入并附对抗测试与端到端测试；`models.set_reviewer` 与 Guard `status.breakers` 列表（需改 Guard，等待「审查出锁」合并）暂缓至下一轮，当前 `models.set_reviewer` 返回明确错误码 `not_available_yet`，熔断列表在 `breaker == true` 时按第 3.4 节回退列出两个熔断名。详见 `docs/handoff/M4-桥接.md`。
 
 ## 1. 传输
 

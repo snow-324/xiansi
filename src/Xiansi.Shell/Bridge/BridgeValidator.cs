@@ -1,0 +1,1015 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+
+namespace Xiansi.Shell.Bridge;
+
+public sealed record ValidatedBridgeRequest(long Id, string Method, JsonObject Params);
+
+public sealed record BridgeValidationError(long? Id, string Code, string Message);
+
+/// <summary>
+/// 控制台桥接消息的纯逻辑严格校验器（零 WebView2 依赖，可脱离界面独立测试）。
+/// 规则完全对齐 <c>ui/src/bridge/contract.ts</c> 与 <c>ui/src/bridge/README.md</c>（契约版本 1）：
+/// <list type="bullet">
+/// <item>来源必须是 <c>https://console.xiansi.example/</c> 下的页面；</item>
+/// <item>单条消息 UTF-8 字节数不超过 1 MB；</item>
+/// <item>严格 JSON（无注释、无尾逗号、无重复键、深度上限 16）；</item>
+/// <item>方法名严格在 32 个白名单内；</item>
+/// <item>顶层信封与每个方法的参数都不允许多余字段，严格校验类型、必填项、长度与取值范围。</item>
+/// </list>
+/// </summary>
+public static partial class BridgeValidator
+{
+    public const int ContractVersion = 1;
+    public const string ConsoleHostName = "console.xiansi.example";
+    public const string ConsoleOrigin = "https://console.xiansi.example/";
+    public const int MaxMessageBytes = 1024 * 1024;
+    public const int MaxJsonDepth = 16;
+    public const int FullAccessHoursMin = 1;
+    public const int FullAccessHoursMax = 168;
+
+    private static readonly Regex EnvVarRx = EnvVarRegex();
+
+    private static readonly HashSet<string> EnvelopeKeys = new(StringComparer.Ordinal)
+    {
+        "v", "kind", "id", "method", "params",
+    };
+
+    public static readonly IReadOnlySet<string> MethodNames = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "overview.get",
+        "emergency.stop",
+        "emergency.resume",
+        "mode.get",
+        "mode.set",
+        "activity.set",
+        "command.send",
+        "cards.list",
+        "cards.confirm",
+        "cards.confirm_permanent",
+        "cards.cancel_permanent",
+        "cards.reject",
+        "cards.restore",
+        "batches.confirm_all",
+        "batches.reject_all",
+        "decisions.list",
+        "tickets.create",
+        "tickets.revoke",
+        "alerts.list",
+        "alerts.ack",
+        "breakers.reset",
+        "integrity.verify",
+        "integrity.accept",
+        "settings.set_pre_quarantine",
+        "journal.list",
+        "spend.get",
+        "spend.set_limits",
+        "spend.grant_override",
+        "spend.revoke_override",
+        "models.get",
+        "models.set",
+        "models.set_reviewer",
+    };
+
+    public static readonly IReadOnlySet<string> GuardMethods = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "mode.get",
+        "mode.set",
+        "cards.list",
+        "cards.confirm",
+        "cards.confirm_permanent",
+        "cards.cancel_permanent",
+        "cards.reject",
+        "cards.restore",
+        "batches.confirm_all",
+        "batches.reject_all",
+        "decisions.list",
+        "tickets.create",
+        "tickets.revoke",
+        "alerts.list",
+        "alerts.ack",
+        "breakers.reset",
+        "integrity.verify",
+        "integrity.accept",
+        "settings.set_pre_quarantine",
+    };
+
+    private static readonly HashSet<string> CardStates = new(StringComparer.Ordinal)
+    {
+        "Pending",
+        "AwaitingPermanentConfirm",
+        "Executing",
+        "Recycled",
+        "PermanentlyDeleted",
+        "Rejected",
+        "Restored",
+        "Voided",
+        "Executed",
+        "DeletedUnverified",
+    };
+
+    private static readonly HashSet<string> ActivityModes = new(StringComparer.Ordinal)
+    {
+        "full_autonomous",
+        "steward_only",
+        "respond_only",
+        "paused",
+    };
+
+    private static readonly HashSet<string> CycleStatuses = new(StringComparer.Ordinal)
+    {
+        "running",
+        "completed",
+        "interrupted",
+        "yielded",
+        "failed",
+    };
+
+    private static readonly HashSet<string> BreakerNames = new(StringComparer.Ordinal)
+    {
+        "delete_flood",
+        "repeated_error",
+    };
+
+    private static readonly HashSet<string> ModelTiers = new(StringComparer.Ordinal)
+    {
+        "triage",
+        "main",
+        "deep",
+    };
+
+    private static readonly HashSet<string> ReviewerSources = new(StringComparer.Ordinal)
+    {
+        "triage",
+        "main",
+        "deep",
+        "off",
+    };
+
+    private static readonly HashSet<string> ModelProtocols = new(StringComparer.Ordinal)
+    {
+        "openai_compatible",
+        "anthropic",
+    };
+
+    /// <summary>核对消息来源或导航目标：只允许 <c>https://console.xiansi.example/...</c>（拒绝 http、file、about:blank、非默认端口、userinfo、别的主机名）。</summary>
+    public static bool IsAllowedOrigin(string? source)
+    {
+        if (string.IsNullOrWhiteSpace(source))
+        {
+            return false;
+        }
+
+        if (!Uri.TryCreate(source, UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        return string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(uri.Host, ConsoleHostName, StringComparison.OrdinalIgnoreCase)
+            && uri.IsDefaultPort
+            && string.IsNullOrEmpty(uri.UserInfo);
+    }
+
+    public static bool TryValidate(string rawJson, out ValidatedBridgeRequest? request, out BridgeValidationError? error)
+    {
+        request = null;
+        error = null;
+
+        if (string.IsNullOrEmpty(rawJson))
+        {
+            error = new BridgeValidationError(null, "invalid_params", "消息为空");
+            return false;
+        }
+
+        var byteCount = Encoding.UTF8.GetByteCount(rawJson);
+        if (byteCount > MaxMessageBytes)
+        {
+            error = new BridgeValidationError(null, "invalid_params", "消息超过 1 MB 上限");
+            return false;
+        }
+
+        var utf8 = Encoding.UTF8.GetBytes(rawJson);
+        if (!ValidateJsonSyntaxAndUniqueKeys(utf8, out var syntaxErr))
+        {
+            error = new BridgeValidationError(null, "invalid_params", syntaxErr);
+            return false;
+        }
+
+        using var doc = JsonDocument.Parse(utf8, new JsonDocumentOptions
+        {
+            AllowTrailingCommas = false,
+            CommentHandling = JsonCommentHandling.Disallow,
+            MaxDepth = MaxJsonDepth,
+        });
+
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            error = new BridgeValidationError(null, "invalid_params", "消息根节点必须是 JSON 对象");
+            return false;
+        }
+
+        // 先尝试提取合法正整数 id，便于在后续错误响应中原样带回 id
+        long? parsedId = null;
+        if (root.TryGetProperty("id", out var idElem) && TryGetExactInt64(idElem, out var idVal) && idVal > 0 && idVal <= 9_007_199_254_740_991L)
+        {
+            parsedId = idVal;
+        }
+
+        // 严格检查顶层信封字段：不允许任何多余字段
+        foreach (var prop in root.EnumerateObject())
+        {
+            if (!EnvelopeKeys.Contains(prop.Name))
+            {
+                error = new BridgeValidationError(parsedId, "invalid_params", "信封包含未知字段");
+                return false;
+            }
+        }
+
+        if (!root.TryGetProperty("v", out var vElem) || !TryGetExactInt64(vElem, out var ver) || ver != ContractVersion)
+        {
+            error = new BridgeValidationError(parsedId, "invalid_params", "契约版本 v 必须为 1");
+            return false;
+        }
+
+        if (!root.TryGetProperty("kind", out var kindElem) || kindElem.ValueKind != JsonValueKind.String || kindElem.GetString() != "request")
+        {
+            error = new BridgeValidationError(parsedId, "invalid_params", "kind 必须为 request");
+            return false;
+        }
+
+        if (parsedId is not { } validId)
+        {
+            error = new BridgeValidationError(null, "invalid_params", "id 必须是正整数");
+            return false;
+        }
+
+        if (!root.TryGetProperty("method", out var methodElem) || methodElem.ValueKind != JsonValueKind.String)
+        {
+            error = new BridgeValidationError(validId, "invalid_params", "method 必须是字符串");
+            return false;
+        }
+
+        var method = methodElem.GetString()!;
+        if (!MethodNames.Contains(method))
+        {
+            error = new BridgeValidationError(validId, "unknown_method", "不允许的方法名");
+            return false;
+        }
+
+        if (!root.TryGetProperty("params", out var paramsElem) || paramsElem.ValueKind != JsonValueKind.Object)
+        {
+            error = new BridgeValidationError(validId, "invalid_params", "params 必须是 JSON 对象");
+            return false;
+        }
+
+        var paramErr = ValidateParams(method, paramsElem);
+        if (paramErr != null)
+        {
+            error = new BridgeValidationError(validId, "invalid_params", paramErr);
+            return false;
+        }
+
+        var paramsObj = JsonNode.Parse(paramsElem.GetRawText()) as JsonObject ?? new JsonObject();
+        request = new ValidatedBridgeRequest(validId, method, paramsObj);
+        return true;
+    }
+
+    private static bool ValidateJsonSyntaxAndUniqueKeys(ReadOnlySpan<byte> utf8, out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            var reader = new Utf8JsonReader(utf8, new JsonReaderOptions
+            {
+                AllowTrailingCommas = false,
+                CommentHandling = JsonCommentHandling.Disallow,
+                MaxDepth = MaxJsonDepth,
+            });
+            var objectKeyStack = new Stack<HashSet<string>>();
+            while (reader.Read())
+            {
+                switch (reader.TokenType)
+                {
+                    case JsonTokenType.StartObject:
+                        objectKeyStack.Push(new HashSet<string>(StringComparer.Ordinal));
+                        break;
+                    case JsonTokenType.EndObject:
+                        if (objectKeyStack.Count > 0)
+                        {
+                            objectKeyStack.Pop();
+                        }
+
+                        break;
+                    case JsonTokenType.PropertyName:
+                        var name = reader.GetString()!;
+                        if (objectKeyStack.Count > 0 && !objectKeyStack.Peek().Add(name))
+                        {
+                            error = "JSON 对象包含重复键";
+                            return false;
+                        }
+
+                        break;
+                }
+            }
+
+            return true;
+        }
+        catch (JsonException)
+        {
+            error = "JSON 格式无效";
+            return false;
+        }
+    }
+
+    // ------------------------------------------------------------------ 32 个方法参数严格校验
+
+    private static string? ValidateParams(string method, JsonElement p) => method switch
+    {
+        "overview.get"
+        or "emergency.stop"
+        or "emergency.resume"
+        or "mode.get"
+        or "alerts.list"
+        or "integrity.verify"
+        or "integrity.accept"
+        or "spend.get"
+        or "spend.revoke_override"
+        or "models.get" => RequireEmptyObject(p),
+
+        "mode.set" => ValidateModeSet(p),
+        "activity.set" => ValidateActivitySet(p),
+        "command.send" => ValidateCommandSend(p),
+        "cards.list" => ValidateCardsList(p),
+        "cards.confirm" => ValidateCardsConfirm(p),
+        "cards.confirm_permanent" => ValidateCardsConfirmPermanent(p),
+        "cards.cancel_permanent" => ValidateSingleId(p, "card_id"),
+        "cards.reject" => ValidateSingleId(p, "card_id"),
+        "cards.restore" => ValidateSingleId(p, "card_id"),
+        "batches.confirm_all" => ValidateBatch(p, requireNonEmptyCardIds: true),
+        "batches.reject_all" => ValidateBatch(p, requireNonEmptyCardIds: false),
+        "decisions.list" => ValidateDecisionsList(p),
+        "tickets.create" => ValidateTicketsCreate(p),
+        "tickets.revoke" => ValidateSingleId(p, "ticket_id"),
+        "alerts.ack" => ValidateAlertsAck(p),
+        "breakers.reset" => ValidateBreakersReset(p),
+        "settings.set_pre_quarantine" => ValidateSetPreQuarantine(p),
+        "journal.list" => ValidateJournalList(p),
+        "spend.set_limits" => ValidateSpendSetLimits(p),
+        "spend.grant_override" => ValidateSpendGrantOverride(p),
+        "models.set" => ValidateModelsSet(p),
+        "models.set_reviewer" => ValidateModelsSetReviewer(p),
+        _ => "未知方法",
+    };
+
+    private static string? RequireEmptyObject(JsonElement p) =>
+        p.EnumerateObject().MoveNext() ? "该方法不接受任何参数" : null;
+
+    private static string? CheckAllowedKeys(JsonElement obj, params string[] allowed)
+    {
+        foreach (var prop in obj.EnumerateObject())
+        {
+            if (!allowed.Contains(prop.Name, StringComparer.Ordinal))
+            {
+                return $"不允许的多余字段: {prop.Name}";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateModeSet(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "mode", "hours") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "mode", 1, 32, out var mode) || mode is not ("sandbox" or "full_access"))
+        {
+            return "mode 必须是 sandbox 或 full_access";
+        }
+
+        if (p.TryGetProperty("hours", out var hoursElem))
+        {
+            if (mode == "sandbox")
+            {
+                return "切回沙箱模式不允许带 hours";
+            }
+
+            if (!TryGetExactInt64(hoursElem, out var h) || h < FullAccessHoursMin || h > FullAccessHoursMax)
+            {
+                return "hours 必须是 1–168 的整数";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateActivitySet(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "mode") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "mode", 1, 32, out var mode) || !ActivityModes.Contains(mode))
+        {
+            return "mode 必须是合法的活动模式";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateCommandSend(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "text", "ticket_id") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "text", 1, 8000, out _))
+        {
+            return "text 必须是 1–8000 字的非空字符串";
+        }
+
+        if (p.TryGetProperty("ticket_id", out var tidElem))
+        {
+            if (tidElem.ValueKind != JsonValueKind.String)
+            {
+                return "ticket_id 必须是字符串";
+            }
+
+            var tid = tidElem.GetString()!;
+            if (string.IsNullOrWhiteSpace(tid) || tid.Length > 64)
+            {
+                return "ticket_id 长度必须是 1–64";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateCardsList(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "state", "limit") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("state", out var stElem))
+        {
+            if (stElem.ValueKind != JsonValueKind.String || !CardStates.Contains(stElem.GetString()!))
+            {
+                return "state 不是有效的卡片状态";
+            }
+        }
+
+        if (p.TryGetProperty("limit", out var limElem))
+        {
+            if (!TryGetExactInt64(limElem, out var l) || l < 1 || l > 1000)
+            {
+                return "limit 必须是 1–1000 的整数";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateCardsConfirm(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "card_id", "permanent") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "card_id", 1, 64, out _))
+        {
+            return "card_id 必须是 1–64 字符的字符串";
+        }
+
+        if (p.TryGetProperty("permanent", out var permElem) && permElem.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            return "permanent 必须是布尔值";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateCardsConfirmPermanent(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "card_id", "nonce") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "card_id", 1, 64, out _))
+        {
+            return "card_id 必须是 1–64 字符的字符串";
+        }
+
+        if (!TryGetNonEmptyString(p, "nonce", 1, 64, out _))
+        {
+            return "nonce 必须是 1–64 字符的字符串";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateSingleId(JsonElement p, string fieldName)
+    {
+        if (CheckAllowedKeys(p, fieldName) is { } extra)
+        {
+            return extra;
+        }
+
+        return TryGetNonEmptyString(p, fieldName, 1, 64, out _) ? null : $"{fieldName} 必须是 1–64 字符的字符串";
+    }
+
+    private static string? ValidateBatch(JsonElement p, bool requireNonEmptyCardIds)
+    {
+        if (CheckAllowedKeys(p, "batch_id", "card_ids") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "batch_id", 1, 64, out _))
+        {
+            return "batch_id 必须是 1–64 字符的字符串";
+        }
+
+        if (!p.TryGetProperty("card_ids", out var idsElem) || idsElem.ValueKind != JsonValueKind.Array)
+        {
+            return "card_ids 必须是字符串数组";
+        }
+
+        var count = 0;
+        foreach (var item in idsElem.EnumerateArray())
+        {
+            count++;
+            if (count > 200)
+            {
+                return "card_ids 最多 200 项";
+            }
+
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                return "card_ids 元素必须是字符串";
+            }
+
+            var s = item.GetString()!;
+            if (string.IsNullOrWhiteSpace(s) || s.Length > 64)
+            {
+                return "card_ids 元素长度必须是 1–64";
+            }
+        }
+
+        if (requireNonEmptyCardIds && count == 0)
+        {
+            return "批量确认必须显式列出至少一张看过的 card_ids";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateDecisionsList(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "limit") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("limit", out var limElem))
+        {
+            if (!TryGetExactInt64(limElem, out var l) || l < 1 || l > 1000)
+            {
+                return "limit 必须是 1–1000 的整数";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateTicketsCreate(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "source", "text", "scope_roots", "extensions", "max_items") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "source", 1, 32, out var source) || source != "console")
+        {
+            return "控制台只允许创建 source=console 的指令票据";
+        }
+
+        if (!TryGetNonEmptyString(p, "text", 1, 2000, out _))
+        {
+            return "text 必须是 1–2000 字符的非空字符串";
+        }
+
+        if (p.TryGetProperty("scope_roots", out var rootsElem))
+        {
+            if (ValidateStringArray(rootsElem, 0, 16, 1, 1024, "scope_roots") is { } err)
+            {
+                return err;
+            }
+        }
+
+        if (p.TryGetProperty("extensions", out var extsElem))
+        {
+            if (ValidateStringArray(extsElem, 0, 32, 1, 16, "extensions") is { } err)
+            {
+                return err;
+            }
+        }
+
+        if (p.TryGetProperty("max_items", out var maxElem))
+        {
+            if (!TryGetExactInt64(maxElem, out var m) || m < 1 || m > 200)
+            {
+                return "max_items 必须是 1–200 的整数";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateAlertsAck(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "alert_id") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!p.TryGetProperty("alert_id", out var idElem) || !TryGetExactInt64(idElem, out var id) || id < 1)
+        {
+            return "alert_id 必须是正整数";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateBreakersReset(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "name") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "name", 1, 64, out var name) || !BreakerNames.Contains(name))
+        {
+            return "name 必须是 delete_flood 或 repeated_error";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateSetPreQuarantine(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "enabled") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!p.TryGetProperty("enabled", out var enElem) || enElem.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            return "enabled 必须是布尔值";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateJournalList(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "status", "limit", "before") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("status", out var stElem))
+        {
+            if (stElem.ValueKind != JsonValueKind.String || !CycleStatuses.Contains(stElem.GetString()!))
+            {
+                return "status 不是有效的周期状态";
+            }
+        }
+
+        if (p.TryGetProperty("limit", out var limElem))
+        {
+            if (!TryGetExactInt64(limElem, out var l) || l < 1 || l > 100)
+            {
+                return "limit 必须是 1–100 的整数";
+            }
+        }
+
+        if (p.TryGetProperty("before", out var beforeElem))
+        {
+            if (beforeElem.ValueKind != JsonValueKind.String)
+            {
+                return "before 必须是字符串";
+            }
+
+            var b = beforeElem.GetString()!;
+            if (string.IsNullOrWhiteSpace(b) || b.Length > 64)
+            {
+                return "before 长度必须是 1–64";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateSpendSetLimits(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "limits") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!p.TryGetProperty("limits", out var limObj) || limObj.ValueKind != JsonValueKind.Object)
+        {
+            return "limits 必须是对象";
+        }
+
+        if (CheckAllowedKeys(limObj, "daily", "monthly", "hourly") is { } limExtra)
+        {
+            return limExtra;
+        }
+
+        foreach (var name in new[] { "daily", "monthly", "hourly" })
+        {
+            if (!limObj.TryGetProperty(name, out var tObj) || tObj.ValueKind != JsonValueKind.Object)
+            {
+                return $"limits.{name} 必须是对象";
+            }
+
+            if (CheckAllowedKeys(tObj, "enabled", "limit_cny") is { } tExtra)
+            {
+                return tExtra;
+            }
+
+            if (!tObj.TryGetProperty("enabled", out var enElem) || enElem.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                return $"limits.{name}.enabled 必须是布尔值";
+            }
+
+            if (!tObj.TryGetProperty("limit_cny", out var valElem) || !TryGetFiniteNumber(valElem, out var val) || val < 0d || val > 100_000d)
+            {
+                return $"limits.{name}.limit_cny 必须是 0–100000 的有限数字";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateSpendGrantOverride(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "reason", "hours", "extra_cny") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "reason", 1, 500, out _))
+        {
+            return "reason 必须是 1–500 字符的非空字符串";
+        }
+
+        var hasHours = p.TryGetProperty("hours", out var hoursElem);
+        var hasExtra = p.TryGetProperty("extra_cny", out var extraElem);
+        if (!hasHours && !hasExtra)
+        {
+            return "hours 和 extra_cny 至少提供一个";
+        }
+
+        if (hasHours && (!TryGetFiniteNumber(hoursElem, out var h) || h <= 0d || h > 720d))
+        {
+            return "hours 必须是大于 0 且不超过 720 的数字";
+        }
+
+        if (hasExtra && (!TryGetFiniteNumber(extraElem, out var e) || e <= 0d || e > 100_000d))
+        {
+            return "extra_cny 必须是大于 0 且不超过 100000 的数字";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateModelsSet(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "tier", "config") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "tier", 1, 16, out var tier) || !ModelTiers.Contains(tier))
+        {
+            return "tier 必须是 triage、main 或 deep";
+        }
+
+        if (!p.TryGetProperty("config", out var cfgElem))
+        {
+            return "缺少 config 字段";
+        }
+
+        if (cfgElem.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
+        if (cfgElem.ValueKind != JsonValueKind.Object)
+        {
+            return "config 必须是对象或 null";
+        }
+
+        if (CheckAllowedKeys(cfgElem, "protocol", "base_url", "model", "key", "price", "use_system_proxy") is { } cfgExtra)
+        {
+            return cfgExtra;
+        }
+
+        if (!TryGetNonEmptyString(cfgElem, "protocol", 1, 32, out var proto) || !ModelProtocols.Contains(proto))
+        {
+            return "protocol 必须是 openai_compatible 或 anthropic";
+        }
+
+        if (!TryGetNonEmptyString(cfgElem, "base_url", 1, 2048, out var baseUrl)
+            || !Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            return "base_url 必须是合法的 http:// 或 https:// 地址";
+        }
+
+        if (!TryGetNonEmptyString(cfgElem, "model", 1, 256, out _))
+        {
+            return "model 必须是 1–256 字符的非空字符串";
+        }
+
+        if (!cfgElem.TryGetProperty("use_system_proxy", out var proxyElem) || proxyElem.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            return "use_system_proxy 必须是布尔值";
+        }
+
+        if (!cfgElem.TryGetProperty("price", out var priceElem) || priceElem.ValueKind != JsonValueKind.Object)
+        {
+            return "price 必须是对象";
+        }
+
+        if (CheckAllowedKeys(priceElem, "input_per_mtok_cny", "output_per_mtok_cny") is { } priceExtra)
+        {
+            return priceExtra;
+        }
+
+        if (!priceElem.TryGetProperty("input_per_mtok_cny", out var inP) || !TryGetFiniteNumber(inP, out var inVal) || inVal < 0d || inVal > 100_000d)
+        {
+            return "input_per_mtok_cny 必须是 0–100000 的有限数字";
+        }
+
+        if (!priceElem.TryGetProperty("output_per_mtok_cny", out var outP) || !TryGetFiniteNumber(outP, out var outVal) || outVal < 0d || outVal > 100_000d)
+        {
+            return "output_per_mtok_cny 必须是 0–100000 的有限数字";
+        }
+
+        if (!cfgElem.TryGetProperty("key", out var keyElem) || keyElem.ValueKind != JsonValueKind.Object)
+        {
+            return "key 必须是对象";
+        }
+
+        if (!TryGetNonEmptyString(keyElem, "action", 1, 16, out var action))
+        {
+            return "key.action 必填";
+        }
+
+        switch (action)
+        {
+            case "keep":
+            case "clear":
+                if (CheckAllowedKeys(keyElem, "action") is { } keepExtra)
+                {
+                    return keepExtra;
+                }
+
+                break;
+            case "set":
+                if (CheckAllowedKeys(keyElem, "action", "value") is { } setExtra)
+                {
+                    return setExtra;
+                }
+
+                if (!TryGetNonEmptyString(keyElem, "value", 1, 4096, out _))
+                {
+                    return "key.value 必须是非空字符串";
+                }
+
+                break;
+            case "env":
+                if (CheckAllowedKeys(keyElem, "action", "env_var") is { } envExtra)
+                {
+                    return envExtra;
+                }
+
+                if (!TryGetNonEmptyString(keyElem, "env_var", 1, 128, out var envVar) || !EnvVarRx.IsMatch(envVar))
+                {
+                    return "key.env_var 必须是合法的环境变量名";
+                }
+
+                break;
+            default:
+                return "key.action 必须是 keep、set、env 或 clear";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateModelsSetReviewer(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "reviewer") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "reviewer", 1, 16, out var rev) || !ReviewerSources.Contains(rev))
+        {
+            return "reviewer 必须是 triage、main、deep 或 off";
+        }
+
+        return null;
+    }
+
+    // ------------------------------------------------------------------ 通用字段校验辅助
+
+    private static bool TryGetNonEmptyString(JsonElement obj, string name, int minLen, int maxLen, out string value)
+    {
+        value = string.Empty;
+        if (!obj.TryGetProperty(name, out var elem) || elem.ValueKind != JsonValueKind.String)
+        {
+            return false;
+        }
+
+        var s = elem.GetString()!;
+        if (string.IsNullOrWhiteSpace(s) || s.Length < minLen || s.Length > maxLen)
+        {
+            return false;
+        }
+
+        value = s;
+        return true;
+    }
+
+    private static bool TryGetExactInt64(JsonElement elem, out long value)
+    {
+        value = 0;
+        if (elem.ValueKind != JsonValueKind.Number)
+        {
+            return false;
+        }
+
+        return elem.TryGetInt64(out value);
+    }
+
+    private static bool TryGetFiniteNumber(JsonElement elem, out double value)
+    {
+        value = 0;
+        if (elem.ValueKind != JsonValueKind.Number)
+        {
+            return false;
+        }
+
+        return elem.TryGetDouble(out value) && double.IsFinite(value);
+    }
+
+    private static string? ValidateStringArray(JsonElement elem, int minItems, int maxItems, int minLen, int maxLen, string name)
+    {
+        if (elem.ValueKind != JsonValueKind.Array)
+        {
+            return $"{name} 必须是数组";
+        }
+
+        var count = 0;
+        foreach (var item in elem.EnumerateArray())
+        {
+            count++;
+            if (count > maxItems)
+            {
+                return $"{name} 最多 {maxItems} 项";
+            }
+
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                return $"{name} 元素必须是字符串";
+            }
+
+            var s = item.GetString()!;
+            if (s.Length < minLen || s.Length > maxLen)
+            {
+                return $"{name} 元素长度必须是 {minLen}–{maxLen}";
+            }
+        }
+
+        return count < minItems ? $"{name} 至少需要 {minItems} 项" : null;
+    }
+
+    [GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]{0,127}$", RegexOptions.CultureInvariant)]
+    private static partial Regex EnvVarRegex();
+}

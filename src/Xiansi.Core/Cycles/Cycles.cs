@@ -37,7 +37,7 @@ public sealed record ToolRequest(string Name, JsonObject? Args = null);
 
 public sealed record Decision(IReadOnlyList<ToolRequest> Tools, TimeSpan NextAlarmDelay, string AlarmReason);
 
-public sealed record CycleRequest(WakeSource Source, ActivityMode Mode, bool LightOnly, string? CommandId = null, string? CommandText = null);
+public sealed record CycleRequest(WakeSource Source, ActivityMode Mode, bool LightOnly, string? CommandId = null, string? CommandText = null, string? TicketId = null, string? WakeDetail = null);
 
 public sealed record CycleLimits(int MaxToolCalls = 20, TimeSpan? MaxDuration = null)
 {
@@ -125,11 +125,14 @@ public sealed class CycleStore
         _clock = clock;
     }
 
+    public event Action<string, bool>? JournalChanged;
+
     public string Begin(CycleRequest r, string scope)
     {
         var id = "C" + Guid.NewGuid().ToString("N")[..12];
-        _db.Exec("INSERT INTO cycles(cycle_id,source,scope,light_only,status,state,started_at) VALUES($i,$s,$c,$l,'running','Wake',$t)",
-            ("$i", id), ("$s", r.Source.ToString()), ("$c", scope), ("$l", r.LightOnly ? 1 : 0), ("$t", CoreDb.Ts(_clock.GetUtcNow())));
+        var detail = r.WakeDetail ?? r.CommandText;
+        _db.Exec("INSERT INTO cycles(cycle_id,source,scope,light_only,status,state,started_at,wake_detail,ticket_id) VALUES($i,$s,$c,$l,'running','Wake',$t,$wd,$tid)",
+            ("$i", id), ("$s", r.Source.ToString()), ("$c", scope), ("$l", r.LightOnly ? 1 : 0), ("$t", CoreDb.Ts(_clock.GetUtcNow())), ("$wd", detail), ("$tid", r.TicketId));
         return id;
     }
 
@@ -141,6 +144,7 @@ public sealed class CycleStore
             _db.Exec("INSERT INTO cycle_log(cycle_id,step,at,detail) VALUES($i,$s,$t,$d)", ("$i", cycleId), ("$s", state.ToString().ToUpperInvariant()), ("$t", CoreDb.Ts(_clock.GetUtcNow())), ("$d", detail));
             return 0;
         });
+        JournalChanged?.Invoke(cycleId, false);
     }
 
     public void Event(string cycleId, string step, string? detail = null) =>
@@ -148,11 +152,17 @@ public sealed class CycleStore
 
     public void SetToolCalls(string cycleId, int n) => _db.Exec("UPDATE cycles SET tool_calls=$n WHERE cycle_id=$i", ("$n", n), ("$i", cycleId));
 
-    public void Finish(string cycleId, CycleStatus status, string? note) =>
+    public void Finish(string cycleId, CycleStatus status, string? note)
+    {
         _db.Exec("UPDATE cycles SET status=$s, note=$n, ended_at=$t, checkpoint=NULL WHERE cycle_id=$i", ("$s", ToDb(status)), ("$n", note), ("$t", CoreDb.Ts(_clock.GetUtcNow())), ("$i", cycleId));
+        JournalChanged?.Invoke(cycleId, true);
+    }
 
-    public void Pause(string cycleId, string checkpoint, string? note) =>
+    public void Pause(string cycleId, string checkpoint, string? note)
+    {
         _db.Exec("UPDATE cycles SET status='paused_game', checkpoint=$c, note=$n WHERE cycle_id=$i", ("$c", checkpoint), ("$n", note), ("$i", cycleId));
+        JournalChanged?.Invoke(cycleId, true);
+    }
 
     public void Resumed(string cycleId) => _db.Exec("UPDATE cycles SET status='running' WHERE cycle_id=$i", ("$i", cycleId));
 
@@ -176,6 +186,77 @@ public sealed class CycleStore
     public IReadOnlyList<(string Step, string? Detail)> StepsWithDetail(string cycleId) =>
         _db.Query("SELECT step,detail FROM cycle_log WHERE cycle_id=$i ORDER BY seq", r => (r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1)), ("$i", cycleId));
 
+    public IReadOnlyList<(string Step, string At, string? Detail)> StepsWithTime(string cycleId) =>
+        _db.Query("SELECT step,at,detail FROM cycle_log WHERE cycle_id=$i ORDER BY seq", r => (r.GetString(0), r.GetString(1), r.IsDBNull(2) ? null : r.GetString(2)), ("$i", cycleId));
+
+    public string? GetTicketId(string cycleId) =>
+        _db.Scalar("SELECT ticket_id FROM cycles WHERE cycle_id=$i", ("$i", cycleId)) as string;
+
+    public (IReadOnlyList<CycleJournalRow> Rows, bool HasMore) ListForJournal(string? dbStatusFilter, int limit, string? beforeCycleId)
+    {
+        var take = Math.Clamp(limit, 1, 100);
+        long? beforeRowId = null;
+        if (!string.IsNullOrWhiteSpace(beforeCycleId))
+        {
+            var found = _db.Scalar("SELECT rowid FROM cycles WHERE cycle_id=$i", ("$i", beforeCycleId));
+            if (found is null)
+            {
+                return ([], false);
+            }
+
+            beforeRowId = Convert.ToInt64(found, System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        var where = new List<string>();
+        var args = new List<(string, object?)>();
+        if (!string.IsNullOrWhiteSpace(dbStatusFilter))
+        {
+            where.Add("status=$st");
+            args.Add(("$st", dbStatusFilter));
+        }
+
+        if (beforeRowId is { } br)
+        {
+            where.Add("rowid < $br");
+            args.Add(("$br", br));
+        }
+
+        args.Add(("$lim", take + 1));
+        var whereSql = where.Count > 0 ? "WHERE " + string.Join(" AND ", where) : string.Empty;
+        var sql = $"SELECT cycle_id,source,scope,light_only,status,state,started_at,ended_at,tool_calls,note,wake_detail,ticket_id FROM cycles {whereSql} ORDER BY rowid DESC LIMIT $lim";
+        var rows = _db.Query(sql, r => new CycleJournalRow(
+            r.GetString(0),
+            r.GetString(1),
+            r.GetString(2),
+            r.GetInt32(3) != 0,
+            r.GetString(4),
+            r.GetString(5),
+            r.GetString(6),
+            r.IsDBNull(7) ? null : r.GetString(7),
+            r.GetInt32(8),
+            r.IsDBNull(9) ? null : r.GetString(9),
+            r.IsDBNull(10) ? null : r.GetString(10),
+            r.IsDBNull(11) ? null : r.GetString(11)), [.. args]);
+
+        var hasMore = rows.Count > take;
+        if (hasMore)
+        {
+            rows.RemoveAt(rows.Count - 1);
+        }
+
+        return (rows, hasMore);
+    }
+
+    public (string At, string Reason)? AlarmSetByCycle(string cycleId) =>
+        _db.Query("SELECT due_at,reason FROM alarms WHERE cycle_id=$i ORDER BY id DESC LIMIT 1",
+            r => ((string, string)?)(r.GetString(0), r.GetString(1)), ("$i", cycleId)).FirstOrDefault();
+
+    public decimal CostForCycle(string cycleId)
+    {
+        var val = _db.Scalar("SELECT COALESCE(SUM(cost_cny), 0) FROM llm_usage WHERE cycle_id=$i", ("$i", cycleId));
+        return val is null ? 0m : Convert.ToDecimal(val, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     public static string ToDb(CycleStatus s) => s switch
     {
         CycleStatus.PausedGame => "paused_game",
@@ -187,6 +268,20 @@ public sealed class CycleStore
 }
 
 public sealed record CycleRow(string CycleId, string Source, string Scope, bool LightOnly, string Status, string State, int ToolCalls, string? Note);
+
+public sealed record CycleJournalRow(
+    string CycleId,
+    string Source,
+    string Scope,
+    bool LightOnly,
+    string Status,
+    string State,
+    string StartedAt,
+    string? EndedAt,
+    int ToolCalls,
+    string? Note,
+    string? WakeDetail,
+    string? TicketId);
 
 /// <summary>
 /// 认知周期状态机。每走一步写一次日志；没完成的周期标为「中断」。
@@ -223,7 +318,9 @@ public sealed class CycleRunner
         var id = _store.Begin(req, scope);
         var snapshotGame = _game();
         _store.Step(id, CycleState.Wake, $"source={req.Source} mode={req.Mode} scope={scope} light_only={req.LightOnly}");
-        _store.Step(id, CycleState.Snapshot, $"game={snapshotGame}; pending_alarms={_alarms.Pending().Count}" + (req.CommandText != null ? $"; command_id={req.CommandId}" : string.Empty));
+        _store.Step(id, CycleState.Snapshot, $"game={snapshotGame}; pending_alarms={_alarms.Pending().Count}"
+            + (req.CommandText != null ? $"; command_id={req.CommandId}" : string.Empty)
+            + (req.TicketId != null ? $"; ticket_id={req.TicketId}" : string.Empty));
         var ctx = new CycleContext(id, req, scope, snapshotGame, _alarms.Pending().Count);
         if (_decider is IBrainCycleExecutor brain)
         {

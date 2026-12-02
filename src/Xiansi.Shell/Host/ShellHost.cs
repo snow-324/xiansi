@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Diagnostics;
 using System.Text;
@@ -18,9 +19,22 @@ public enum TrayState
     SafeMode,
 }
 
-public sealed record ShellView(TrayState Tray, bool SafeMode, string? GameProcess, string? NextWake, bool GuardConnected, string? SecurityAlert);
+public sealed record ShellView(TrayState Tray, bool SafeMode, string? GameProcess, string? NextWake, bool GuardConnected, string? SecurityAlert)
+{
+    public string? SafeModeReason { get; init; }
+
+    public string ActivityMode { get; init; } = "full_autonomous";
+
+    public string? NextWakeReason { get; init; }
+
+    public bool CoreConnected { get; init; }
+}
 
 public sealed record EmergencyResult(bool GuardOk, string GuardDetail, bool CoreNotified);
+
+public sealed record GuardPipeCallResult(bool Connected, JsonObject? Body, string? ErrorCode = null, string? ErrorMessage = null);
+
+public sealed record CoreWireCallResult(bool Ok, JsonObject? Result, string? ErrorCode = null, string? ErrorMessage = null);
 
 public interface IProcessRelauncher
 {
@@ -68,6 +82,8 @@ public sealed class ShellHost
     private readonly Action<string> _log;
     private readonly object _outLock = new();
     private readonly object _viewLock = new();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonObject>> _corePending = new(StringComparer.Ordinal);
+    private long _nextCoreReqId;
     private ApprovalPipeClient? _approval;
     private string? _relaunchExe;
     private IReadOnlyList<string> _relaunchArgs = [];
@@ -88,6 +104,9 @@ public sealed class ShellHost
 
     /// <summary>需要提示用户的文字（安全模式、冒充 Guard 等）。</summary>
     public event Action<string>? Notice;
+
+    /// <summary>Core 写入思考日志（新周期或新步骤）时推送周期号。</summary>
+    public event Action<string>? JournalAppended;
 
     public ShellView View
     {
@@ -122,10 +141,12 @@ public sealed class ShellHost
 
             if (await HandleAsync(msg).ConfigureAwait(false))
             {
+                FailAllPendingCore("core_unavailable", "Shell 正在退出");
                 return 0;
             }
         }
 
+        FailAllPendingCore("core_unavailable", "Supervisor 通道已断开");
         if (_shutdownRequested)
         {
             return 0;
@@ -165,7 +186,15 @@ public sealed class ShellHost
                 _supervisorPid = msg["supervisor_pid"]?.GetValue<int>() ?? 0;
                 _relaunchExe = msg["relaunch_exe"]?.GetValue<string>();
                 _relaunchArgs = msg["relaunch_args"] is JsonArray a ? [.. a.Select(x => x!.GetValue<string>())] : [];
-                Update(v => v with { SafeMode = msg["safe_mode"]?.GetValue<bool>() == true, Tray = msg["safe_mode"]?.GetValue<bool>() == true ? TrayState.SafeMode : v.Tray });
+                var helloSafe = msg["safe_mode"]?.GetValue<bool>() == true;
+                var helloSafeReason = msg["safe_mode_reason"]?.GetValue<string>() ?? msg["reason"]?.GetValue<string>();
+                Update(v => v with
+                {
+                    SafeMode = helloSafe,
+                    SafeModeReason = helloSafe ? helloSafeReason : null,
+                    Tray = helloSafe ? TrayState.SafeMode : v.Tray,
+                    CoreConnected = !helloSafe && v.CoreConnected,
+                });
                 _log($"hello supervisor_pid={_supervisorPid}");
                 break;
             case Wire.GuardReady:
@@ -176,6 +205,7 @@ public sealed class ShellHost
                 _log("guard_down");
                 break;
             case Wire.CoreStatus:
+                var coreMode = MapActivityMode(msg["mode"]?.GetValue<string>());
                 Update(v => v with
                 {
                     Tray = v.SafeMode ? TrayState.SafeMode : msg["state"]?.GetValue<string>() switch
@@ -187,11 +217,36 @@ public sealed class ShellHost
                     },
                     GameProcess = msg["game_process"]?.GetValue<string>(),
                     NextWake = msg["next_wake"]?.GetValue<string>(),
+                    NextWakeReason = msg["next_wake_reason"]?.GetValue<string>(),
+                    ActivityMode = coreMode ?? v.ActivityMode,
+                    CoreConnected = !v.SafeMode,
                 });
+                break;
+            case Wire.CoreResponse:
+                HandleCoreResponse(msg);
+                break;
+            case Wire.JournalAppended:
+                if (msg["cycle_id"] is JsonValue cidVal && cidVal.TryGetValue<string>(out var cycleId))
+                {
+                    JournalAppended?.Invoke(cycleId);
+                }
+
                 break;
             case Wire.Status when msg["safe_mode"] is { } sm:
                 var safe = sm.GetValue<bool>();
-                Update(v => v with { SafeMode = safe, Tray = safe ? TrayState.SafeMode : TrayState.Sleeping });
+                var safeReason = msg["safe_mode_reason"]?.GetValue<string>() ?? msg["reason"]?.GetValue<string>();
+                Update(v => v with
+                {
+                    SafeMode = safe,
+                    SafeModeReason = safe ? safeReason : null,
+                    Tray = safe ? TrayState.SafeMode : TrayState.Sleeping,
+                    CoreConnected = !safe && v.CoreConnected,
+                });
+                if (safe)
+                {
+                    FailAllPendingCore("core_unavailable", "安全模式下 Core 未运行");
+                }
+
                 _log("safe_mode=" + safe);
                 break;
             case Wire.Notice:
@@ -292,7 +347,140 @@ public sealed class ShellHost
         return new EmergencyResult(guardOk, detail, coreNotified);
     }
 
-    public bool SendUserCommand(string text) => TrySend(Wire.Line(Wire.UserCommand, ("id", Guid.NewGuid().ToString("N")), ("text", text)));
+    public bool SendUserCommand(string text) => SendUserCommandWithId(text, null).Accepted;
+
+    public (string CommandId, bool Accepted) SendUserCommandWithId(string text, string? ticketId = null)
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var line = string.IsNullOrWhiteSpace(ticketId)
+            ? Wire.Line(Wire.UserCommand, ("id", id), ("text", text))
+            : Wire.Line(Wire.UserCommand, ("id", id), ("text", text), ("ticket_id", ticketId));
+        return (id, TrySend(line));
+    }
+
+    public bool SetActivityMode(string coreModeName) => TrySend(Wire.Line(Wire.SetMode, ("mode", coreModeName)));
+
+    /// <summary>调用 Guard 审批管道方法（参数原样转发，结果原样返回）。</summary>
+    public async Task<GuardPipeCallResult> CallGuardAsync(string method, JsonObject? args, CancellationToken ct)
+    {
+        var client = _approval;
+        if (client == null)
+        {
+            return new GuardPipeCallResult(false, null, "guard_unavailable", "Guard 未连接");
+        }
+
+        try
+        {
+            var body = await client.CallAsync(method, args, ct).ConfigureAwait(false);
+            return new GuardPipeCallResult(true, body);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new GuardPipeCallResult(false, null, "timeout", "Guard 请求超时");
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            Update(v => v with { GuardConnected = false });
+            return new GuardPipeCallResult(false, null, "guard_unavailable", "Guard 审批管道连接已断开");
+        }
+    }
+
+    /// <summary>经 Supervisor 向 Core 发起带 id 的请求并等待响应。严禁将请求参数写入日志。</summary>
+    public async Task<CoreWireCallResult> CallCoreAsync(string method, JsonObject? args, TimeSpan timeout, CancellationToken ct)
+    {
+        if (View.SafeMode)
+        {
+            return new CoreWireCallResult(false, null, "core_unavailable", "安全模式下 Core 未运行");
+        }
+
+        var reqId = "cr-" + Interlocked.Increment(ref _nextCoreReqId).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var tcs = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _corePending[reqId] = tcs;
+
+        var line = Wire.Line(Wire.CoreRequest, ("id", reqId), ("method", method), ("params", args ?? new JsonObject()));
+        if (!TrySend(line))
+        {
+            _corePending.TryRemove(reqId, out _);
+            return new CoreWireCallResult(false, null, "core_unavailable", "无法向 Supervisor 发送请求");
+        }
+
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeout);
+            var resp = await tcs.Task.WaitAsync(cts.Token).ConfigureAwait(false);
+            if (resp["ok"]?.GetValue<bool>() == true)
+            {
+                return new CoreWireCallResult(true, resp["result"] as JsonObject ?? new JsonObject());
+            }
+
+            var errObj = resp["error"] as JsonObject;
+            var code = errObj?["code"]?.GetValue<string>() ?? "internal_error";
+            var message = errObj?["message"]?.GetValue<string>();
+            return new CoreWireCallResult(false, null, code, message);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            _corePending.TryRemove(reqId, out _);
+            return new CoreWireCallResult(false, null, "timeout", "Core 请求超时");
+        }
+        catch (OperationCanceledException)
+        {
+            _corePending.TryRemove(reqId, out _);
+            throw;
+        }
+    }
+
+    private void HandleCoreResponse(JsonObject msg)
+    {
+        var reqId = msg["id"]?.GetValue<string>();
+        if (string.IsNullOrEmpty(reqId))
+        {
+            return;
+        }
+
+        var isUnavailable = msg["ok"]?.GetValue<bool>() != true
+            && string.Equals((msg["error"] as JsonObject)?["code"]?.GetValue<string>(), "core_unavailable", StringComparison.Ordinal);
+        if (isUnavailable)
+        {
+            Update(v => v with { CoreConnected = false });
+        }
+        else
+        {
+            Update(v => v with { CoreConnected = !v.SafeMode });
+        }
+
+        if (_corePending.TryRemove(reqId, out var tcs))
+        {
+            tcs.TrySetResult(msg);
+        }
+    }
+
+    private void FailAllPendingCore(string code, string message)
+    {
+        foreach (var kv in _corePending)
+        {
+            if (_corePending.TryRemove(kv.Key, out var tcs))
+            {
+                tcs.TrySetResult(new JsonObject
+                {
+                    ["t"] = Wire.CoreResponse,
+                    ["id"] = kv.Key,
+                    ["ok"] = false,
+                    ["error"] = new JsonObject { ["code"] = code, ["message"] = message },
+                });
+            }
+        }
+    }
+
+    private static string? MapActivityMode(string? coreMode) => coreMode switch
+    {
+        "FullAutonomous" => "full_autonomous",
+        "StewardOnly" => "steward_only",
+        "RespondOnly" => "respond_only",
+        "Paused" => "paused",
+        _ => null,
+    };
 
     /// <summary>
     /// 手动恢复（紧急停止之后）：Core 回到全自主，Guard 经审批管道的现有方法 <c>emergency.resume</c> 解除紧急停止

@@ -28,7 +28,7 @@ public enum ActivityMode
     StewardOnly,
     /// <summary>仅响应：不自主唤醒，只响应你的指令。</summary>
     RespondOnly,
-    /// <summary>暂停：什么都不跑（含指令），等你手动恢复。紧急停止后进入这个模式。</summary>
+    /// <summary>暂停：只停自主唤醒；主人指令照常执行，执行完回到暂停，不会自己恢复自主（总方案 6.4、第 21 节第 41 条）。紧急停止后进入这个模式。</summary>
     Paused,
 }
 
@@ -40,6 +40,7 @@ public static class ActivityPolicy
         ActivityMode.FullAutonomous => null,
         ActivityMode.StewardOnly => null,
         ActivityMode.RespondOnly => source.IsAutonomous() ? "mode_respond_only" : null,
+        ActivityMode.Paused => source.IsAutonomous() ? "mode_paused" : null,
         _ => "mode_paused",
     };
 

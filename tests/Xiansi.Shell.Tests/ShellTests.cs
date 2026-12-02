@@ -383,8 +383,24 @@ public sealed class ShellUiSelfTest
         Assert.True(p.WaitForExit(90000), "Shell selftest did not finish");
         var log = File.ReadAllText(Path.Combine(t.Root, "shelldata", "shell.log"));
         Assert.Equal(0, p.ExitCode);
-        Assert.Contains("SELFTEST PASS webview_ready=True tray_created=True", log);
+        Assert.Contains("SELFTEST PASS webview_ready=True tray_created=True bridge_roundtrip=True", log);
         // WebView2 的用户数据目录在我们指定的位置，不是 exe 旁边
+        Assert.True(Directory.Exists(Path.Combine(t.Root, "shelldata", "webview2")));
+    }
+
+    [Fact]
+    public void Selftest_webview_virtual_host_and_bridge_roundtrip_succeeds()
+    {
+        using var t = new M2Temp("shellwv");
+        var psi = new System.Diagnostics.ProcessStartInfo(M2Paths.Exe("Xiansi.Shell")) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        psi.ArgumentList.Add("--selftest-webview");
+        psi.ArgumentList.Add("--data");
+        psi.ArgumentList.Add(t.Dir("shelldata"));
+        using var p = System.Diagnostics.Process.Start(psi)!;
+        Assert.True(p.WaitForExit(90000), "Shell webview selftest did not finish");
+        var log = File.ReadAllText(Path.Combine(t.Root, "shelldata", "shell.log"));
+        Assert.Equal(0, p.ExitCode);
+        Assert.Contains("webview_selftest webview_ready=True bridge_roundtrip=True", log);
         Assert.True(Directory.Exists(Path.Combine(t.Root, "shelldata", "webview2")));
     }
 }

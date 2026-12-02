@@ -10,7 +10,7 @@ namespace Xiansi.Common.Protocol;
 /// </summary>
 public static class Wire
 {
-    public const int MaxLine = 64 * 1024;
+    public const int MaxLine = 1024 * 1024;
 
     // Supervisor → Core / Shell
     public const string Hello = "hello";
@@ -23,6 +23,11 @@ public static class Wire
     public const string SetMode = "set_mode";
     public const string Notice = "notice";
     public const string Shutdown = "shutdown";
+
+    // Core / Shell ↔ Supervisor（控制台桥接请求/响应与日志推送）
+    public const string CoreRequest = "core_request";
+    public const string CoreResponse = "core_response";
+    public const string JournalAppended = "journal_appended";
 
     // Core / Shell → Supervisor
     public const string CoreStatus = "core_status";
@@ -42,6 +47,8 @@ public static class Wire
                 bool b => b,
                 int i => i,
                 long l => l,
+                double d => d,
+                decimal m => m,
                 _ => JsonSerializer.SerializeToNode(v),
             };
         }
