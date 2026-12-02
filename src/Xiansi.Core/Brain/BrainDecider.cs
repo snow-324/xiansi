@@ -506,7 +506,8 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         {
             sb.AppendLine();
             sb.AppendLine("## 待处理的主人指令");
-            sb.AppendLine($"[command_id={ctx.Request.CommandId}] {ctx.Request.CommandText}");
+            var ticketPart = !string.IsNullOrWhiteSpace(ctx.Request.TicketId) ? $" [ticket_id={ctx.Request.TicketId}]" : string.Empty;
+            sb.AppendLine($"[command_id={ctx.Request.CommandId}]{ticketPart} {ctx.Request.CommandText}");
         }
 
         if (lightOnly)

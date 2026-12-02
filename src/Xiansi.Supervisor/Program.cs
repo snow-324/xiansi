@@ -75,6 +75,7 @@ internal static class Program
         {
             // 新的登录会话：重新尝试正常启动
             state.SafeMode = false;
+            state.SafeModeReason = null;
             state.ClearStarts();
         }
 
@@ -83,6 +84,7 @@ internal static class Program
         {
             // Supervisor 自己在窗口内被反复拉起（崩溃循环）：进入安全模式
             state.SafeMode = true;
+            state.SafeModeReason = $"{starts} supervisor restarts within {options.Restart.CrashWindow.TotalMinutes:F0} minutes";
         }
 
         var logPath = Path.Combine(options.SupervisorData, "supervisor.log");

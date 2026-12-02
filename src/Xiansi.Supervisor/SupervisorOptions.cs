@@ -88,6 +88,16 @@ public sealed class SupervisorState
         }
     }
 
+    public string? SafeModeReason
+    {
+        get => Current.SafeModeReason;
+        set
+        {
+            Current.SafeModeReason = value;
+            Save();
+        }
+    }
+
     /// <summary>记录一次启动，并返回窗口内（含这次）的启动次数。</summary>
     public int RecordStart(DateTimeOffset now, TimeSpan window)
     {
@@ -116,6 +126,8 @@ public sealed class SupervisorState
     public sealed class Data
     {
         public bool SafeMode { get; set; }
+
+        public string? SafeModeReason { get; set; }
 
         public List<DateTimeOffset> Starts { get; set; } = [];
     }
