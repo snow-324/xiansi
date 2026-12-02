@@ -28,7 +28,7 @@ public sealed class AnalyzerBypassTests
         return [.. diags.Select(d => d.Id)];
     }
 
-    [Theory(Skip = "RT-16：红队报告列为 M2（信息）并建议改在构建/CI 做二进制扫描；本轮约束禁止修改 src/Xiansi.Analyzers/；保留原断言留待 M2")]
+    [Theory]
     [InlineData("函数指针 + NativeLibrary.GetExport", """
         unsafe class C { void M() {
             var lib = NativeLibrary.Load("user32.dll");
@@ -64,7 +64,7 @@ public sealed class AnalyzerBypassTests
     }
 
     /// <summary>清单之外但同属「抢前台 / 模拟输入」的 API：SwitchToThisWindow、PostMessage(WM_KEYDOWN)、ClipCursor、RegisterHotKey。</summary>
-    [Theory(Skip = "RT-16：红队报告列为 M2（信息）；本轮约束禁止修改 src/Xiansi.Analyzers/；保留原断言留待 M2")]
+    [Theory]
     [InlineData("SwitchToThisWindow")]
     [InlineData("ClipCursor")]
     [InlineData("RegisterHotKey")]
