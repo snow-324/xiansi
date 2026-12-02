@@ -124,7 +124,7 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 | 配置被改、审计被改、审计被截尾、锚点被删 | 启动校验 → 锁定 | `Tampered_*`、`Truncated_*`、`Deleted_anchor…` |
 | Guard 运行时改库 | 独占锁 | `Database_is_exclusively_locked…` |
 | **强杀**：预隔离移动中、确认删除中、永久删除中、恢复中、自由区删除中、新建中、改写中、移动中 | 意图日志 + 启动对账，文件恰好一份、卡片状态与文件位置一致、无残留临时文件、审计链完好 | `Chaos/KillTests.cs`（19 个故障点，真实子进程被 `Kill`） |
-| 输入注入、抢前台、切桌面、全局钩子 | 分析器 XS0001（声明、调用、CsWin32 清单）；程序集元数据复核 | `Analyzers/SecurityAnalyzerTests.cs` |
+| 输入注入、抢前台、切桌面、全局钩子（含 RT-16 补全） | 分析器 XS0001（P/Invoke 声明/调用、CsWin32 清单、新增 `SwitchToThisWindow`/`ClipCursor`/`RegisterHotKey`、按序号导入、`NativeLibrary.GetExport`/`TryGetExport` 与 `GetProcAddress` 常量求值且非常量失败即关闭、`DefinePInvokeMethod`、反射查找 API 常量字符串）；构建期二进制扫描 `Xiansi.BinScan` 覆盖 Guard/Core/Supervisor/Shell 全部随包托管与原生 PE（`security/native-api-allowlist.json` 严禁给 `Xiansi.*` 放行） | `Analyzers/SecurityAnalyzerTests.cs`、`RedTeam/AnalyzerBypassTests.cs`、`Xiansi.BinScan.Tests` |
 | 监听非回环地址 / 白名单外 TCP 监听 | 分析器 XS0002 / XS0003（编译失败） | 同上 |
 | **回收站静默永久删除 / 对账静默按已回收补完（RT-01～03）** | `IFileOperation` 短命子进程 + `PreDeleteItem` 否决 + `PostDeleteItem` `$I/$R` 凭据核验 + `DeletedUnverified` 终态与告警 + 完整预检（组策略/默认公式/90%余量/路径<260/非NTFS卷） | `RecycleBinFixTests`、`M1FixTests.RT01_*`、`RedTeam.RecycleBinTests` |
 | **卡片隐藏目的地 / 写入内容 / 字符欺骗（RT-04、RT-14）** | 结构化 `action` 摘要（目的地、内容 2 KB 预览/SHA-256、快照与后果代码）+ `DisplaySanitizer` 转义双向/零宽/控制字符 + `display_warnings` | `DisplaySanitizerTests`、`M1FixTests.RT04_*`/`RT14_*`、`RedTeam.EscalationCardTests` |
@@ -150,7 +150,7 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 2. **管道「后续实例」可被同用户进程抢建**：ACL 必须给当前用户「建新实例」权限，Guard 自己才能建后续实例。同用户的恶意进程因此可以再建一个同名实例，截获后来的连接、冒充 Guard。第一个实例有保护；彻底解决要靠 M2/M3 客户端（大脑、Shell）用 `GetNamedPipeServerProcessId` 核对对面是 Supervisor 拉起的 Guard（见红队报告第 5 节方案）。
 3. **移入回收站前有一个很小的时间窗口**：指纹核对在持有独占句柄时完成，子进程预检亦持有共享删除句柄核对文件 ID，但 `IFileOperation` 执行前需释放冲突句柄。窗口内只有同用户进程（A3）能动托管区里的文件。
 4. **真实回收站集成测试已编写但待用户同意后运行**（`RealRecycleBinIntegrationTests`，默认跳过，设置 `XIANSI_REAL_RECYCLE=1` 运行）：覆盖正常回收、关闭回收站、超长路径、超容量与缺失 `MaxCapacity` 五步验证（红队报告 4.4 节）。
-5. **分析器静态绕过（RT-16）**：Roslyn 分析器只覆盖 C# 源码直接声明/调用，反射与动态 P/Invoke 可绕过，且 `SwitchToThisWindow` / `ClipCursor` / `RegisterHotKey` 尚未加入 `Xiansi.Analyzers`（M1 修复轮约束未动 `src/Xiansi.Analyzers/`）。建议 M2 起补全清单并增加构建/CI 二进制导入表扫描。
+5. **分析器与二进制扫描的残余盲区（RT-16 已闭环主缺口，见 ADR-033）**：Roslyn 分析器已补全 `SwitchToThisWindow` / `ClipCursor` / `RegisterHotKey` 以及按序号导入、动态解析（非常量失败即关闭）、`DefinePInvokeMethod`、反射查找 API 等 5 类绕过，并在构建脚本 `scripts/build.ps1` / `scripts/test.ps1` 接入 `Xiansi.BinScan` 扫描四大产物全部随包托管与原生二进制（当前第三方仅 `H.NotifyIcon.dll` 2 条放行，待评审）。残余静态盲区为：`PostMessage(WM_KEYDOWN)` / `SendMessage` 等参数级消息滥用、运行期混淆/解密字符串驱动的动态解析、以及非 C# 源码（需靠二进制扫描与权限隔离兜底）。
 6. **符号链接测试被跳过**：本账户没有创建符号链接的权限。代码对符号链接和 Junction 一视同仁（都是重解析点），伪装探针的单元测试覆盖了这条路径。
 7. **跨卷只做了模拟**：本机没有第二个可用的固定测试卷（G 盘是禁区）。真实 `ERROR_NOT_SAME_DEVICE` 的映射没有实跑。
 8. **读内容的隐私策略、游戏检查、语义审查都是替身（RT-17）**：Z1/Z2 的 `read_text` 目前一律放行（结果带来源标记），**M3 接入云端模型前必须换成真实隐私策略**；游戏检查恒为「没在玩」（M2 接入）；语义审查未配置。
@@ -168,4 +168,4 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 - 构造让 `HashDirectoryManifest` 与实际回收内容不一致的文件夹（枚举中途增删）。
 - 伪造或重放审批帧、在握手前后塞数据、并发大量连接耗尽实例。
 - 让卡片在 `Executing` 状态时强杀，检查对账是否在所有分支都正确（已有 19 个点，可以再找）。
-- 绕过分析器：反射调用、`delegate*` 函数指针、`NativeLibrary.GetExport`、`[UnmanagedCallersOnly]`、动态生成程序集——分析器只做静态检查，**这些写法目前拦不住**。
+- 绕过分析器与二进制扫描的残余盲区：以 `PostMessage(WM_KEYDOWN)` / `SendMessage` 模拟按键、运行期解密字符串再调反射或原生动态加载、向第三方依赖引入新的禁用原生导出。

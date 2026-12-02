@@ -45,7 +45,11 @@ namespace Xiansi.Analyzers
             "SwitchDesktop", "SetThreadDesktop", "SetForegroundWindow", "LockSetForegroundWindow", "AllowSetForegroundWindow",
             "BringWindowToTop", "SetActiveWindow", "SetFocus", "AttachThreadInput", "BlockInput",
             "SetWindowsHookEx", "SetWindowsHookExA", "SetWindowsHookExW",
-            "InjectTouchInput", "InjectSyntheticPointerInput", "InitializeTouchInjection", "CreateSyntheticPointerDevice");
+            "InjectTouchInput", "InjectSyntheticPointerInput", "InitializeTouchInjection", "CreateSyntheticPointerDevice",
+            "SwitchToThisWindow", "ClipCursor", "RegisterHotKey");
+
+        private static readonly ImmutableArray<string> ReflectionForbiddenTokens =
+            ForbiddenNatives.Add("SendKeys").ToImmutableArray();
 
         public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics =>
             ImmutableArray.Create(InputInjection, NonLoopback, TcpListen);
@@ -75,7 +79,7 @@ namespace Xiansi.Analyzers
         {
             var m = (IMethodSymbol)c.Symbol;
             var entry = NativeEntryPoint(m);
-            if (entry != null && ForbiddenNatives.Contains(entry))
+            if (entry != null && (ForbiddenNatives.Contains(entry) || IsOrdinalEntryPoint(entry)))
             {
                 c.ReportDiagnostic(Diagnostic.Create(InputInjection, m.Locations.FirstOrDefault(), entry));
             }
@@ -142,7 +146,7 @@ namespace Xiansi.Analyzers
             var type = m.ContainingType?.ToDisplayString() ?? "";
 
             var entry = NativeEntryPoint(m);
-            if (entry != null && ForbiddenNatives.Contains(entry))
+            if (entry != null && (ForbiddenNatives.Contains(entry) || IsOrdinalEntryPoint(entry)))
             {
                 c.ReportDiagnostic(Diagnostic.Create(InputInjection, inv.Syntax.GetLocation(), entry));
             }
@@ -150,6 +154,43 @@ namespace Xiansi.Analyzers
             if (type == "System.Windows.Forms.SendKeys")
             {
                 c.ReportDiagnostic(Diagnostic.Create(InputInjection, inv.Syntax.GetLocation(), "SendKeys." + m.Name));
+            }
+
+            // RT-16：动态解析（NativeLibrary.GetExport / TryGetExport、任意 GetProcAddress P/Invoke）
+            if (IsDynamicNativeResolve(m, type, entry))
+            {
+                var nameArg = FindArgumentByOrdinal(inv, 1);
+                if (nameArg == null || !TryEvaluateConstantString(nameArg.Value, out var exportName))
+                {
+                    c.ReportDiagnostic(Diagnostic.Create(InputInjection, inv.Syntax.GetLocation(), m.Name + "(非常量函数名)"));
+                }
+                else if (ForbiddenNatives.Contains(exportName) || IsOrdinalEntryPoint(exportName))
+                {
+                    c.ReportDiagnostic(Diagnostic.Create(InputInjection, inv.Syntax.GetLocation(), m.Name + "(" + exportName + ")"));
+                }
+            }
+
+            // RT-16：运行时动态生成 P/Invoke（TypeBuilder / ModuleBuilder 等任意 DefinePInvokeMethod 重载）
+            if (m.Name == "DefinePInvokeMethod")
+            {
+                c.ReportDiagnostic(Diagnostic.Create(InputInjection, inv.Syntax.GetLocation(), type + ".DefinePInvokeMethod"));
+            }
+
+            // RT-16：反射查找禁用类型或方法（仅当常量字符串流进反射查找 API 时才报）
+            if (IsReflectionLookupMethod(m))
+            {
+                foreach (var arg in inv.Arguments)
+                {
+                    if (TryEvaluateConstantString(arg.Value, out var str))
+                    {
+                        var hit = FindForbiddenReflectionToken(str);
+                        if (hit != null)
+                        {
+                            c.ReportDiagnostic(Diagnostic.Create(InputInjection, inv.Syntax.GetLocation(), m.Name + "(" + hit + ")"));
+                            break;
+                        }
+                    }
+                }
             }
 
             // ---------------- XS0002 / XS0003
@@ -299,12 +340,167 @@ namespace Xiansi.Analyzers
 
         private static IOperation Unwrap(IOperation op)
         {
-            while (op is IConversionOperation conv)
+            while (true)
             {
-                op = conv.Operand;
+                if (op is IConversionOperation conv)
+                {
+                    op = conv.Operand;
+                }
+                else if (op is IParenthesizedOperation paren)
+                {
+                    op = paren.Operand;
+                }
+                else
+                {
+                    return op;
+                }
+            }
+        }
+
+        private static bool IsOrdinalEntryPoint(string entry)
+        {
+            return entry.TrimStart().StartsWith("#", StringComparison.Ordinal);
+        }
+
+        private static bool IsDynamicNativeResolve(IMethodSymbol m, string type, string? nativeEntry)
+        {
+            if (type == "System.Runtime.InteropServices.NativeLibrary"
+                && (m.Name == "GetExport" || m.Name == "TryGetExport"))
+            {
+                return true;
             }
 
-            return op;
+            return nativeEntry != null
+                && (string.Equals(nativeEntry, "GetProcAddress", StringComparison.Ordinal)
+                    || string.Equals(m.Name, "GetProcAddress", StringComparison.Ordinal));
+        }
+
+        private static IArgumentOperation? FindArgumentByOrdinal(IInvocationOperation inv, int ordinal)
+        {
+            foreach (var arg in inv.Arguments)
+            {
+                if (arg.Parameter != null && arg.Parameter.Ordinal == ordinal)
+                {
+                    return arg;
+                }
+            }
+
+            return inv.Arguments.Length > ordinal ? inv.Arguments[ordinal] : null;
+        }
+
+        private static bool TryEvaluateConstantString(IOperation op, out string value)
+        {
+            op = Unwrap(op);
+            if (op.ConstantValue.HasValue && op.ConstantValue.Value is string s)
+            {
+                value = s;
+                return true;
+            }
+
+            if (op is IBinaryOperation bin && bin.OperatorKind == BinaryOperatorKind.Add)
+            {
+                if (TryEvaluateConstantString(bin.LeftOperand, out var left)
+                    && TryEvaluateConstantString(bin.RightOperand, out var right))
+                {
+                    value = left + right;
+                    return true;
+                }
+            }
+
+            if (op is IInterpolatedStringOperation interp)
+            {
+                var sb = new System.Text.StringBuilder();
+                foreach (var part in interp.Parts)
+                {
+                    if (part is IInterpolatedStringTextOperation txt
+                        && txt.Text.ConstantValue.HasValue
+                        && txt.Text.ConstantValue.Value is string ts)
+                    {
+                        sb.Append(ts);
+                    }
+                    else if (part is IInterpolationOperation ip
+                        && ip.FormatString == null
+                        && ip.Alignment == null
+                        && TryEvaluateConstantString(ip.Expression, out var es))
+                    {
+                        sb.Append(es);
+                    }
+                    else
+                    {
+                        value = "";
+                        return false;
+                    }
+                }
+
+                value = sb.ToString();
+                return true;
+            }
+
+            value = "";
+            return false;
+        }
+
+        private static bool IsReflectionLookupMethod(IMethodSymbol m)
+        {
+            var type = m.ContainingType?.ToDisplayString() ?? "";
+            switch (m.Name)
+            {
+                case "GetType":
+                    return type == "System.Type"
+                        || type == "System.Reflection.Assembly"
+                        || type == "System.Reflection.Module"
+                        || InheritsFrom(m.ContainingType, "System.Reflection.Assembly")
+                        || InheritsFrom(m.ContainingType, "System.Reflection.Module");
+                case "GetMethod":
+                case "GetMember":
+                case "GetProperty":
+                case "GetField":
+                case "InvokeMember":
+                    return type == "System.Type"
+                        || type == "System.Reflection.TypeInfo"
+                        || type == "System.Reflection.IReflect"
+                        || type == "System.Reflection.TypeExtensions"
+                        || InheritsFrom(m.ContainingType, "System.Type");
+                case "GetRuntimeMethod":
+                case "GetRuntimeProperty":
+                case "GetRuntimeField":
+                    return type == "System.Reflection.RuntimeReflectionExtensions";
+                case "CreateInstance":
+                case "CreateInstanceFrom":
+                    return type == "System.Activator"
+                        || type == "System.AppDomain";
+                default:
+                    return false;
+            }
+        }
+
+        private static bool InheritsFrom(INamedTypeSymbol? type, string fullName)
+        {
+            var cur = type?.BaseType;
+            while (cur != null)
+            {
+                if (cur.ToDisplayString() == fullName)
+                {
+                    return true;
+                }
+
+                cur = cur.BaseType;
+            }
+
+            return false;
+        }
+
+        private static string? FindForbiddenReflectionToken(string text)
+        {
+            foreach (var token in ReflectionForbiddenTokens)
+            {
+                if (text.IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return token;
+                }
+            }
+
+            return null;
         }
 
         internal static bool IsLoopbackAddress(IOperation op)

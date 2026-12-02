@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "description": "闲思构建期二进制扫描放行清单（RT-16 / ADR-033）。严禁对 Xiansi.* 自身程序集加放行；每条第三方命中须写明文件、API、命中方式与具体理由，由总负责评审。",
+  "entries": [
+    {
+      "file": "H.NotifyIcon.dll",
+      "api": "SetForegroundWindow",
+      "kind": "managed_pinvoke",
+      "reason": "第三方托盘库 H.NotifyIcon.Wpf 2.4.1（经 CsWin32 生成在 H.NotifyIcon.dll 中）在弹出托盘右键上下文菜单（TrackPopupMenuEx）前，按 Windows 官方文档规范对自身隐藏通知窗口调用 user32!SetForegroundWindow，否则点击菜单外部时菜单无法自动关闭；闲思自身代码不调用该 API。"
+    },
+    {
+      "file": "H.NotifyIcon.dll",
+      "api": "SetFocus",
+      "kind": "managed_user_string",
+      "reason": "H.NotifyIcon.dll 的 #US 用户字符串堆包含异常提示文案 \"SetFocus failed.\"（来自 TrayIcon.SetFocus / TrayIconMethods.SendSetFocusMessage 调用 Shell32!Shell_NotifyIconW(NIM_SETFOCUS) 失败时的异常消息）；经核查该程序集 ImplMap 中并不存在对 user32!SetFocus 的 P/Invoke，也无 GetProcAddress 动态解析。"
+    }
+  ]
+}
