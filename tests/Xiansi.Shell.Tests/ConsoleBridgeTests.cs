@@ -95,7 +95,7 @@ internal sealed class FakeBridgeBackend : IBridgeBackend
 
 /// <summary>
 /// <see cref="ConsoleBridge"/> 对抗测试：覆盖全部白名单校验、多余字段、类型越界、超大消息、坏 JSON、重复键、错误来源、id 重放、
-/// 批量确认缺少 card_ids、not_available_yet 与零 Key 泄漏，全程脱离 WebView2 运行。
+/// 批量确认缺少 card_ids、审查模型校验与转发、模型地址收紧与零 Key 泄漏，全程脱离 WebView2 运行。
 /// </summary>
 public sealed class ConsoleBridgeAdversarialTests
 {
@@ -132,6 +132,7 @@ public sealed class ConsoleBridgeAdversarialTests
     [InlineData("control.register")]
     [InlineData("keys.export")]
     [InlineData("shell.exec")]
+    [InlineData("models.set_reviewer")]
     [InlineData("")]
     public async Task Non_whitelisted_methods_are_rejected_and_never_forwarded(string badMethod)
     {
@@ -155,10 +156,15 @@ public sealed class ConsoleBridgeAdversarialTests
     }
 
     [Fact]
-    public void Whitelist_has_exact_32_contract_methods()
+    public void Whitelist_has_exact_33_contract_methods()
     {
-        Assert.Equal(32, BridgeValidator.MethodNames.Count);
-        Assert.Equal(19, BridgeValidator.GuardMethods.Count);
+        Assert.Equal(33, BridgeValidator.MethodNames.Count);
+        Assert.Equal(21, BridgeValidator.GuardMethods.Count);
+        Assert.Contains("reviewer.get", BridgeValidator.MethodNames);
+        Assert.Contains("reviewer.set", BridgeValidator.MethodNames);
+        Assert.Contains("reviewer.get", BridgeValidator.GuardMethods);
+        Assert.Contains("reviewer.set", BridgeValidator.GuardMethods);
+        Assert.DoesNotContain("models.set_reviewer", BridgeValidator.MethodNames);
     }
 
     [Theory]
@@ -170,6 +176,9 @@ public sealed class ConsoleBridgeAdversarialTests
     [InlineData("""{"v":1,"kind":"request","id":6,"method":"command.send","params":{"text":"hi","admin":true}}""")]
     [InlineData("""{"v":1,"kind":"request","id":7,"method":"spend.set_limits","params":{"limits":{"daily":{"enabled":true,"limit_cny":8,"x":1},"monthly":{"enabled":true,"limit_cny":60},"hourly":{"enabled":true,"limit_cny":5}}}}""")]
     [InlineData("""{"v":1,"kind":"request","id":8,"method":"models.set","params":{"tier":"main","config":{"protocol":"openai_compatible","base_url":"https://a.invalid","model":"m","key":{"action":"keep","extra":"no"},"price":{"input_per_mtok_cny":1,"output_per_mtok_cny":2},"use_system_proxy":false}}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":9,"method":"reviewer.get","params":{"extra":1}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":10,"method":"reviewer.set","params":{"mode":"set","protocol":"openai_compatible","base_url":"https://a.invalid/v1","model":"m","key_action":"clear","extra_field":"nope"}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":11,"method":"reviewer.set","params":{"mode":"off","protocol":"openai_compatible"}}""")]
     public async Task Extra_fields_in_envelope_or_params_are_rejected(string raw)
     {
         var backend = new FakeBridgeBackend();
@@ -197,6 +206,20 @@ public sealed class ConsoleBridgeAdversarialTests
     [InlineData("""{"v":1,"kind":"request","id":12,"method":"spend.grant_override","params":{"reason":"bad","hours":-1}}""")]
     [InlineData("""{"v":1,"kind":"request","id":13,"method":"models.set","params":{"tier":"main","config":{"protocol":"openai_compatible","base_url":"file:///C:/etc","model":"m","key":{"action":"clear"},"price":{"input_per_mtok_cny":1,"output_per_mtok_cny":2},"use_system_proxy":false}}}""")]
     [InlineData("""{"v":1,"kind":"request","id":14,"method":"models.set","params":{"tier":"main","config":{"protocol":"openai_compatible","base_url":"https://a.invalid","model":"m","key":{"action":"env","env_var":"BAD-NAME!"},"price":{"input_per_mtok_cny":1,"output_per_mtok_cny":2},"use_system_proxy":false}}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":21,"method":"models.set","params":{"tier":"main","config":{"protocol":"openai_compatible","base_url":"http://api.example.com/v1","model":"m","key":{"action":"clear"},"price":{"input_per_mtok_cny":1,"output_per_mtok_cny":2},"use_system_proxy":false}}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":22,"method":"models.set","params":{"tier":"main","config":{"protocol":"openai_compatible","base_url":"http://192.168.1.5:8080/v1","model":"m","key":{"action":"clear"},"price":{"input_per_mtok_cny":1,"output_per_mtok_cny":2},"use_system_proxy":false}}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":23,"method":"models.set","params":{"tier":"main","config":{"protocol":"openai_compatible","base_url":"https://user:pass@api.example.com/v1","model":"m","key":{"action":"clear"},"price":{"input_per_mtok_cny":1,"output_per_mtok_cny":2},"use_system_proxy":false}}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":24,"method":"reviewer.set","params":{"protocol":"openai_compatible","base_url":"http://api.example.com/v1","model":"m","key_action":"clear"}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":25,"method":"reviewer.set","params":{"protocol":"openai_compatible","base_url":"file:///C:/Windows/win.ini","model":"m","key_action":"clear"}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":26,"method":"reviewer.set","params":{"protocol":"openai_compatible","base_url":"ftp://example.com/v1","model":"m","key_action":"clear"}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":27,"method":"reviewer.set","params":{"protocol":"openai_compatible","base_url":"https://api.example.com/v1#frag","model":"m","key_action":"clear"}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":28,"method":"reviewer.set","params":{"protocol":"openai_compatible","base_url":"https://api.example.com/v1","model":"m","key_action":"set"}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":29,"method":"reviewer.set","params":{"protocol":"openai_compatible","base_url":"https://api.example.com/v1","model":"m","key_action":"set","api_key":"k","key_env_var":"ENV_A"}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":30,"method":"reviewer.set","params":{"protocol":"openai_compatible","base_url":"https://api.example.com/v1","model":"m","key_action":"env","key_env_var":"BAD-NAME"}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":31,"method":"reviewer.set","params":{"protocol":"openai_compatible","base_url":"https://api.example.com/v1","model":"m","key_action":"keep","api_key":"k"}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":32,"method":"reviewer.set","params":{"protocol":"openai_compatible","base_url":"https://api.example.com/v1","model":"m","key_action":"clear","timeout_seconds":21}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":33,"method":"reviewer.set","params":{"protocol":"openai_compatible","base_url":"https://api.example.com/v1","model":"m","key_action":"clear","timeout_seconds":0}}""")]
+    [InlineData("""{"v":1,"kind":"request","id":34,"method":"reviewer.set","params":{"protocol":"openai_compatible","base_url":"https://api.example.com/v1","model":"bad\nmodel","key_action":"clear"}}""")]
     [InlineData("""{"v":1,"kind":"request","id":15,"method":"batches.confirm_all","params":{"batch_id":"B-1"}}""")]
     [InlineData("""{"v":1,"kind":"request","id":16,"method":"batches.confirm_all","params":{"batch_id":"B-1","card_ids":[]}}""")]
     [InlineData("""{"v":2,"kind":"request","id":17,"method":"mode.get","params":{}}""")]
@@ -280,16 +303,140 @@ public sealed class ConsoleBridgeAdversarialTests
     }
 
     [Fact]
-    public async Task Not_available_yet_method_returns_explicit_error_and_never_fakes_result()
+    public async Task Reviewer_get_and_set_forward_valid_params_verbatim_to_guard_and_return_result_verbatim()
     {
-        var backend = new FakeBridgeBackend();
+        var guardView = new JsonObject
+        {
+            ["ok"] = true,
+            ["configured"] = true,
+            ["protocol"] = "anthropic",
+            ["base_url"] = "http://127.0.0.1:11434/v1",
+            ["model"] = "claude-haiku",
+            ["input_price_per_million_cny"] = 1.25m,
+            ["output_price_per_million_cny"] = 2.5m,
+            ["timeout_seconds"] = 15,
+            ["use_system_proxy"] = true,
+            ["key_status"] = "stored",
+            ["key_env_var"] = null,
+        };
+        var backend = new FakeBridgeBackend
+        {
+            GuardHandler = (method, _) => method switch
+            {
+                "reviewer.get" or "reviewer.set" => new GuardPipeCallResult(true, (JsonObject)guardView.DeepClone()),
+                "status" => new GuardPipeCallResult(true, new JsonObject
+                {
+                    ["ok"] = true,
+                    ["mode"] = "Sandbox",
+                    ["breaker"] = null,
+                    ["breakers"] = new JsonArray(),
+                    ["reviewer_configured"] = true,
+                }),
+                _ => new GuardPipeCallResult(true, new JsonObject { ["ok"] = true }),
+            },
+        };
+        var events = new List<JsonObject>();
         using var bridge = new ConsoleBridge(backend);
-        var req = """{"v":1,"kind":"request","id":1,"method":"models.set_reviewer","params":{"reviewer":"triage"}}""";
+        bridge.EventEmitted += json => events.Add(JsonNode.Parse(json)!.AsObject());
 
-        var reply = JsonNode.Parse((await bridge.HandleMessageAsync(GoodOrigin, req, TestContext.Current.CancellationToken))!)!.AsObject();
-        Assert.False(reply["ok"]!.GetValue<bool>());
-        Assert.Equal("not_available_yet", reply["error"]!["code"]!.GetValue<string>());
-        Assert.Empty(backend.Calls);
+        // 1) reviewer.get 原样转发与返回
+        var getRaw = await bridge.HandleMessageAsync(GoodOrigin, """{"v":1,"kind":"request","id":1,"method":"reviewer.get","params":{}}""", TestContext.Current.CancellationToken);
+        var getResp = JsonNode.Parse(getRaw!)!.AsObject();
+        Assert.True(getResp["ok"]!.GetValue<bool>());
+        Assert.Equal("http://127.0.0.1:11434/v1", getResp["result"]!["base_url"]!.GetValue<string>());
+        Assert.Equal("stored", getResp["result"]!["key_status"]!.GetValue<string>());
+        Assert.Equal(("guard", "reviewer.get"), (backend.Calls[0].Kind, backend.Calls[0].Method));
+        Assert.Null(backend.Calls[0].Args);
+
+        // 2) reviewer.set（带全量合法字段 + 本机回环 http）原样转发给 Guard 并触发 overview.changed
+        var setParams = new JsonObject
+        {
+            ["mode"] = "set",
+            ["protocol"] = "anthropic",
+            ["base_url"] = "http://127.0.0.1:11434/v1",
+            ["model"] = "claude-haiku",
+            ["key_action"] = "set",
+            ["api_key"] = "sk-fake-reviewer-pass-through",
+            ["input_price_per_million_cny"] = 1.25m,
+            ["output_price_per_million_cny"] = 2.5m,
+            ["timeout_seconds"] = 15,
+            ["use_system_proxy"] = true,
+        };
+        var setReq = new JsonObject
+        {
+            ["v"] = 1,
+            ["kind"] = "request",
+            ["id"] = 2,
+            ["method"] = "reviewer.set",
+            ["params"] = setParams.DeepClone(),
+        }.ToJsonString();
+        var setRaw = await bridge.HandleMessageAsync(GoodOrigin, setReq, TestContext.Current.CancellationToken);
+        var setResp = JsonNode.Parse(setRaw!)!.AsObject();
+        Assert.True(setResp["ok"]!.GetValue<bool>());
+        Assert.Equal(guardView.ToJsonString(), setResp["result"]!.ToJsonString());
+        var forwarded = Assert.Single(backend.Calls, c => c.Kind == "guard" && c.Method == "reviewer.set");
+        Assert.Equal(setParams.ToJsonString(), forwarded.Args!.ToJsonString());
+        Assert.Contains(events, e => e["event"]!.GetValue<string>() == "overview.changed");
+
+        // 3) reviewer.set 支持 localhost / [::1] / https 与 mode=off
+        var id = 3;
+        foreach (var url in new[] { "https://api.example.invalid/v1", "http://localhost:11434/v1", "http://[::1]:11434/v1" })
+        {
+            var r = new JsonObject
+            {
+                ["v"] = 1,
+                ["kind"] = "request",
+                ["id"] = id++,
+                ["method"] = "reviewer.set",
+                ["params"] = new JsonObject
+                {
+                    ["protocol"] = "openai_compatible",
+                    ["base_url"] = url,
+                    ["model"] = "m",
+                    ["key_action"] = "clear",
+                },
+            }.ToJsonString();
+            var resp = JsonNode.Parse((await bridge.HandleMessageAsync(GoodOrigin, r, TestContext.Current.CancellationToken))!)!.AsObject();
+            Assert.True(resp["ok"]!.GetValue<bool>());
+        }
+
+        var offReq = new JsonObject
+        {
+            ["v"] = 1,
+            ["kind"] = "request",
+            ["id"] = id++,
+            ["method"] = "reviewer.set",
+            ["params"] = new JsonObject { ["mode"] = "off" },
+        }.ToJsonString();
+        var offResp = JsonNode.Parse((await bridge.HandleMessageAsync(GoodOrigin, offReq, TestContext.Current.CancellationToken))!)!.AsObject();
+        Assert.True(offResp["ok"]!.GetValue<bool>());
+
+        // 4) models.set 同样允许 https 与本机回环 http（localhost / 127.0.0.1 / [::1]）
+        foreach (var url in new[] { "https://api.example.invalid/v1", "http://127.0.0.1:8080/v1", "http://localhost:8080/v1", "http://[::1]:8080/v1" })
+        {
+            var mReq = new JsonObject
+            {
+                ["v"] = 1,
+                ["kind"] = "request",
+                ["id"] = id++,
+                ["method"] = "models.set",
+                ["params"] = new JsonObject
+                {
+                    ["tier"] = "main",
+                    ["config"] = new JsonObject
+                    {
+                        ["protocol"] = "openai_compatible",
+                        ["base_url"] = url,
+                        ["model"] = "m",
+                        ["key"] = new JsonObject { ["action"] = "clear" },
+                        ["price"] = new JsonObject { ["input_per_mtok_cny"] = 1m, ["output_per_mtok_cny"] = 2m },
+                        ["use_system_proxy"] = false,
+                    },
+                },
+            }.ToJsonString();
+            var mResp = JsonNode.Parse((await bridge.HandleMessageAsync(GoodOrigin, mReq, TestContext.Current.CancellationToken))!)!.AsObject();
+            Assert.True(mResp["ok"]!.GetValue<bool>());
+        }
     }
 
     [Fact]
@@ -348,6 +495,25 @@ public sealed class ConsoleBridgeAdversarialTests
         }.ToJsonString();
         var errReply = (await bridge.HandleMessageAsync(GoodOrigin, badSet, TestContext.Current.CancellationToken))!;
         Assert.DoesNotContain(fakeKey, errReply, StringComparison.Ordinal);
+
+        // 3) reviewer.set 参数校验失败时，错误消息绝不回显假 Key
+        var badReviewerSet = new JsonObject
+        {
+            ["v"] = 1,
+            ["kind"] = "request",
+            ["id"] = 3,
+            ["method"] = "reviewer.set",
+            ["params"] = new JsonObject
+            {
+                ["protocol"] = "openai_compatible",
+                ["base_url"] = "http://remote.example.com/v1",
+                ["model"] = "m",
+                ["key_action"] = "set",
+                ["api_key"] = fakeKey,
+            },
+        }.ToJsonString();
+        var revErrReply = (await bridge.HandleMessageAsync(GoodOrigin, badReviewerSet, TestContext.Current.CancellationToken))!;
+        Assert.DoesNotContain(fakeKey, revErrReply, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -374,7 +540,8 @@ public sealed class ConsoleBridgeAdversarialTests
     {
         var pendingList = new JsonArray();
         var alertsList = new JsonArray();
-        var breaker = false;
+        string? breakerName = null;
+        var breakersList = new JsonArray();
 
         var backend = new FakeBridgeBackend
         {
@@ -384,7 +551,8 @@ public sealed class ConsoleBridgeAdversarialTests
                 {
                     ["ok"] = true,
                     ["mode"] = "Sandbox",
-                    ["breaker"] = breaker,
+                    ["breaker"] = breakerName,
+                    ["breakers"] = breakersList.DeepClone(),
                     ["pre_quarantine"] = false,
                     ["pending_cards"] = pendingList.Count,
                     ["open_alerts"] = alertsList.Count,
@@ -413,10 +581,16 @@ public sealed class ConsoleBridgeAdversarialTests
         await bridge.PollOnceAsync(TestContext.Current.CancellationToken);
         Assert.Empty(events);
 
-        // 新增卡片、新告警、熔断置位
+        // 新增卡片、新告警、熔断置位（按 Guard 新契约使用 reason 字段）
         pendingList.Add(new JsonObject { ["card_id"] = "D-NEW-1", ["kind"] = "delete", ["state"] = "Pending", ["batch_id"] = "B-9" });
         alertsList.Add(new JsonObject { ["id"] = 77L, ["at"] = "2026-12-02T12:00:00Z", ["kind"] = "breaker_tripped", ["message"] = "delete_flood" });
-        breaker = true;
+        breakerName = "delete_flood";
+        breakersList.Add(new JsonObject
+        {
+            ["name"] = "delete_flood",
+            ["tripped_at"] = "2026-12-02T12:00:00.0000000Z",
+            ["reason"] = "bad⟦U+202E⟧tool|unknown_tool",
+        });
 
         await bridge.PollOnceAsync(TestContext.Current.CancellationToken);
 
@@ -429,7 +603,13 @@ public sealed class ConsoleBridgeAdversarialTests
         Assert.Equal(77L, alertEv["data"]!["id"]!.GetValue<long>());
 
         var ovEv = Assert.Single(events, e => e["event"]!.GetValue<string>() == "overview.changed");
-        Assert.Equal(2, ovEv["data"]!["breakers"]!.AsArray().Count);
+        var ovBreakers = ovEv["data"]!["breakers"]!.AsArray();
+        Assert.Single(ovBreakers);
+        var b0 = ovBreakers[0]!.AsObject();
+        Assert.Equal("delete_flood", b0["name"]!.GetValue<string>());
+        Assert.Equal("2026-12-02T12:00:00.0000000Z", b0["tripped_at"]!.GetValue<string>());
+        Assert.Equal("bad⟦U+202E⟧tool|unknown_tool", b0["reason"]!.GetValue<string>());
+        Assert.False(b0.ContainsKey("detail"));
 
         // 宿主事件 notice 与 journal_appended 也能正确推送
         backend.RaiseNotice("安全模式提醒");
@@ -627,6 +807,122 @@ public sealed class ConsoleBridgeRealGuardTests : IDisposable
         Assert.DoesNotContain(_s.Log, l => l.Contains(fakeKey, StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task Real_guard_reviewer_set_get_never_leaks_fake_key_and_overview_exposes_sanitized_breakers()
+    {
+        _s.Start();
+        _s.Send(Wire.Line(Wire.GuardReady, ("guard_pid", _g.Pid), ("approval_pipe", _g.ApprovalPipe), ("token", _g.ApprovalToken)));
+        Assert.True(await _s.WaitAsync(() => _s.Host.View.GuardConnected));
+
+        using var bridge = new ConsoleBridge(new ShellBridgeBackend(_s.Host));
+        long nextId = 1;
+        async Task<JsonObject> CallAsync(string method, JsonObject? p = null)
+        {
+            var req = new JsonObject
+            {
+                ["v"] = 1,
+                ["kind"] = "request",
+                ["id"] = nextId++,
+                ["method"] = method,
+                ["params"] = p ?? new JsonObject(),
+            }.ToJsonString();
+            var raw = await bridge.HandleMessageAsync(GoodOrigin, req, TestContext.Current.CancellationToken);
+            return JsonNode.Parse(raw!)!.AsObject();
+        }
+
+        // 1) 初始 reviewer.get：未配置，无 Key
+        var initial = await CallAsync("reviewer.get");
+        Assert.True(initial["ok"]!.GetValue<bool>());
+        Assert.False(initial["result"]!["configured"]!.GetValue<bool>());
+        Assert.Equal("none", initial["result"]!["key_status"]!.GetValue<string>());
+
+        // 2) 经桥接调 reviewer.set 写入随机生成的假 Key
+        var fakeKey = "sk-reviewer-e2e-canary-" + Guid.NewGuid().ToString("N") + "-" + Guid.NewGuid().ToString("N");
+        var setResp = await CallAsync("reviewer.set", new JsonObject
+        {
+            ["mode"] = "set",
+            ["protocol"] = "openai_compatible",
+            ["base_url"] = "https://reviewer.example.invalid/v1",
+            ["model"] = "reviewer-test-1",
+            ["key_action"] = "set",
+            ["api_key"] = fakeKey,
+            ["input_price_per_million_cny"] = 1.5m,
+            ["output_price_per_million_cny"] = 3.0m,
+            ["timeout_seconds"] = 15,
+            ["use_system_proxy"] = false,
+        });
+        Assert.True(setResp["ok"]!.GetValue<bool>());
+        Assert.DoesNotContain(fakeKey, setResp.ToJsonString(), StringComparison.Ordinal);
+        Assert.True(setResp["result"]!["configured"]!.GetValue<bool>());
+        Assert.Equal("stored", setResp["result"]!["key_status"]!.GetValue<string>());
+
+        // 3) reviewer.get 不带 Key 且字段与写入一致
+        var gotResp = await CallAsync("reviewer.get");
+        Assert.True(gotResp["ok"]!.GetValue<bool>());
+        var gotJson = gotResp.ToJsonString();
+        Assert.DoesNotContain(fakeKey, gotJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("encrypted_api_key", gotJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("api_key", gotJson, StringComparison.OrdinalIgnoreCase);
+        Assert.True(gotResp["result"]!["configured"]!.GetValue<bool>());
+        Assert.Equal("openai_compatible", gotResp["result"]!["protocol"]!.GetValue<string>());
+        Assert.Equal("https://reviewer.example.invalid/v1", gotResp["result"]!["base_url"]!.GetValue<string>());
+        Assert.Equal("reviewer-test-1", gotResp["result"]!["model"]!.GetValue<string>());
+        Assert.Equal("stored", gotResp["result"]!["key_status"]!.GetValue<string>());
+
+        // 4) 在真实 Guard MCP 上触发 repeated_error 熔断（默认阈值 SameErrorPer10Min = 20），验证 overview.get 原样带出 Guard 的 breakers（含 name/tripped_at/reason，无 detail）
+        var missingPath = Path.Combine(_g.Temp.Root, "Desktop", "does_not_exist_trigger.txt");
+        var mcpCalls = Enumerable.Range(0, 20)
+            .Select(_ => ("read_text", new JsonObject { ["path"] = missingPath }))
+            .ToArray();
+        _ = await CallGuardMcpToolsOnSingleSessionAsync(mcpCalls);
+
+        var ov = await CallAsync("overview.get");
+        Assert.True(ov["ok"]!.GetValue<bool>());
+        Assert.True(ov["result"]!["reviewer_configured"]!.GetValue<bool>());
+        var breakers = ov["result"]!["breakers"]!.AsArray().OfType<JsonObject>().ToList();
+        var rep = Assert.Single(breakers, b => b["name"]?.GetValue<string>() == "repeated_error");
+        Assert.False(rep.ContainsKey("detail"));
+        Assert.False(string.IsNullOrWhiteSpace(rep["tripped_at"]?.GetValue<string>()));
+        var reason = rep["reason"]?.GetValue<string>();
+        Assert.False(string.IsNullOrWhiteSpace(reason));
+        Assert.Contains("read_text", reason!, StringComparison.Ordinal);
+
+        // 复位熔断后 overview.get 的 breakers 变为空数组
+        var resetResp = await CallAsync("breakers.reset", new JsonObject { ["name"] = "repeated_error" });
+        Assert.True(resetResp["ok"]!.GetValue<bool>());
+        var ovAfterReset = await CallAsync("overview.get");
+        Assert.True(ovAfterReset["ok"]!.GetValue<bool>());
+        Assert.Empty(ovAfterReset["result"]!["breakers"]!.AsArray());
+
+        // 5) 关停宿主与真实 Guard 进程（保留临时目录以便全盘扫描），递归扫描测试数据目录与日志目录下的全部文件（UTF-8 与 UTF-16LE）以及进程日志，断言 0 处假 Key 明文
+        var scanRoot = _g.Temp.Root;
+        var shellLogs = _s.Log.ToList();
+        _s.Dispose();
+        _g.StopAndWait();
+
+        Assert.DoesNotContain(shellLogs, l => l.Contains(fakeKey, StringComparison.Ordinal));
+        Assert.DoesNotContain(_g.Output, l => l.Contains(fakeKey, StringComparison.Ordinal));
+        var utf8Key = Encoding.UTF8.GetBytes(fakeKey);
+        var utf16Key = Encoding.Unicode.GetBytes(fakeKey);
+        var scannedCount = 0;
+        foreach (var file in Directory.EnumerateFiles(scanRoot, "*", SearchOption.AllDirectories))
+        {
+            scannedCount++;
+            byte[] bytes;
+            using (var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                bytes = new byte[fs.Length];
+                fs.ReadExactly(bytes);
+            }
+
+            Assert.True(bytes.AsSpan().IndexOf(utf8Key) < 0, $"在文件 {file} 中发现了 UTF-8 假 Key 明文");
+            Assert.True(bytes.AsSpan().IndexOf(utf16Key) < 0, $"在文件 {file} 中发现了 UTF-16LE 假 Key 明文");
+        }
+
+        Assert.True(scannedCount > 0, "测试数据目录下应存在至少一个已落盘文件");
+        Assert.True(File.Exists(Path.Combine(scanRoot, "guardcfg", "reviewer.json")), "Guard 应已落盘 reviewer.json");
+    }
+
     private async Task<List<JsonObject>> CallGuardMcpToolsOnSingleSessionAsync(params (string Name, JsonObject Args)[] calls)
     {
         await using var pipe = await PipeServerVerifier.ConnectVerifiedAsync(_g.McpPipe, _g.Pid, TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
@@ -667,8 +963,8 @@ public sealed class ConsoleBridgeRealGuardTests : IDisposable
                     continue;
                 }
 
-                var text = resp["result"]!["content"]![0]!["text"]!.GetValue<string>();
-                results.Add(JsonNode.Parse(text)!.AsObject());
+                var text = resp["result"]?["content"]?[0]?["text"]?.GetValue<string>();
+                results.Add(text != null ? JsonNode.Parse(text)!.AsObject() : resp);
                 break;
             }
         }

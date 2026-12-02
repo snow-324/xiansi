@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -52,7 +53,6 @@ public sealed partial class CoreRequestHandler
                 "spend.revoke_override" => HandleSpendRevokeOverride(),
                 "models.get" => CoreRequestOutcome.Success(BuildModelSettings()),
                 "models.set" => HandleModelsSet(p),
-                "models.set_reviewer" => CoreRequestOutcome.Failure("not_available_yet", "审查模型配置暂未开放，将在下一轮接入 Guard 审批管道"),
                 _ => CoreRequestOutcome.Failure("unknown_method", method),
             };
         }
@@ -475,11 +475,9 @@ public sealed partial class CoreRequestHandler
             return CoreRequestOutcome.Failure("invalid_params", "不支持的 protocol");
         }
 
-        if (!TryGetString(inputObj["base_url"], out var baseUrl)
-            || !Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
-            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        if (!TryGetString(inputObj["base_url"], out var baseUrl) || !IsAllowedModelBaseUrl(baseUrl))
         {
-            return CoreRequestOutcome.Failure("invalid_params", "base_url 必须是合法的 http:// 或 https:// 地址");
+            return CoreRequestOutcome.Failure("invalid_params", "base_url 只允许 https://，或本机回环地址（127.0.0.1、::1、localhost）的 http://");
         }
 
         if (!TryGetString(inputObj["model"], out var modelName) || string.IsNullOrWhiteSpace(modelName))
@@ -649,6 +647,55 @@ public sealed partial class CoreRequestHandler
             },
             ["use_system_proxy"] = ep.UseSystemProxy,
         };
+    }
+
+    /// <summary>
+    /// 校验模型接口 Base URL：只允许 <c>https://</c>，以及本机回环地址（<c>localhost</c>、<c>127.0.0.0/8</c>、<c>[::1]</c>）的 <c>http://</c>；
+    /// 拒绝其他协议、userinfo、fragment、控制字符与空白字符。
+    /// </summary>
+    public static bool IsAllowedModelBaseUrl(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        var trimmed = raw.Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 2048 || trimmed.Any(c => char.IsControl(c) || char.IsWhiteSpace(c)))
+        {
+            return false;
+        }
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(uri.UserInfo)
+            || !string.IsNullOrEmpty(uri.Fragment)
+            || string.IsNullOrEmpty(uri.Host)
+            || uri.HostNameType == UriHostNameType.Unknown)
+        {
+            return false;
+        }
+
+        if (string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+        {
+            var host = uri.DnsSafeHost;
+            if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip);
+        }
+
+        return false;
     }
 
     // ------------------------------------------------------------------ JSON 读取辅助

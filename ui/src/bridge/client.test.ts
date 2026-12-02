@@ -1,6 +1,8 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { BridgeError, WebViewBridge, type WebViewLike } from './client';
-import { CONTRACT_VERSION, METHOD_NAMES } from './contract';
+import { CONTRACT_VERSION, METHOD_COUNT, METHOD_NAMES, METHOD_TABLE_COMPLETE } from './contract';
+import { MockBridge } from './mock';
 
 function fakeWebView() {
   const listeners = new Set<(e: { data: unknown }) => void>();
@@ -58,5 +60,34 @@ describe('WebView2 桥接客户端', () => {
   it('方法表里没有重复，也没有能拿到 Key 的方法', () => {
     expect(new Set(METHOD_NAMES).size).toBe(METHOD_NAMES.length);
     expect(METHOD_NAMES.filter((m) => /key|secret|token/i.test(m))).toEqual([]);
+  });
+});
+
+describe('方法表（M4 收尾「对接契约」第 1 条）', () => {
+  it('一共 33 个方法；没有 models.set_reviewer；审查模型走 reviewer.get / reviewer.set', () => {
+    expect(METHOD_COUNT).toBe(33);
+    expect(METHOD_NAMES).toHaveLength(METHOD_COUNT);
+    expect(METHOD_TABLE_COMPLETE).toBe(true);
+    expect(METHOD_NAMES as readonly string[]).not.toContain('models.set_reviewer');
+    expect(METHOD_NAMES.filter((m) => /set_reviewer/.test(m))).toEqual([]);
+    expect(METHOD_NAMES).toContain('reviewer.get');
+    expect(METHOD_NAMES).toContain('reviewer.set');
+  });
+
+  it('模拟桥接也不认识 models.set_reviewer', async () => {
+    const b = new MockBridge();
+    await expect(b.call('models.set_reviewer' as never, { reviewer: 'triage' } as never)).rejects.toMatchObject({ code: 'unknown_method' });
+  });
+
+  it('README 的方法映射和方法表一致：每个方法都有一行，models.set_reviewer 不再有映射行', () => {
+    const readme = readFileSync(`${process.cwd()}/src/bridge/README.md`, 'utf8');
+    const start = readme.indexOf('## 3. 方法映射');
+    const end = readme.indexOf('### 3.4');
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const rows = [...readme.slice(start, end).matchAll(/^\| `([a-z_]+\.[a-z_]+)` \|/gm)].map((m) => m[1]);
+    for (const m of METHOD_NAMES) expect(rows, m).toContain(m);
+    expect(rows).not.toContain('models.set_reviewer');
+    expect(new Set(rows).size).toBe(METHOD_COUNT);
   });
 });

@@ -2,7 +2,15 @@
 
 给之后实现 Shell 一侧（C#）的人看。类型定义以 [`contract.ts`](./contract.ts) 为准，这里讲传输、校验规则、每个方法映射到哪里，以及 Shell 要补什么。决策见 `docs/adr/ADR-040-控制台桥接层契约.md` 与 `docs/adr/ADR-041-暂停模式照常执行指令与控制台桥接线路.md`。
 
-> **M4 桥接实现状态（2026-12-02）**：Shell（`ConsoleWindow` / `ConsoleBridge` / `BridgeValidator` / `ShellHost`）、Supervisor（`Orchestrator` / `SupervisorState`）与 Core（`CoreHost` / `CoreRequestHandler` / `CoreRuntime`）均已实现。32 个契约方法中 31 个已完整接入并附对抗测试与端到端测试；`models.set_reviewer` 与 Guard `status.breakers` 列表（需改 Guard，等待「审查出锁」合并）暂缓至下一轮，当前 `models.set_reviewer` 返回明确错误码 `not_available_yet`，熔断列表在 `breaker == true` 时按第 3.4 节回退列出两个熔断名。详见 `docs/handoff/M4-桥接.md`。
+> **M4 桥接实现状态（2026-12-02）**：Shell（`ConsoleWindow` / `ConsoleBridge` / `BridgeValidator` / `ShellHost`）、Supervisor（`Orchestrator` / `SupervisorState`）与 Core（`CoreHost` / `CoreRequestHandler` / `CoreRuntime`）均已实现，当时 32 个方法中 31 个已接入，详见 `docs/handoff/M4-桥接.md`。
+>
+> **M4 收尾的契约变化（2026-12-02，简报 `docs/briefs/M4-收尾.md`「对接契约」）**：
+> 1. 删除 `models.set_reviewer`（从大脑三档里挑一档，已作废），新增 `reviewer.get` / `reviewer.set`：审查模型是 Guard 自己的一套**独立**接口配置，Shell 原样转给 Guard 审批管道的同名方法。方法总数 32 → **33**。
+> 2. 熔断列表 `breakers[]` 每项是 `{name, tripped_at, reason}`，字段名用 Guard 的 `reason`（原来的 `detail` 作废），Shell 把 Guard `status.breakers` 原样放进 `overview.get`。
+> 3. 模型接口地址：只允许 `https`；`http` 只允许本机回环 `127.0.0.1`、`[::1]`、`localhost`；其他协议一律拒绝。控制台、Shell、Core（`models.set`）/ Guard（`reviewer.set`）各查一遍。
+> 4. 这两项原来的 `not_available_yet` 全部去掉，熔断列表也不再按名字回退。
+>
+> 实现状态：**界面一侧**（本目录，分支 `agy/m4-finish-ui`）已按上面四条改完，见 `docs/handoff/M4-收尾-界面.md`；**Shell / Core 一侧**由 B 部分并行实现（分支 `agy/m4-finish-host`，见 `docs/handoff/M4-收尾-宿主.md`）。两边合并之前，旧 Shell 会对 `reviewer.get` / `reviewer.set` 回 `unknown_method`（设置页的审查模型一块会原样显示这个错误），熔断原因显示为「Guard 没有给出」。
 
 ## 1. 传输
 
@@ -31,14 +39,16 @@
 
 1. **来源**：只处理 `e.Source` 以控制台虚拟主机开头的消息（建议 `https://console.xiansi.example/`，用 `SetVirtualHostNameToFolderMapping` 映射到 `ui/dist`，`CoreWebView2HostResourceAccessKind.Deny`）。
 2. **导航**：`NavigationStarting` 里拒绝所有不在虚拟主机下的地址；`NewWindowRequested` 一律 `Handled = true` 不开窗。关闭 `AreHostObjectsAllowed`、`AreDefaultContextMenusEnabled`，发布版关闭 `AreDevToolsEnabled`。
-3. **白名单**：`method` 必须在 `METHOD_NAMES` 里（32 个）；`params` 按 `contract.ts` 严格校验类型、必填项、长度和取值范围，**不允许多余字段**。不认识的方法回 `unknown_method`，参数不对回 `invalid_params`。
+3. **白名单**：`method` 必须在 `METHOD_NAMES` 里（33 个）；`params` 按 `contract.ts` 严格校验类型、必填项、长度和取值范围，**不允许多余字段**。不认识的方法回 `unknown_method`，参数不对回 `invalid_params`。
+   - `reviewer.set` 照 `docs/handoff/Guard-审查配置.md`「新接口契约」第 2 节校验（`mode: "off"` 不许带别的字段；`api_key` 只在 `key_action = set` 时出现、`key_env_var` 只在 `key_action = env` 时出现）。
+   - **模型接口地址**（`models.set` 的 `config.base_url`、`reviewer.set` 的 `base_url`）：只允许 `https`；`http` 只允许 `127.0.0.1`、`[::1]`、`localhost`；其他协议一律拒绝。控制台表单已经先查过一遍（`ui/src/validation/baseUrl.ts`），Shell 不能因此省掉自己这一遍。
 4. **原样转发**：标 `[Guard]` 的方法把 `params` 原样交给审批管道的同名方法，Guard 的结果原样放进 `result`；Guard 拒绝时把 Guard 的 `code` 放进 `error.code`。
-5. **不外泄**：任何结果、事件里都不能出现令牌、管道名、Key（包括加密后的密文）。
+5. **不外泄**：任何结果、事件里都不能出现令牌、管道名、Key（包括加密后的密文）。`reviewer.get` / `reviewer.set` 的结果本来就不带 Key，原样转发即可。
 6. **不要在 Shell 里净化或改写卡片文字**：控制台自己会把双向控制符、零宽字符、控制字符显示成标记；Shell 改写反而会让你看到的和 Guard 记录的不一致。
 
 ## 3. 方法映射
 
-### 3.1 直接转发给 Guard 审批管道（`ApprovalPipeClient.CallAsync`）
+### 3.1 直接转发给 Guard 审批管道（`ApprovalPipeClient.CallAsync`，21 个）
 
 | 契约方法 | 审批管道方法 | 备注 |
 |---|---|---|
@@ -61,10 +71,12 @@
 | `integrity.verify` | `integrity.verify` | |
 | `integrity.accept` | `integrity.accept` | |
 | `settings.set_pre_quarantine` | `settings.set_pre_quarantine` | |
+| `reviewer.get` | `reviewer.get` | M4 收尾新增。不带参数（Guard 对任何字段都回 `invalid_args`）。结果见下面 3.5，**没有 Key** |
+| `reviewer.set` | `reviewer.set` | M4 收尾新增。`{mode:"off"}` 关闭（删除整套配置）；否则是一套完整的接口配置加 `key_action` 四选一。Shell 严格校验后原样转发，结果同 `reviewer.get`。失败时 Guard 原配置字节级不变，错误码 `invalid_args`、`key_protect_failed`、`reviewer_not_configurable`、`audit_unavailable`、`internal_error` 原样放进 `error.code` |
 
 审批管道里另有 `rules.create/list/disable`、`maintenance.run`、`status`：控制台 M4 没用到（规则管理在 M8 完整界面），Shell 的白名单**不要**放进这几个。
 
-### 3.2 由 `ShellHost` 实现
+### 3.2 由 `ShellHost` 实现（4 个）
 
 | 契约方法 | 实现 |
 |---|---|
@@ -73,7 +85,7 @@
 | `command.send` | `ShellHost.SendUserCommand(text)`；带 `ticket_id` 时要把票据号随 `user_command` 线路消息一起交给 Core（见 4.2）。结果 `{command_id, accepted}` |
 | `overview.get` | Shell 汇总，见 3.4 |
 
-### 3.3 经 Supervisor 转发给 Core（M4 时 Core 还没有对应的线路消息）
+### 3.3 经 Supervisor 转发给 Core（8 个；M4 桥接已补上 `core_request` / `core_response` 线路消息）
 
 | 契约方法 | Core 一侧 |
 |---|---|
@@ -84,8 +96,9 @@
 | `spend.grant_override` | 新增。`BudgetController.GrantTemporaryOverride(reason, hours → TimeSpan, extra_cny)` |
 | `spend.revoke_override` | 新增。`BudgetController.RevokeTemporaryOverride()` |
 | `models.get` | 新增。读 `LlmRouterConfig`，三档按 `TriageEndpointId / MainEndpointId / DeepEndpointId` 展开成 `tiers`；`key_status` 由 `EncryptedApiKey`（`stored`）/`ApiKeyEnvVar`（`env`）推出。**绝不返回 `EncryptedApiKey`** |
-| `models.set` | 新增。`key.action = set` 时用 `DpapiSecretProtector` 加密后落盘，明文用完即丢、不写日志；`keep` 保留原值；`env` 只存变量名；`clear` 两者都清。`config: null` 清空这一档 |
-| `models.set_reviewer` | 新增。Guard 审查模型用哪一档（`off` = 不配置）。需要和 Guard 的 `LlmSemanticReviewer` 配置打通 |
+| `models.set` | 新增。`key.action = set` 时用 `DpapiSecretProtector` 加密后落盘，明文用完即丢、不写日志；`keep` 保留原值；`env` 只存变量名；`clear` 两者都清。`config: null` 清空这一档。**写入前按模型接口地址规则检查 `base_url`**（M4 收尾），不符合就拒绝，原有配置不变 |
+
+`models.set_reviewer`（「审查模型用大脑的哪一档」）在 M4 收尾**作废**：审查模型改成 Guard 自己的一套独立配置，见 3.1 的 `reviewer.get` / `reviewer.set`。
 
 这些消息要有请求 id 和响应，建议在 `Wire` 里加一对 `core_request {id, method, params}` / `core_response {id, ok, result|error}`，由 Supervisor 透传，Shell 负责超时。
 
@@ -98,13 +111,26 @@
 | `activity_mode` | `core_status` 的 `mode` |
 | `next_alarm` | `core_status` 的 `next_wake`；**理由**目前没有，需要 Core 在 `core_status` 里加 `next_wake_reason` |
 | `permission` | Guard `mode.get` |
-| `breakers` | Guard `status` 只有 `breaker: bool`，没有名字和时间。建议 Guard 的 `status` 补 `breakers: [{name, tripped_at, detail}]`；补之前，`breaker = true` 时 Shell 把两个名字都列出（`tripped_at`、`detail` 为 null），复位两个都安全 |
+| `breakers` | Guard `status.breakers` **原样**放进来，不改名：`[{name, tripped_at, reason}]`，按 `name` 升序，没有熔断时是 `[]`。`reason` 已经过 Guard `DisplaySanitizer.SanitizeReason`（双向控制符、零宽字符、控制字符转义成 `⟦U+XXXX⟧`，换行压成空格），里面可能有大脑给出的工具名；控制台按不可信文字显示（`UntrustedText`）。原来的 `detail` 字段和「按名字回退」都去掉 |
 | `spend` | 同 `spend.get` |
 | `pending.delete`、`pending.escalation` | Guard `status.pending_cards` 只有总数；Shell 用 `cards.list` 按 `kind` 分别数 |
 | `alerts` | Guard `alerts.list` |
 | `connections.guard`、`connections.security_alert` | `ShellView.GuardConnected`、`ShellView.SecurityAlert` |
 | `connections.core` | 安全模式或 Core 不在时为 false |
 | `reviewer_configured`、`pre_quarantine` | Guard `status` |
+
+### 3.5 审查模型（`reviewer.get` / `reviewer.set`）
+
+格式以 `docs/handoff/Guard-审查配置.md`「新接口契约」为准，`contract.ts` 的 `ReviewerConfig`、`ReviewerSetParams` 照抄。
+
+- 结果：`{ok, configured, protocol, base_url, model, input_price_per_million_cny, output_price_per_million_cny, timeout_seconds, use_system_proxy, key_status: "none"|"stored"|"env", key_env_var}`。**永远没有 Key**（明文、密文都没有）。`configured = false` 时仍可能带着已保存的非敏感字段（例如 `key_status = env` 但环境变量没设置）。
+- 参数：`{mode:"off"}`，或者 `{mode:"set", protocol, base_url, model, key_action, api_key?, key_env_var?, input_price_per_million_cny, output_price_per_million_cny, timeout_seconds, use_system_proxy}`。控制台总是写明 `mode: "set"` 并带上全部可选字段。
+- 控制台的做法（`ui/src/pages/ReviewerSettings.tsx`）：
+  - 和大脑的三档模型分开成单独一块，写明「审查模型独立于大脑的模型，要单独填 Key，这样大脑左右不了审查它的那个模型」；
+  - Key 四选一：设置新 Key、只写环境变量名、保留已存的 Key、清除。Key 是密码框，**永不回显**；点保存的那一刻就从表单里清掉，保存失败也一样；换成别的选项时已经敲进去的 Key 也立即丢掉；
+  - 「关闭审查模型」要再确认一次，然后只发 `{mode:"off"}`；
+  - Base URL 在表单里先按模型接口地址规则查；后端拒绝时，把错误代码和说明原样显示（说明按不可信文字显示）。
+- 它走 Guard，不经过 Core：安全模式（大脑不在）时照样能配置。
 
 ## 4. 事件（Shell 主动推送）
 

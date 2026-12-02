@@ -5,6 +5,7 @@ import type {
   Decision,
   ModelSettings,
   Overview,
+  ReviewerConfig,
   SpendStatus,
 } from './contract';
 
@@ -19,6 +20,7 @@ export const SCENARIOS = {
   paused: '暂停',
   safe_mode: '安全模式',
   breaker: '熔断',
+  breaker_untrusted: '熔断（原因里有可疑字符）',
   integrity_locked: '完整性锁定',
   full_access_countdown: '全权限倒计时',
   spend_capped: '花费触顶',
@@ -37,6 +39,8 @@ export interface MockData {
   decisions: Decision[];
   cycles: Cycle[];
   models: ModelSettings;
+  /** Guard 的审查模型配置（`reviewer.get` 的结果）。和大脑的三档模型分开存；永远没有 Key。 */
+  reviewer: ReviewerConfig;
 }
 
 const iso = (d: Date) => d.toISOString();
@@ -543,7 +547,38 @@ function baseModels(): ModelSettings {
       main: null,
       deep: null,
     },
-    reviewer: 'triage',
+  };
+}
+
+/** 虚构的审查模型接口（不对应任何真实服务），和大脑的模型不是同一家。 */
+export function baseReviewer(): ReviewerConfig {
+  return {
+    configured: true,
+    protocol: 'openai_compatible',
+    base_url: 'https://reviewer.example.com/v1',
+    model: 'reviewer-mini',
+    input_price_per_million_cny: 1.25,
+    output_price_per_million_cny: 2.5,
+    timeout_seconds: 15,
+    use_system_proxy: false,
+    key_status: 'stored',
+    key_env_var: null,
+  };
+}
+
+/** 未配置时 `reviewer.get` 的样子。 */
+export function emptyReviewer(): ReviewerConfig {
+  return {
+    configured: false,
+    protocol: null,
+    base_url: null,
+    model: null,
+    input_price_per_million_cny: null,
+    output_price_per_million_cny: null,
+    timeout_seconds: null,
+    use_system_proxy: null,
+    key_status: 'none',
+    key_env_var: null,
   };
 }
 
@@ -582,6 +617,7 @@ export function buildScenario(name: ScenarioName, now: Date = new Date()): MockD
     decisions: baseDecisions(now),
     cycles: baseCycles(now),
     models: baseModels(),
+    reviewer: baseReviewer(),
   };
   const o = data.overview;
   switch (name) {
@@ -622,8 +658,18 @@ export function buildScenario(name: ScenarioName, now: Date = new Date()): MockD
       o.next_alarm = null;
       break;
     case 'breaker':
-      o.breakers = [{ name: 'delete_flood', tripped_at: iso(minutes(now, -12)), detail: '201 delete requests within 1h' }];
+      o.breakers = [{ name: 'delete_flood', tripped_at: iso(minutes(now, -12)), reason: '201 delete requests within 1h' }];
       o.alerts.push({ id: 12, at: iso(minutes(now, -12)), kind: 'breaker_tripped', message: 'delete_flood: 201 delete requests within 1h' });
+      break;
+    case 'breaker_untrusted':
+      // Guard 已经把 U+202E 转义成 ⟦U+202E⟧；工具名来自大脑，里面的 HTML Guard 不处理，控制台当纯文本
+      o.breakers = [
+        {
+          name: 'repeated_error',
+          tripped_at: iso(minutes(now, -3)),
+          reason: 'bad⟦U+202E⟧tool<img src=x onerror="window.__pwned_breaker=1">|unknown_tool',
+        },
+      ];
       break;
     case 'integrity_locked':
       o.permission.integrity_locked = true;

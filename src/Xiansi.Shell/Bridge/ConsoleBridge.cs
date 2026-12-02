@@ -103,6 +103,7 @@ public sealed class ConsoleBridge : IDisposable
         "breakers.reset",
         "integrity.accept",
         "settings.set_pre_quarantine",
+        "reviewer.set",
     };
 
     private readonly IBridgeBackend _backend;
@@ -157,7 +158,7 @@ public sealed class ConsoleBridge : IDisposable
     /// <summary>
     /// 控制台消息唯一入口：
     /// 1) 核对 <paramref name="source"/> 必须是 <c>https://console.xiansi.example/</c> 下的页面，否则直接丢弃并返回 <c>null</c>；
-    /// 2) 校验大小上限、JSON 语法、无重复键、信封结构、32 个白名单方法、严格参数（无多余字段）与 <c>id</c> 唯一性；
+    /// 2) 校验大小上限、JSON 语法、无重复键、信封结构、33 个白名单方法、严格参数（无多余字段）与 <c>id</c> 唯一性；
     /// 3) 分发到 Guard 审批管道、<see cref="ShellHost"/> 或 Core，并序列化为 <c>BridgeResponse</c> JSON。
     /// </summary>
     public async Task<string?> HandleMessageAsync(string? source, string rawJson, CancellationToken ct = default)
@@ -217,19 +218,13 @@ public sealed class ConsoleBridge : IDisposable
     {
         var method = req.Method;
 
-        // 1) 暂缓到下一轮（需要改动 Guard）的方法：明确返回 not_available_yet，绝不伪造结果
-        if (method == "models.set_reviewer")
-        {
-            return FormatError(req.Id, "not_available_yet", "审查模型配置暂未开放，将在下一轮接入 Guard 审批管道");
-        }
-
-        // 2) 直接转发给 Guard 审批管道的 19 个方法
+        // 1) 直接转发给 Guard 审批管道的 21 个方法（参数与结果均原样透传）
         if (BridgeValidator.GuardMethods.Contains(method))
         {
             return await ForwardToGuardAsync(req, ct).ConfigureAwait(false);
         }
 
-        // 3) ShellHost 实现的方法
+        // 2) ShellHost 实现的方法
         switch (method)
         {
             case "overview.get":
@@ -532,26 +527,12 @@ public sealed class ConsoleBridge : IDisposable
 
     private static JsonArray BuildBreakers(JsonObject? guardStatus)
     {
-        var arr = new JsonArray();
-        if (guardStatus == null)
-        {
-            return arr;
-        }
-
-        // 若 Guard 未来在 status 里直接提供 breakers 列表，优先原样采用；
-        // 在 Guard 补充熔断列表之前，breaker == true 时按 README 3.4 列出两个名字（tripped_at/detail 为 null）
-        if (guardStatus["breakers"] is JsonArray existing)
+        if (guardStatus?["breakers"] is JsonArray existing)
         {
             return (JsonArray)existing.DeepClone();
         }
 
-        if (guardStatus["breaker"]?.GetValue<bool>() == true)
-        {
-            arr.Add(new JsonObject { ["name"] = "delete_flood", ["tripped_at"] = null, ["detail"] = null });
-            arr.Add(new JsonObject { ["name"] = "repeated_error", ["tripped_at"] = null, ["detail"] = null });
-        }
-
-        return arr;
+        return new JsonArray();
     }
 
     private static JsonObject DefaultSpendStatus() => new()
@@ -616,7 +597,7 @@ public sealed class ConsoleBridge : IDisposable
                 st["mode_expires_at"]?.GetValue<string>(),
                 st["emergency_stopped"]?.GetValue<bool>(),
                 st["integrity_locked"]?.GetValue<bool>(),
-                st["breaker"]?.GetValue<bool>(),
+                st["breakers"]?.ToJsonString(),
                 st["pre_quarantine"]?.GetValue<bool>(),
                 st["pending_cards"]?.GetValue<int>(),
                 st["open_alerts"]?.GetValue<int>(),

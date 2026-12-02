@@ -348,15 +348,83 @@ public sealed class CoreBridgeTests : IDisposable
         Assert.Equal("env", envRes.Result!["tiers"]!["triage"]!["key_status"]!.GetValue<string>());
         Assert.Equal("CUSTOM_TEST_KEY_VAR", envRes.Result["tiers"]!["triage"]!["key_env_var"]!.GetValue<string>());
 
-        // models.set_reviewer -> not_available_yet
+        // models.set_reviewer 已废除，Core 不再受理
         var revModel = handler.Handle("models.set_reviewer", new JsonObject { ["reviewer"] = "triage" });
         Assert.False(revModel.Ok);
-        Assert.Equal("not_available_yet", revModel.ErrorCode);
+        Assert.Equal("unknown_method", revModel.ErrorCode);
 
         // config: null 清空档位
         var cleared = handler.Handle("models.set", new JsonObject { ["tier"] = "triage", ["config"] = null });
         Assert.True(cleared.Ok);
         Assert.Null(cleared.Result!["tiers"]!["triage"]);
+    }
+
+    [Fact]
+    public void CoreRequestHandler_models_set_enforces_base_url_scheme_and_loopback_rules()
+    {
+        var clock = new ManualTimeProvider(new DateTimeOffset(2026, 12, 2, 12, 0, 0, TimeSpan.Zero));
+        using var db = new CoreDb(Path.Combine(_root, "core_url.db"));
+        var cycles = new CycleStore(db, clock);
+        using var costStore = new SqliteCostStore(db.Connection, db.SyncLock);
+        var budget = new BudgetController(costStore, clock);
+        var cfgStore = LlmConfigStore.ForCoreDataDir(_root);
+        var llm = new LlmRouter(cfgStore, budget);
+        var handler = new CoreRequestHandler(cycles, budget, llm, cfgStore);
+
+        static JsonObject MakeModelSet(string baseUrl) => new()
+        {
+            ["tier"] = "main",
+            ["config"] = new JsonObject
+            {
+                ["protocol"] = "openai_compatible",
+                ["base_url"] = baseUrl,
+                ["model"] = "test-model",
+                ["key"] = new JsonObject { ["action"] = "clear" },
+                ["price"] = new JsonObject { ["input_per_mtok_cny"] = 1m, ["output_per_mtok_cny"] = 2m },
+                ["use_system_proxy"] = false,
+            },
+        };
+
+        // 先写入一条合法 https 配置作为基线
+        var baseline = handler.Handle("models.set", MakeModelSet("https://initial.example.invalid/v1"));
+        Assert.True(baseline.Ok);
+        var baselineDisk = File.ReadAllText(cfgStore.ConfigPath);
+
+        // 非回环 http、file:、ftp:、userinfo、fragment 一律拒绝，且原有配置与落盘文件保持不变
+        var rejectedUrls = new[]
+        {
+            "http://api.example.com/v1",
+            "http://192.168.1.10:8080/v1",
+            "http://0.0.0.0:8080/v1",
+            "file:///C:/Windows/win.ini",
+            "ftp://example.com/v1",
+            "https://user:pass@api.example.invalid/v1",
+            "https://api.example.invalid/v1#frag",
+        };
+        foreach (var badUrl in rejectedUrls)
+        {
+            var res = handler.Handle("models.set", MakeModelSet(badUrl));
+            Assert.False(res.Ok, $"应拒绝非法 base_url: {badUrl}");
+            Assert.Equal("invalid_params", res.ErrorCode);
+            Assert.Equal("https://initial.example.invalid/v1", llm.CurrentConfig.ResolveTier(ModelTier.Main)!.BaseUrl);
+            Assert.Equal(baselineDisk, File.ReadAllText(cfgStore.ConfigPath));
+        }
+
+        // https 与本机回环 http（127.0.0.1 / localhost / [::1]）均应接受
+        var acceptedUrls = new[]
+        {
+            "https://api.example.invalid/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://[::1]:11434/v1",
+        };
+        foreach (var goodUrl in acceptedUrls)
+        {
+            var res = handler.Handle("models.set", MakeModelSet(goodUrl));
+            Assert.True(res.Ok, $"应接受合法 base_url: {goodUrl}");
+            Assert.Equal(goodUrl, llm.CurrentConfig.ResolveTier(ModelTier.Main)!.BaseUrl);
+            Assert.Equal(goodUrl, res.Result!["tiers"]!["main"]!["base_url"]!.GetValue<string>());
+        }
     }
 
     private sealed class FakeOpenAiHandler(string responseBody) : HttpMessageHandler
