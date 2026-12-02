@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -16,7 +17,7 @@ public sealed record BridgeValidationError(long? Id, string Code, string Message
 /// <item>来源必须是 <c>https://console.xiansi.example/</c> 下的页面；</item>
 /// <item>单条消息 UTF-8 字节数不超过 1 MB；</item>
 /// <item>严格 JSON（无注释、无尾逗号、无重复键、深度上限 16）；</item>
-/// <item>方法名严格在 32 个白名单内；</item>
+/// <item>方法名严格在 33 个白名单内；</item>
 /// <item>顶层信封与每个方法的参数都不允许多余字段，严格校验类型、必填项、长度与取值范围。</item>
 /// </list>
 /// </summary>
@@ -70,7 +71,8 @@ public static partial class BridgeValidator
         "spend.revoke_override",
         "models.get",
         "models.set",
-        "models.set_reviewer",
+        "reviewer.get",
+        "reviewer.set",
     };
 
     public static readonly IReadOnlySet<string> GuardMethods = new HashSet<string>(StringComparer.Ordinal)
@@ -94,6 +96,8 @@ public static partial class BridgeValidator
         "integrity.verify",
         "integrity.accept",
         "settings.set_pre_quarantine",
+        "reviewer.get",
+        "reviewer.set",
     };
 
     private static readonly HashSet<string> CardStates = new(StringComparer.Ordinal)
@@ -140,12 +144,18 @@ public static partial class BridgeValidator
         "deep",
     };
 
-    private static readonly HashSet<string> ReviewerSources = new(StringComparer.Ordinal)
+    private static readonly HashSet<string> ReviewerModes = new(StringComparer.Ordinal)
     {
-        "triage",
-        "main",
-        "deep",
+        "set",
         "off",
+    };
+
+    private static readonly HashSet<string> ReviewerKeyActions = new(StringComparer.Ordinal)
+    {
+        "set",
+        "env",
+        "keep",
+        "clear",
     };
 
     private static readonly HashSet<string> ModelProtocols = new(StringComparer.Ordinal)
@@ -325,7 +335,7 @@ public static partial class BridgeValidator
         }
     }
 
-    // ------------------------------------------------------------------ 32 个方法参数严格校验
+    // ------------------------------------------------------------------ 33 个方法参数严格校验
 
     private static string? ValidateParams(string method, JsonElement p) => method switch
     {
@@ -338,7 +348,8 @@ public static partial class BridgeValidator
         or "integrity.accept"
         or "spend.get"
         or "spend.revoke_override"
-        or "models.get" => RequireEmptyObject(p),
+        or "models.get"
+        or "reviewer.get" => RequireEmptyObject(p),
 
         "mode.set" => ValidateModeSet(p),
         "activity.set" => ValidateActivitySet(p),
@@ -361,7 +372,7 @@ public static partial class BridgeValidator
         "spend.set_limits" => ValidateSpendSetLimits(p),
         "spend.grant_override" => ValidateSpendGrantOverride(p),
         "models.set" => ValidateModelsSet(p),
-        "models.set_reviewer" => ValidateModelsSetReviewer(p),
+        "reviewer.set" => ValidateReviewerSet(p),
         _ => "未知方法",
     };
 
@@ -835,10 +846,9 @@ public static partial class BridgeValidator
         }
 
         if (!TryGetNonEmptyString(cfgElem, "base_url", 1, 2048, out var baseUrl)
-            || !Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
-            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            || !IsAllowedModelBaseUrl(baseUrl))
         {
-            return "base_url 必须是合法的 http:// 或 https:// 地址";
+            return "base_url 只允许 https://，或本机回环地址（127.0.0.1、::1、localhost）的 http://";
         }
 
         if (!TryGetNonEmptyString(cfgElem, "model", 1, 256, out _))
@@ -922,19 +932,183 @@ public static partial class BridgeValidator
         return null;
     }
 
-    private static string? ValidateModelsSetReviewer(JsonElement p)
+    private static string? ValidateReviewerSet(JsonElement p)
     {
-        if (CheckAllowedKeys(p, "reviewer") is { } extra)
+        if (CheckAllowedKeys(
+                p,
+                "mode",
+                "protocol",
+                "base_url",
+                "model",
+                "key_action",
+                "api_key",
+                "key_env_var",
+                "input_price_per_million_cny",
+                "output_price_per_million_cny",
+                "timeout_seconds",
+                "use_system_proxy") is { } extra)
         {
             return extra;
         }
 
-        if (!TryGetNonEmptyString(p, "reviewer", 1, 16, out var rev) || !ReviewerSources.Contains(rev))
+        var mode = "set";
+        if (p.TryGetProperty("mode", out var modeElem))
         {
-            return "reviewer 必须是 triage、main、deep 或 off";
+            if (modeElem.ValueKind != JsonValueKind.String
+                || modeElem.GetString() is not { } m
+                || !ReviewerModes.Contains(m))
+            {
+                return "mode 必须是 set 或 off";
+            }
+
+            mode = m;
+        }
+
+        if (mode == "off")
+        {
+            if (CheckAllowedKeys(p, "mode") is { } offExtra)
+            {
+                return offExtra;
+            }
+
+            return null;
+        }
+
+        if (!TryGetNonEmptyString(p, "protocol", 1, 32, out var proto) || !ModelProtocols.Contains(proto))
+        {
+            return "protocol 必须是 openai_compatible 或 anthropic";
+        }
+
+        if (!TryGetNonEmptyString(p, "base_url", 1, 2048, out var baseUrl) || !IsAllowedModelBaseUrl(baseUrl))
+        {
+            return "base_url 只允许 https://，或本机回环地址（127.0.0.1、::1、localhost）的 http://";
+        }
+
+        if (!TryGetNonEmptyString(p, "model", 1, 256, out var model) || model.Any(c => c < 0x20 || c == 0x7F))
+        {
+            return "model 必须是 1–256 字符且不含控制字符的非空字符串";
+        }
+
+        if (!TryGetNonEmptyString(p, "key_action", 1, 16, out var keyAction) || !ReviewerKeyActions.Contains(keyAction))
+        {
+            return "key_action 必须是 set、env、keep 或 clear";
+        }
+
+        var hasApiKey = p.TryGetProperty("api_key", out _);
+        var hasEnvVar = p.TryGetProperty("key_env_var", out _);
+        switch (keyAction)
+        {
+            case "set":
+                if (hasEnvVar)
+                {
+                    return "key_action 为 set 时禁止提供 key_env_var";
+                }
+
+                if (!TryGetNonEmptyString(p, "api_key", 1, 4096, out var apiKey) || apiKey.IndexOfAny(['\r', '\n', '\0']) >= 0)
+                {
+                    return "api_key 必须是 1–4096 字符且不含换行或空字符的非空字符串";
+                }
+
+                break;
+
+            case "env":
+                if (hasApiKey)
+                {
+                    return "key_action 为 env 时禁止提供 api_key";
+                }
+
+                if (!TryGetNonEmptyString(p, "key_env_var", 1, 128, out var envVar) || !EnvVarRx.IsMatch(envVar))
+                {
+                    return "key_env_var 必须是合法的环境变量名";
+                }
+
+                break;
+
+            case "keep":
+            case "clear":
+                if (hasApiKey || hasEnvVar)
+                {
+                    return $"key_action 为 {keyAction} 时禁止提供 api_key 或 key_env_var";
+                }
+
+                break;
+        }
+
+        if (p.TryGetProperty("input_price_per_million_cny", out var inPriceElem)
+            && (!TryGetFiniteNumber(inPriceElem, out var inPrice) || inPrice < 0d || inPrice > 100_000d))
+        {
+            return "input_price_per_million_cny 必须是 0–100000 的有限数字";
+        }
+
+        if (p.TryGetProperty("output_price_per_million_cny", out var outPriceElem)
+            && (!TryGetFiniteNumber(outPriceElem, out var outPrice) || outPrice < 0d || outPrice > 100_000d))
+        {
+            return "output_price_per_million_cny 必须是 0–100000 的有限数字";
+        }
+
+        if (p.TryGetProperty("timeout_seconds", out var timeoutElem)
+            && (!TryGetExactInt64(timeoutElem, out var timeout) || timeout < 1 || timeout > 20))
+        {
+            return "timeout_seconds 必须是 1–20 的整数";
+        }
+
+        if (p.TryGetProperty("use_system_proxy", out var proxyElem)
+            && proxyElem.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            return "use_system_proxy 必须是布尔值";
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// 校验模型接口 Base URL（适用于 <c>models.set</c> 与 <c>reviewer.set</c>）：
+    /// 只允许 <c>https://</c>，以及本机回环地址（<c>localhost</c>、<c>127.0.0.0/8</c>、<c>[::1]</c>）的 <c>http://</c>；
+    /// 拒绝其他协议、userinfo、fragment、控制字符与空白字符。
+    /// </summary>
+    public static bool IsAllowedModelBaseUrl(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        var trimmed = raw.Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 2048 || trimmed.Any(c => char.IsControl(c) || char.IsWhiteSpace(c)))
+        {
+            return false;
+        }
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(uri.UserInfo)
+            || !string.IsNullOrEmpty(uri.Fragment)
+            || string.IsNullOrEmpty(uri.Host)
+            || uri.HostNameType == UriHostNameType.Unknown)
+        {
+            return false;
+        }
+
+        if (string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+        {
+            var host = uri.DnsSafeHost;
+            if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip);
+        }
+
+        return false;
     }
 
     // ------------------------------------------------------------------ 通用字段校验辅助
