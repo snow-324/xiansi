@@ -112,6 +112,12 @@ public interface ISemanticReviewer
     SemanticVerdict Review(SemanticReviewRequest request);
 }
 
+/// <summary>支持按剩余预算截断超时的语义审查扩展接口（避免带票据的二次审查把总耗时拉到 20 秒以上）。</summary>
+public interface IBudgetedSemanticReviewer : ISemanticReviewer
+{
+    SemanticVerdict ReviewWithBudget(SemanticReviewRequest request, TimeSpan maxDuration);
+}
+
 public sealed record SemanticReviewRequest(string Kind, string Path, string? Reason, string? InstructionText);
 
 /// <summary>M1 默认：没配置审查模型。</summary>

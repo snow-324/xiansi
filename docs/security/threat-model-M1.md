@@ -1,8 +1,8 @@
 # 闲思 M1 威胁模型：Guard 服务
 
-- 日期：2026-12-01（按总方案 v0.9.2 修订：越权动作出卡片）；2026-12-02（M1 修复轮按红队报告 `redteam-M1.md` 修订）
+- 日期：2026-12-01（按总方案 v0.9.2 修订：越权动作出卡片）；2026-12-02（M1 修复轮按红队报告 `redteam-M1.md` 修订；同日按 ADR-032 修订：语义审查出锁、原子紧急停止与独立审计锁）
 - 范围：`src/Xiansi.Guard`（Guard 进程）与 `src/Xiansi.Analyzers`。不含大模型、沙箱执行、浏览器、出站代理、Supervisor、Shell（这些在后续阶段）。
-- 相关：ADR-004（Guard 作为 MCP 服务）、ADR-009（M1 的解释与偏离）、ADR-010（管道协议）、ADR-012（M1 修复轮安全收紧与回收站子进程方案）
+- 相关：ADR-004（Guard 作为 MCP 服务）、ADR-009（M1 的解释与偏离）、ADR-010（管道协议）、ADR-012（M1 修复轮安全收紧与回收站子进程方案）、ADR-032（Guard 语义审查出锁、两段式核对与原子紧急停止）
 
 ## 1. 要保护的东西
 
@@ -42,6 +42,7 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 
 ### TB2 审批管道（Shell → Guard）
 - 同 TB1 的对端核验，PID = 登记的 Shell。帧格式严格（见 ADR-010），26 个方法（`Engine/Approvals.cs`）。
+- **紧急停止立即生效（ADR-032）**：`emergency.stop` 校验参数后在获取 `_gate` 之前先以无锁 CAS 原子置位停止标记并递增代号，使 `guard_status`（唯一允许在停止/锁定期间查询状态的只读无参工具）立即可见已停止、后续一切工具调用与全部副作用执行点（两段式删除第二段、越权卡片、自动规则、维护任务、对账、写盘意图）在毫秒级阻断；持久化失败时仍保持停止状态并报错。
 - **Shell 被攻破 = 审批权被攻破**，这是设计上的前提；Shell 的加固在 M2/M4。
 
 ### TB2′ 越权请求卡片（v0.9.2 新增，M1 修复轮收紧）
@@ -57,22 +58,23 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
   - 卡片申请洪水：与删除共用「1 小时 200 张」熔断。
 
 ### TB3 文件系统
-- 执行流水线：严格参数校验 → 路径词法校验 → 逐层探测（任一层是重解析点即拒绝）→ 取最终路径（解决 8.3 短名、大小写）→ 在最终路径上再逐层确认 → 硬链接数 > 1 拒绝 → 分区 → 动作矩阵 → 语义审查（只拦）→ 配额熔断 → 游戏检查 → 意图日志 → **凭已核验句柄执行** → 核验 → 审计。
+- 执行流水线：严格参数校验 → 路径词法校验 → 逐层探测（任一层是重解析点即拒绝）→ 取最终路径（解决 8.3 短名、大小写）→ 在最终路径上再逐层确认 → 硬链接数 > 1 拒绝 → 分区 → 动作矩阵 → 语义审查（只拦，锁外两段式）→ 配额熔断 → 游戏检查 → 意图日志 → **凭已核验句柄执行** → 核验 → 审计。
+- **语义审查出锁与两段式核对（ADR-032）**：`request_delete_file` 第一段持 `_gate` 完成全部硬规则检查、目标及上下级目录并发防重（`review_in_progress`）与路径/分区/指纹/模式/票据快照后释锁；审查段在锁外执行，普通审查与带票据审查共享 ≤ 20 秒总预算；第二段重新持 `_gate` 逐项重算并核对，任何状态或目标变化一律走失败即关闭路径（硬规则直接拒绝或降级为 `changed_during_review` 待确认卡片，只严不松）。
 - 所有改动都基于「已核验句柄」：打开时不跟随链接（`FILE_FLAG_OPEN_REPARSE_POINT`），打开后比对最终路径、文件 ID、硬链接数；新建后立即核验落点，不对就删掉刚建的项；移动前以不共享删除的句柄钉住目的父目录并经 `NtSetInformationFile(FileRenameInformation)` 做相对改名，改名后核验落点，不对就改回并告警（RT-10）。
 - Guard 移动或改名后的文件/目录会写入 `guard_moves` 表，防止同区改名洗白绕过删除票据或自动规则（RT-09）；带扩展名的票据不匹配文件夹。
 - 核对指纹时持有不共享写/删的句柄；持有目录里文件的句柄期间，NTFS 不允许改名该目录（已实测）。
 
 ### TB4 Guard 自身数据
-- `guard.db`：WAL + `synchronous=FULL` + `locking_mode=EXCLUSIVE`（Guard 运行时别的进程写不进去，已实测）。
-- 配置文件：启动时 SHA-256 与库里登记的比对；支持外部传入 `ExpectedConfigHash`（供 M2 Supervisor 消除首次启动 TOFU）；未传时首次启动登记（TOFU）。
-- 审计：哈希链 + 锚点文件（最后一条的序号和哈希），发现改行、删尾、删锚点；重锚定 `audit_rebase_seq` 必须指向 `kind=integrity_accepted` 且 `actor=shell` 的合法记录（RT-12a）。
-- 任一不符 → 回到沙箱 + 告警 + 锁定（ADR-009 D3）；**完整性锁定时对账跳过一切破坏性恢复动作**，且常规对账仅删除 `~xiansi-<24hex>.tmp` 同目录临时文件（RT-11）。
+- `guard.db`：WAL + `synchronous=FULL` + `locking_mode=EXCLUSIVE`（Guard 运行时别的进程写不进去，已实测）；内部以独立叶锁（`GuardDb._sync` + `GuardTransaction`，严格锁序 `_gate → _sync`）串行化单连接读写与审计哈希链，使控制通道 `RecordChannelEvent` 与快速紧急停止审计无需等待 `_gate`（ADR-032）。
+- 配置文件：启动时 SHA-256 与库里登记的比对；支持外部传入 `ExpectedConfigHash`（供 M2 Supervisor 消除首次启动 TOFU）；未传时首次启动登记（TOFU）；运行期 `integrity.verify` 检出配置或审计异常时立即触发完整性锁定。
+- 审计：哈希链 + 锚点文件（最后一条的序号和哈希），发现改行、删尾、删锚点；重锚定 `audit_rebase_seq` 必须指向 `kind=integrity_accepted` 且 `actor=shell` 的合法记录（RT-12a）；事务回滚时清理未提交锚点，锚点刷新在数据库叶锁内完成，写不进去时维持失败即关闭语义。
+- 任一不符 → 回到沙箱 + 告警 + 锁定（ADR-009 D3）；**完整性锁定或紧急停止时对账跳过一切破坏性恢复动作**，且常规对账仅删除 `~xiansi-<24hex>.tmp` 同目录临时文件（RT-11、ADR-032）。
 
 ### TB5 引导
-- 标准输入第一行给 PID 和令牌；令牌只在内存里（已实测：跑完一次端到端后，数据目录里任何文件都找不到令牌）。
+- 标准输入第一行给 PID 和令牌；令牌只在内存里（已实测：跑完一次端到端后，数据目录里任何文件都找不到令牌）。后续控制行（`ping` / `register` / `unregister`）不等待 `_gate`，在 1 秒内落审计并回复 `ctl_ack`。
 
 ### TB6 回收站（M1 修复轮重写，RT-01～03）
-- 彻底废除 `SHFileOperation`，改由短命子进程（`Xiansi.Guard.exe recycle-helper`，绑定 kill-on-close Job Object、独立 STA 线程、30 秒超时）调用 COM `IFileOperation` + `IFileOperationProgressSink`。
+- 彻底废除 `SHFileOperation`，改由短命子进程（`Xiansi.Guard.exe recycle-helper`，绑定 kill-on-close Job Object、独立 STA 线程、默认 60 秒超时）调用 COM `IFileOperation` + `IFileOperationProgressSink`。
 - **执行前预检**：检查 HKCU 与 HKLM 策略的 `NoRecycleFiles` 与 `RecycleBinSize`（百分比）及该卷 BitBucket 的 `NukeOnDelete` / `MaxCapacity`；缺失 `MaxCapacity` 时按 Windows 默认公式（前 40 GiB 的 10% + 剩余空间的 5%）计算并留 90% 安全余量；非 NTFS/ReFS 且无 BitBucket 配置键时拒绝；校验回收站内路径总长 `< 260`；枚举目录体积时 `IgnoreInaccessible = false`。
 - **硬否决与凭据核验**：`PreDeleteItem` 确认 `dwFlags` 含 `TSF_DELETE_RECYCLE_IF_POSSIBLE (0x80)`，否则返回 `E_ABORT` 否决，拒绝静默永久删除；`PostDeleteItem` 排除 `COPYENGINE_S_USER_IGNORED (0x00270003)` 并检查 `psiNewlyCreated` 非空，解析 `$Recycle.Bin\<SID>\$I*` 文件头核验原路径并记录 `$I`/`$R` 凭据。
 - **失败与对账**：若文件已消失但无有效回收站凭据，卡片转入终态 `DeletedUnverified` 并发高严重度 `recycle_unverified` 告警；启动对账 `Recycle` 意图仅在真实 `$I` 扫描返回 `true` 时标为 `RolledForward`，`false` 或 `null` 均转 `NeedsAttention` / `DeletedUnverified`。
@@ -138,6 +140,10 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 | **篡改 `audit_rebase_seq` 指向普通审计行隐藏断链（RT-12a）** | 重锚定起点必须为 `kind=integrity_accepted` 且 `actor=shell` | `RedTeam.IntegrityTests.RT12a_*`、`M1FixTests.RT12_*` |
 | **越权卡片执行中意外异常卡死在 `Executing`（RT-15）** | 捕获 `IOException` 等意外异常退回 `Pending` 并记审计 | `RedTeam.EscalationCardTests.RT15_*` |
 | **跨卷越权移动出无效卡片（RT-18）** | 出越权卡片前即拒绝跨卷移动 | `M1FixTests.RT18_*` |
+| **慢语义审查拖死紧急停止、控制通道及其他工具（ADR-032）** | 语义审查移至 `_gate` 外且共享 ≤20 秒总预算；`emergency.stop` 先无锁原子置位；`RecordChannelEvent` 走独立 `GuardDb._sync` 叶锁 | `ReviewLockAdversarialTests.Slow_review_*`、`Ticketed_request_total_review_time_*`、`Emergency_stop_and_control_channel_respond_within_1s_*` |
+| **审查窗口 TOCTOU（目标改内容/替换/挪走/硬链接/换目录/Junction/Guard 改名洗白；模式/分区/完整性锁/熔断/票据变更）** | 第二段重新持锁逐项重算并比对第一段快照，任一变化拒绝或降级 `changed_during_review` 卡片（只严不松）；紧急停止使在途审查作废 | `ReviewLockAdversarialTests.Target_*`、`Mode_*`、`Zone_*`、`Integrity_*`、`Breaker_*`、`Ticket_*`、`ReviewLockRedTeamTests.*` |
+| **同一目标或上下级并发删除导致单次票据双花 / 重复执行** | `_reviewsInProgress` 按 `ZoneMap.IsUnder` 双向排斥，并发立即返回 `review_in_progress`；票据计数在入 `Executing` 事务内原子递增 | `ReviewLockAdversarialTests.Concurrent_*`、`ReviewLockRedTeamTests.Parallel_race_*` |
+| **紧急停止持久化失败导致刹车失效 / 并发写审计破坏哈希链** | 持久化失败报错但保留原子停止位；独立数据库叶锁保证哈希链顺序、回滚清理与失败即关闭语义不变 | `ReviewLockAdversarialTests.Emergency_stop_stays_active_*`、`Concurrent_channel_and_engine_audit_*` |
 
 属性测试（FsCheck，每条 1000 例）：含毒段的路径一律拒绝；设备/UNC 前缀一律拒绝；禁区与自身路径不论大小写都是 Z0；任何一层有重解析点必被拒；Z0 永不放行、全权限永不比沙箱宽、自身文件永远拒绝且不出卡片；卡片只有经过确认事件才能被删；非 Shell 永远开不了全权限；语义审查只能拦不能放。
 
@@ -157,7 +163,7 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 9. **全权限模式没有实现**，只有状态机和「一律拒绝」。
 10. **NTFS 大小写规则与 .NET `OrdinalIgnoreCase` 不完全一致**（少数 Unicode 字符）。判区用的是磁盘上的真实路径，风险主要在配置里手写的根路径。
 11. **配置是手写的**：`Xiansi.Guard init-config` 只按参数生成，不会自动解析已知文件夹（桌面可能被 OneDrive 重定向）。默认禁区清单（系统目录、AppData、OneDrive、G 盘、游戏存档、微信目录）需要在安装时生成并由你确认；建议将云盘/虚拟盘归类为「删除也不出卡片」。
-12. **拒绝服务**：Guard 所有调用串行；大文件在无 USN 日志的卷上（如本机 D 盘）做全量 SHA-256 会占用串行门短暂时间；审计表无限增长。
+12. **拒绝服务与长持锁操作**：语义审查已移出 `_gate` 且总预算截断为 20 秒，紧急停止与控制通道不再受审查阻塞（ADR-032）。回收辅助子进程（单次最长 60 秒）、大文件快照拷贝（≤1 GiB）、无 USN 卷大文件全量 SHA-256 及目录清单哈希、启动对账仍在 `_gate` 内，已盘点见 `docs/handoff/Guard-审查出锁.md`；已开始的底层单次操作无法中途强杀，但原子停止标记会立即阻断一切后续新调用。审计表无限增长留待后续归档。
 13. **MXC 令牌里那个未知 capability（RT-13）**：红队已确认为按名字推算的固定 SID，仅对显式写入 ACL 的对象生效，不影响 Guard 管道 ACL；M6 使用 MXC 前按红队报告第 7 节方法核查。
 14. **对端重新登记**：大脑或 Shell 重启后无法重新登记（需要 M2 的 Supervisor 控制通道）；越权读结果长期留库与引导令牌最小长度校验亦留 M2/M3/M4 处理（RT-19）。
 

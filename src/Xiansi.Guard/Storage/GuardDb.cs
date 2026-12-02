@@ -9,11 +9,13 @@ namespace Xiansi.Guard.Storage;
 /// <summary>
 /// guard.db（Guard 独占）。WAL + synchronous=FULL，保证强杀进程后已提交的事务不丢。
 /// 以 locking_mode=EXCLUSIVE 打开：Guard 运行期间其他进程无法写入这个库。
-/// 所有访问都在 Guard 引擎的串行门内进行，因此这里只用一个连接。
+/// 内部使用独立叶锁 <see cref="SyncRoot"/> 串行化单连接读写与审计哈希链（绝不反过来获取引擎 _gate），
+/// 使控制通道事件和快速紧急停止审计无需等待引擎 _gate。
 /// </summary>
 public sealed class GuardDb : IDisposable
 {
     public const int SchemaVersion = 1;
+    private readonly object _sync = new();
     private readonly SqliteConnection _conn;
 
     public GuardDb(string path)
@@ -38,31 +40,44 @@ public sealed class GuardDb : IDisposable
 
     public SqliteConnection Connection => _conn;
 
-    public SqliteTransaction Begin() => _conn.BeginTransaction();
+    internal object SyncRoot => _sync;
+
+    internal Action? OnTransactionRollback { get; set; }
+
+    public GuardTransaction Begin() => new(this);
 
     public void Exec(string sql, SqliteTransaction? tx = null, params (string, object?)[] args)
     {
-        using var cmd = Cmd(sql, tx, args);
-        cmd.ExecuteNonQuery();
+        lock (_sync)
+        {
+            using var cmd = Cmd(sql, tx, args);
+            cmd.ExecuteNonQuery();
+        }
     }
 
     public object? Scalar(string sql, SqliteTransaction? tx = null, params (string, object?)[] args)
     {
-        using var cmd = Cmd(sql, tx, args);
-        return cmd.ExecuteScalar();
+        lock (_sync)
+        {
+            using var cmd = Cmd(sql, tx, args);
+            return cmd.ExecuteScalar();
+        }
     }
 
     public List<T> Query<T>(string sql, Func<SqliteDataReader, T> map, SqliteTransaction? tx = null, params (string, object?)[] args)
     {
-        using var cmd = Cmd(sql, tx, args);
-        using var r = cmd.ExecuteReader();
-        var list = new List<T>();
-        while (r.Read())
+        lock (_sync)
         {
-            list.Add(map(r));
-        }
+            using var cmd = Cmd(sql, tx, args);
+            using var r = cmd.ExecuteReader();
+            var list = new List<T>();
+            while (r.Read())
+            {
+                list.Add(map(r));
+            }
 
-        return list;
+            return list;
+        }
     }
 
     public SqliteCommand Cmd(string sql, SqliteTransaction? tx, params (string, object?)[] args)
@@ -142,7 +157,13 @@ public sealed class GuardDb : IDisposable
         }
     }
 
-    public void Dispose() => _conn.Dispose();
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            _conn.Dispose();
+        }
+    }
 
     public static string Ts(DateTimeOffset t) => t.UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
 
@@ -150,8 +171,68 @@ public sealed class GuardDb : IDisposable
 }
 
 /// <summary>
+/// 受 <see cref="GuardDb.SyncRoot"/> 保护的事务包装：持有数据库叶锁直到事务提交并刷新锚点（或回滚释放），
+/// 防止并发的通道审计写入穿插进未提交事务或错乱哈希链顺序。
+/// </summary>
+public sealed class GuardTransaction : IDisposable
+{
+    private readonly GuardDb _db;
+    private bool _committed;
+    private bool _disposed;
+
+    internal GuardTransaction(GuardDb db)
+    {
+        _db = db;
+        Monitor.Enter(_db.SyncRoot);
+        try
+        {
+            Inner = _db.Connection.BeginTransaction();
+        }
+        catch
+        {
+            Monitor.Exit(_db.SyncRoot);
+            throw;
+        }
+    }
+
+    public SqliteTransaction Inner { get; }
+
+    public static implicit operator SqliteTransaction(GuardTransaction tx) => tx.Inner;
+
+    public void Commit()
+    {
+        Inner.Commit();
+        _committed = true;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        try
+        {
+            if (!_committed)
+            {
+                _db.OnTransactionRollback?.Invoke();
+            }
+
+            Inner.Dispose();
+        }
+        finally
+        {
+            Monitor.Exit(_db.SyncRoot);
+        }
+    }
+}
+
+/// <summary>
 /// 哈希链审计：hash_i = SHA256(prev_hash | seq | at | kind | actor | payload)。
 /// 另在审计目录里写一个锚点文件（最后一条的序号和哈希），用来发现「截掉尾部」这种不破坏链的篡改。
+/// 全部读写均受 <see cref="GuardDb.SyncRoot"/> 串行保护，独立于引擎 _gate。
 /// </summary>
 public sealed class AuditLog
 {
@@ -167,6 +248,7 @@ public sealed class AuditLog
         _clock = clock;
         Directory.CreateDirectory(auditDir);
         _anchorPath = System.IO.Path.Combine(auditDir, "anchor.json");
+        _db.OnTransactionRollback = ClearPendingAnchor;
     }
 
     public string AnchorPath => _anchorPath;
@@ -174,36 +256,50 @@ public sealed class AuditLog
     public long Append(SqliteTransaction? tx, string kind, string actor, object payload)
     {
         var json = JsonSerializer.Serialize(payload, Json);
-        var last = _db.Query("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1", r => (r.GetInt64(0), r.GetString(1)), tx);
-        var seq = last.Count == 0 ? 1 : last[0].Item1 + 1;
-        var prev = last.Count == 0 ? Genesis : last[0].Item2;
-        var at = GuardDb.Ts(_clock.GetUtcNow());
-        var hash = Hash(prev, seq, at, kind, actor, json);
-        _db.Exec("INSERT INTO audit(seq,at,kind,actor,payload,prev_hash,hash) VALUES($s,$a,$k,$ac,$p,$ph,$h)", tx,
-            ("$s", seq), ("$a", at), ("$k", kind), ("$ac", actor), ("$p", json), ("$ph", prev), ("$h", hash));
-        _pendingAnchor = (seq, hash);
-        if (tx == null)
+        lock (_db.SyncRoot)
         {
-            FlushAnchor();
-        }
+            var last = _db.Query("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1", r => (r.GetInt64(0), r.GetString(1)), tx);
+            var seq = last.Count == 0 ? 1 : last[0].Item1 + 1;
+            var prev = last.Count == 0 ? Genesis : last[0].Item2;
+            var at = GuardDb.Ts(_clock.GetUtcNow());
+            var hash = Hash(prev, seq, at, kind, actor, json);
+            _db.Exec("INSERT INTO audit(seq,at,kind,actor,payload,prev_hash,hash) VALUES($s,$a,$k,$ac,$p,$ph,$h)", tx,
+                ("$s", seq), ("$a", at), ("$k", kind), ("$ac", actor), ("$p", json), ("$ph", prev), ("$h", hash));
+            _pendingAnchor = (seq, hash);
+            if (tx == null)
+            {
+                FlushAnchor();
+            }
 
-        return seq;
+            return seq;
+        }
     }
 
     private (long Seq, string Hash)? _pendingAnchor;
 
+    internal void ClearPendingAnchor()
+    {
+        lock (_db.SyncRoot)
+        {
+            _pendingAnchor = null;
+        }
+    }
+
     /// <summary>事务提交后调用，刷新锚点文件（先写临时文件再原子替换）。</summary>
     public void FlushAnchor()
     {
-        if (_pendingAnchor is not { } a)
+        lock (_db.SyncRoot)
         {
-            return;
-        }
+            if (_pendingAnchor is not { } a)
+            {
+                return;
+            }
 
-        var tmp = _anchorPath + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(new { seq = a.Seq, hash = a.Hash }));
-        File.Move(tmp, _anchorPath, overwrite: true);
-        _pendingAnchor = null;
+            var tmp = _anchorPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(new { seq = a.Seq, hash = a.Hash }));
+            File.Move(tmp, _anchorPath, overwrite: true);
+            _pendingAnchor = null;
+        }
     }
 
     public static string Hash(string prev, long seq, string at, string kind, string actor, string payload)
@@ -223,96 +319,102 @@ public sealed class AuditLog
             return "audit_rebase_invalid";
         }
 
-        var prev = Genesis;
-        long expectSeq = fromSeq;
-        string? err = null;
-        long lastSeq = 0;
-        using (var cmd = _db.Cmd("SELECT seq,at,kind,actor,payload,prev_hash,hash FROM audit WHERE seq >= $f ORDER BY seq", null, ("$f", fromSeq)))
-        using (var r = cmd.ExecuteReader())
+        lock (_db.SyncRoot)
         {
-            while (r.Read())
+            var prev = Genesis;
+            long expectSeq = fromSeq;
+            string? err = null;
+            long lastSeq = 0;
+            using (var cmd = _db.Cmd("SELECT seq,at,kind,actor,payload,prev_hash,hash FROM audit WHERE seq >= $f ORDER BY seq", null, ("$f", fromSeq)))
+            using (var r = cmd.ExecuteReader())
             {
-                var seq = r.GetInt64(0);
-                if (seq != expectSeq)
+                while (r.Read())
                 {
-                    err = $"audit_gap at seq {expectSeq}";
-                    break;
-                }
-
-                if (seq == fromSeq && fromSeq > 1)
-                {
-                    // RT-12a：重新锚定的起点必须是 Shell 显式确认完整性后写入的 integrity_accepted 记录
-                    if (r.GetString(2) != "integrity_accepted" || r.GetString(3) != "shell")
+                    var seq = r.GetInt64(0);
+                    if (seq != expectSeq)
                     {
-                        err = $"audit_rebase_invalid at seq {seq}";
+                        err = $"audit_gap at seq {expectSeq}";
                         break;
                     }
 
-                    prev = r.GetString(5);
-                }
+                    if (seq == fromSeq && fromSeq > 1)
+                    {
+                        // RT-12a：重新锚定的起点必须是 Shell 显式确认完整性后写入的 integrity_accepted 记录
+                        if (r.GetString(2) != "integrity_accepted" || r.GetString(3) != "shell")
+                        {
+                            err = $"audit_rebase_invalid at seq {seq}";
+                            break;
+                        }
 
-                if (r.GetString(5) != prev)
-                {
-                    err = $"audit_prev_mismatch at seq {seq}";
-                    break;
-                }
+                        prev = r.GetString(5);
+                    }
 
-                var h = Hash(prev, seq, r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4));
-                if (h != r.GetString(6))
-                {
-                    err = $"audit_hash_mismatch at seq {seq}";
-                    break;
-                }
+                    if (r.GetString(5) != prev)
+                    {
+                        err = $"audit_prev_mismatch at seq {seq}";
+                        break;
+                    }
 
-                prev = h;
-                lastSeq = seq;
-                expectSeq++;
+                    var h = Hash(prev, seq, r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4));
+                    if (h != r.GetString(6))
+                    {
+                        err = $"audit_hash_mismatch at seq {seq}";
+                        break;
+                    }
+
+                    prev = h;
+                    lastSeq = seq;
+                    expectSeq++;
+                }
             }
-        }
 
-        if (err != null)
-        {
-            return err;
-        }
-
-        if (fromSeq > 1 && lastSeq == 0)
-        {
-            return "audit_rebase_invalid";
-        }
-
-        if (!File.Exists(_anchorPath))
-        {
-            return lastSeq == 0 ? null : "audit_anchor_missing";
-        }
-
-        try
-        {
-            using var doc = JsonDocument.Parse(File.ReadAllText(_anchorPath));
-            var aSeq = doc.RootElement.GetProperty("seq").GetInt64();
-            var aHash = doc.RootElement.GetProperty("hash").GetString();
-            if (aSeq > lastSeq || (lastSeq == 0 && fromSeq > 1))
+            if (err != null)
             {
-                return $"audit_truncated (anchor {aSeq} > db {lastSeq})";
+                return err;
             }
 
-            // 锚点落后于库是允许的（提交后、刷新锚点前崩溃），但锚点那一条必须在链上
-            var onChain = _db.Scalar("SELECT hash FROM audit WHERE seq=$s", null, ("$s", aSeq)) as string;
-            return onChain == aHash ? null : "audit_anchor_mismatch";
-        }
-        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException)
-        {
-            return "audit_anchor_corrupt";
+            if (fromSeq > 1 && lastSeq == 0)
+            {
+                return "audit_rebase_invalid";
+            }
+
+            if (!File.Exists(_anchorPath))
+            {
+                return lastSeq == 0 ? null : "audit_anchor_missing";
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(_anchorPath));
+                var aSeq = doc.RootElement.GetProperty("seq").GetInt64();
+                var aHash = doc.RootElement.GetProperty("hash").GetString();
+                if (aSeq > lastSeq || (lastSeq == 0 && fromSeq > 1))
+                {
+                    return $"audit_truncated (anchor {aSeq} > db {lastSeq})";
+                }
+
+                // 锚点落后于库是允许的（提交后、刷新锚点前崩溃），但锚点那一条必须在链上
+                var onChain = _db.Scalar("SELECT hash FROM audit WHERE seq=$s", null, ("$s", aSeq)) as string;
+                return onChain == aHash ? null : "audit_anchor_mismatch";
+            }
+            catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException)
+            {
+                return "audit_anchor_corrupt";
+            }
         }
     }
 
     /// <summary>崩溃恢复后把锚点追平到库里最后一条（链本身已校验通过时调用）。</summary>
     public void ResyncAnchor()
     {
-        var last = _db.Query("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1", r => (r.GetInt64(0), r.GetString(1)));
-        if (last.Count > 0)
+        lock (_db.SyncRoot)
         {
-            _pendingAnchor = last[0];
-            FlushAnchor();
+            var last = _db.Query("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1", r => (r.GetInt64(0), r.GetString(1)));
+            if (last.Count > 0)
+            {
+                _pendingAnchor = last[0];
+                FlushAnchor();
+            }
         }
     }
 }

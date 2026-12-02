@@ -11,13 +11,26 @@ public sealed partial class GuardEngine
     internal ToolOutcome ToolStatus()
     {
         var m = TickMode();
+        var stopped = m.EmergencyStopped || IsEmergencyStoppedFast();
+        var mode = stopped ? PermissionMode.Sandbox : m.Mode;
+        var expiresAt = stopped ? null : m.ExpiresAt;
+        var breaker = AnyTripped();
+        _lastKnownBreaker = breaker;
+        return BuildStatusOutcome(mode, expiresAt, stopped, m.IntegrityLocked, breaker);
+    }
+
+    private ToolOutcome ToolStatusFastStopped() =>
+        BuildStatusOutcome(PermissionMode.Sandbox, null, emergencyStopped: true, IsIntegrityLockedFast(), _lastKnownBreaker);
+
+    private ToolOutcome BuildStatusOutcome(PermissionMode mode, DateTimeOffset? expiresAt, bool emergencyStopped, bool integrityLocked, string? breaker)
+    {
         var body = new JsonObject
         {
-            ["mode"] = m.Mode.ToString(),
-            ["mode_expires_at"] = m.ExpiresAt?.ToString("O"),
-            ["emergency_stopped"] = m.EmergencyStopped,
-            ["integrity_locked"] = m.IntegrityLocked,
-            ["breaker"] = AnyTripped(),
+            ["mode"] = mode.ToString(),
+            ["mode_expires_at"] = expiresAt?.ToString("O"),
+            ["emergency_stopped"] = emergencyStopped,
+            ["integrity_locked"] = integrityLocked,
+            ["breaker"] = breaker,
             ["reviewer_configured"] = _svc.Reviewer.IsConfigured,
         };
         if (_svc.Reviewer is ISemanticReviewerMetrics rm)
@@ -225,6 +238,7 @@ public sealed partial class GuardEngine
         }
         else
         {
+            ThrowIfEmergencyStopped();
             snap = NewSnapshotPath(rp.LeafName);
             _svc.Fs.CopyTo(h, snap);
             RecordSnapshot(rp.FullPath, snap, "write", h.Facts.Size, zone.Zone);

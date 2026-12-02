@@ -38,7 +38,7 @@ public interface ISemanticReviewerMetrics
 /// <item>审查费用记在 Guard 侧，经 <c>guard_status</c> 只读字段暴露给 Core 账本。</item>
 /// </list>
 /// </summary>
-public sealed partial class LlmSemanticReviewer : ISemanticReviewer, ISemanticReviewerMetrics
+public sealed partial class LlmSemanticReviewer : IBudgetedSemanticReviewer, ISemanticReviewerMetrics
 {
     public const string DefaultConfigFileName = "reviewer.json";
     /// <summary>单次语义审查硬超时上限（秒）：Guard 同步等待审查结果，配置写得再大也按 20 秒截断。</summary>
@@ -114,7 +114,10 @@ public sealed partial class LlmSemanticReviewer : ISemanticReviewer, ISemanticRe
 
     public IReadOnlyList<ReviewerCostEntry> RecentCosts() => [.. _costs];
 
-    public SemanticVerdict Review(SemanticReviewRequest request)
+    public SemanticVerdict Review(SemanticReviewRequest request) =>
+        ReviewWithBudget(request, TimeSpan.FromSeconds(MaxTimeoutSeconds));
+
+    public SemanticVerdict ReviewWithBudget(SemanticReviewRequest request, TimeSpan maxDuration)
     {
         var resolved = ResolveEndpointAndKey();
         if (resolved == null)
@@ -129,9 +132,15 @@ public sealed partial class LlmSemanticReviewer : ISemanticReviewer, ISemanticRe
             return SemanticVerdict.Block;
         }
 
+        if (maxDuration <= TimeSpan.Zero)
+        {
+            RecordMetric(resolved.Value.Endpoint.ModelName, 0, 0, 0m, request.Kind, SemanticVerdict.Unsure);
+            return SemanticVerdict.Unsure;
+        }
+
         try
         {
-            return ReviewCoreAsync(resolved.Value.Endpoint, resolved.Value.ApiKey, request).GetAwaiter().GetResult();
+            return ReviewCoreAsync(resolved.Value.Endpoint, resolved.Value.ApiKey, request, maxDuration).GetAwaiter().GetResult();
         }
         catch
         {
@@ -140,12 +149,18 @@ public sealed partial class LlmSemanticReviewer : ISemanticReviewer, ISemanticRe
         }
     }
 
-    private async Task<SemanticVerdict> ReviewCoreAsync(ModelEndpointConfig ep, string apiKey, SemanticReviewRequest request)
+    private async Task<SemanticVerdict> ReviewCoreAsync(ModelEndpointConfig ep, string apiKey, SemanticReviewRequest request, TimeSpan maxDuration)
     {
-        // 硬截断单次审查超时到 20 秒，避免慢模型长时间拖住 Guard
+        // 硬截断单次审查超时到 20 秒，并受上层请求总预算剩余时间进一步收紧
         var cappedTimeoutSec = Math.Clamp(ep.TimeoutSeconds, 1, MaxTimeoutSeconds);
-        var effectiveEp = ep with { TimeoutSeconds = cappedTimeoutSec, MaxRetries = 0 };
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(cappedTimeoutSec));
+        var effectiveTimeout = TimeSpan.FromSeconds(cappedTimeoutSec);
+        if (maxDuration < effectiveTimeout)
+        {
+            effectiveTimeout = maxDuration;
+        }
+
+        var effectiveEp = ep with { TimeoutSeconds = Math.Max(1, (int)Math.Ceiling(effectiveTimeout.TotalSeconds)), MaxRetries = 0 };
+        using var cts = new CancellationTokenSource(effectiveTimeout);
         using var client = LlmClientFactory.CreateRawClient(effectiveEp, apiKey, _handlerFactory);
 
         // 独立上下文：只传红线系统提示 + 当前待审项，绝不带大脑的对话历史

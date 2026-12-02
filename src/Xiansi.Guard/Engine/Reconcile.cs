@@ -10,7 +10,7 @@ public sealed partial class GuardEngine
     /// <summary>
     /// 启动对账（崩溃安全）：对每条「已开始未完成」的意图，看磁盘上的实际情况，决定回滚还是补完；
     /// 判断不了的告警。保证强杀之后不丢文件，也不残留半完成的状态。
-    /// RT-11：完整性锁定时只判定并告警，不做任何破坏性文件操作（不删临时文件、不覆盖恢复快照）。
+    /// RT-11 + 紧急停止：完整性锁定或处于紧急停止状态时只判定并告警，不做任何破坏性文件操作（不删临时文件、不覆盖恢复快照）。
     /// </summary>
     private void Reconcile(bool integrityLocked)
     {
@@ -18,6 +18,8 @@ public sealed partial class GuardEngine
             r => (Id: r.GetString(0), Kind: Enum.Parse<IntentKind>(r.GetString(1)), Payload: r.GetString(2)));
         foreach (var (id, kind, payloadJson) in open)
         {
+            var emergencyStopped = IsEmergencyStoppedFast();
+            var skipDestructive = integrityLocked || emergencyStopped;
             using var doc = JsonDocument.Parse(payloadJson);
             var p = doc.RootElement;
             string? S(string name) => p.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
@@ -39,9 +41,9 @@ public sealed partial class GuardEngine
             }
 
             ReconcileOutcome outcome;
-            if (integrityLocked)
+            if (skipDestructive)
             {
-                // RT-11：完整性锁定时不做破坏性对账动作，一律告警留给人工核查
+                // RT-11 + 要求 2：完整性锁定或紧急停止时不做破坏性对账动作，一律告警留给人工核查
                 outcome = ReconcileOutcome.NeedsAttention;
             }
             else
@@ -58,7 +60,16 @@ public sealed partial class GuardEngine
                                 // RT-11：只删符合 Guard 命名规则（~xiansi-<24hex>.tmp）且位于目标同目录的临时文件
                                 if (PathSyntax.IsGuardTempPath(temp, target))
                                 {
-                                    DeleteOwnTemp(temp!);
+                                    if (IsEmergencyStoppedFast())
+                                    {
+                                        emergencyStopped = true;
+                                        skipDestructive = true;
+                                        outcome = ReconcileOutcome.NeedsAttention;
+                                    }
+                                    else
+                                    {
+                                        DeleteOwnTemp(temp!);
+                                    }
                                 }
                                 else
                                 {
@@ -77,9 +88,18 @@ public sealed partial class GuardEngine
                         {
                             var snap = S("snapshot");
                             outcome = ReconcilePolicy.Decide(kind, snap != null && _svc.Fs.Exists(snap), false, false, null);
-                            if (outcome == ReconcileOutcome.RolledBack && !RestoreFromSnapshot(target!, fileId, snap!))
+                            if (outcome == ReconcileOutcome.RolledBack)
                             {
-                                outcome = ReconcileOutcome.NeedsAttention;
+                                if (IsEmergencyStoppedFast())
+                                {
+                                    emergencyStopped = true;
+                                    skipDestructive = true;
+                                    outcome = ReconcileOutcome.NeedsAttention;
+                                }
+                                else if (!RestoreFromSnapshot(target!, fileId, snap!))
+                                {
+                                    outcome = ReconcileOutcome.NeedsAttention;
+                                }
                             }
 
                             break;
@@ -99,7 +119,7 @@ public sealed partial class GuardEngine
             }
 
             using var tx = _db.Begin();
-            if (card != null && !integrityLocked)
+            if (card != null && !skipDestructive)
             {
                 var fixedCard = ReconcileCard(card, kind, outcome, target);
                 UpdateCard(tx, fixedCard);
@@ -113,22 +133,24 @@ public sealed partial class GuardEngine
             {
                 var msg = integrityLocked
                     ? $"{kind} {source ?? target}: skipped destructive reconcile while integrity locked"
-                    : $"{kind} {source ?? target}: needs attention";
+                    : emergencyStopped
+                        ? $"{kind} {source ?? target}: skipped destructive reconcile while emergency stopped"
+                        : $"{kind} {source ?? target}: needs attention";
                 AddAlert(tx, "reconcile", msg);
             }
 
-            if (!integrityLocked)
+            if (!skipDestructive)
             {
                 _db.Exec("UPDATE intents SET state='reconciled', outcome=$o, updated_at=$a WHERE id=$i", tx,
                     ("$o", outcome.ToString()), ("$a", GuardDb.Ts(Now)), ("$i", id));
             }
 
-            _audit.Append(tx, "reconciled", "guard", new { intent = id, kind = kind.ToString(), outcome = outcome.ToString(), card_id = cardId, source, target, integrity_locked = integrityLocked });
+            _audit.Append(tx, "reconciled", "guard", new { intent = id, kind = kind.ToString(), outcome = outcome.ToString(), card_id = cardId, source, target, integrity_locked = integrityLocked, emergency_stopped = emergencyStopped });
             tx.Commit();
             _audit.FlushAnchor();
         }
 
-        if (!integrityLocked)
+        if (!integrityLocked && !IsEmergencyStoppedFast())
         {
             // 理论上不会出现：卡片停在 Executing 但没有对应的未完成意图 → 退回待确认
             foreach (var c in LoadCards("state='Executing'"))

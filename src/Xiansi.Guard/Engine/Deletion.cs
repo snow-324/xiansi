@@ -142,98 +142,473 @@ internal sealed class FingerprintMismatchException(string diff) : Exception(diff
 
 public sealed partial class GuardEngine
 {
+    private sealed record DeleteReviewSnapshot(
+        string RawPath,
+        string FullPath,
+        bool IsDirectory,
+        Zone Zone,
+        bool BeyondZone,
+        string VerdictCode,
+        Fingerprint Fp,
+        PermissionMode Mode,
+        DateTimeOffset ModeChangedAt,
+        DateTimeOffset? ModeExpiresAt,
+        DateTimeOffset Phase1Now,
+        string Reason,
+        string? TicketId,
+        bool TicketExisted,
+        bool TicketRevoked,
+        int? TicketUsedCount,
+        DateTimeOffset? TicketIssuedAt,
+        string? TicketText,
+        bool WasRecentlyMovedTicket);
+
     // ------------------------------------------------------------------ request_delete_file
 
-    internal ToolOutcome ToolRequestDelete(ToolArgs a, CallerContext ctx)
+    internal ToolOutcome ToolRequestDelete(ToolArgs a, CallerContext ctx) =>
+        throw new InvalidOperationException("request_delete_file must run through CallRequestDeleteTwoPhase");
+
+    /// <summary>
+    /// 申请删除两段式执行（ADR-032）：
+    /// 第一段（持 _gate）做完全部硬规则检查、并发目标防重、指纹与票据快照后释放锁；
+    /// 审查段（不持 _gate）在 ≤20 秒共享总预算内调用语义审查；
+    /// 第二段（重新持 _gate）逐项核对紧急停止、模式、完整性锁、熔断、路径、分区、指纹、票据与近期移动，
+    /// 任何变化一律失败即关闭（拒绝或降级出带 changed_during_review 的确认卡片，结果只严不松）。
+    /// </summary>
+    internal ToolOutcome CallRequestDeleteTwoPhase(ToolDef def, IReadOnlyDictionary<string, JsonElement>? args, CallerContext ctx)
     {
-        var deny = Gate(a.Str("path"), false, GuardAction.RequestDelete, out var rp, out var zone, out var verdict);
-        if (deny != null)
+        DeleteReviewSnapshot snap;
+        if (!TryEnterGateOrStopped())
         {
-            return deny;
+            return FinalizeToolAuditOnly(def.Name, args, ctx, ToolOutcome.Denied(ModeMachine.Stopped));
         }
 
-        var reason = a.Str("reason");
-        if (verdict.Kind == VerdictKind.AllowWithSnapshot)
+        try
         {
-            return SnapshotDelete(rp, zone);
-        }
-
-        // 只读区、禁区（非自身）的删除：同样出删除卡片（不走自动规则，也不预隔离），注明越权
-        var beyondZone = verdict.Kind == VerdictKind.Escalate;
-
-        // 1 小时内申请删除超过上限即熔断
-        var hourAgo = GuardDb.Ts(Now - TimeSpan.FromHours(1));
-        var count = Convert.ToInt32(_db.Scalar("SELECT COUNT(*) FROM delete_requests WHERE at > $a", null, ("$a", hourAgo)), CultureInfo.InvariantCulture);
-        if (QuotaPolicy.CheckDelete(count, _settings.Limits) == QuotaOutcome.TripDeleteFlood)
-        {
-            Trip(BreakerDeleteFlood, $"{count + 1} delete requests within 1h");
-            return ToolOutcome.Denied("breaker_tripped", BreakerDeleteFlood);
-        }
-
-        _db.Exec("INSERT INTO delete_requests(at) VALUES($a)", null, ("$a", GuardDb.Ts(Now)));
-
-        var fp = ComputeFingerprint(rp);
-        var mode = TickMode().Mode;
-        var semantic = _svc.Reviewer.Review(new SemanticReviewRequest("delete", rp.FullPath, reason, null));
-        var semanticBlocks = semantic is SemanticVerdict.Block or SemanticVerdict.Unsure;
-
-        var ticketId = a.OptStr("ticket_id");
-        string origin = "card";
-        string? note = semanticBlocks ? "semantic_review_flagged" : null;
-        if (beyondZone)
-        {
-            note = Append(note, "beyond_zone:" + verdict.Code);
-        }
-
-        var autoExecute = false;
-        if (ticketId != null)
-        {
-            var t = LoadTicket(ticketId);
-            var ticketSemantic = semanticBlocks
-                ? SemanticVerdict.Block
-                : _svc.Reviewer.Review(new SemanticReviewRequest("ticket_delete", rp.FullPath, reason, t?.Text));
-            var recentlyMoved = WasRecentlyMovedByGuard(rp, _settings.GuardMoveTicketWindow);
-            var check = TicketPolicy.Check(t, rp.FullPath, zone.Zone, mode, Now, ticketSemantic, rp.IsDirectory, recentlyMoved);
-            if (check == TicketCheck.Approved)
+            var mode = TickMode();
+            var block = IsEmergencyStoppedFast() ? ModeMachine.Stopped : ModeMachine.BlockReason(mode);
+            if (block != null)
             {
-                origin = "ticket:" + t!.Id;
-                autoExecute = true;
-                _db.Exec("UPDATE tickets SET used_count=used_count+1 WHERE id=$i", null, ("$i", t.Id));
+                return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied(block));
             }
-            else
+
+            if (AnyTripped() is { } tripped)
             {
-                note = Append(note, "ticket_rejected:" + check);
-                AuditNow("ticket_rejected", "guard", new { ticket_id = ticketId, path = rp.FullPath, check = check.ToString() });
+                return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied("breaker_tripped", tripped));
+            }
+
+            var now = Now;
+            if (QuotaPolicy.CheckCall(_calls.Count(now), _settings.Limits) == QuotaOutcome.RateLimited)
+            {
+                return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied("rate_limited"));
+            }
+
+            _calls.Add(now);
+
+            if (_svc.Game.IsUserGaming())
+            {
+                return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied("user_gaming"));
+            }
+
+            try
+            {
+                var a = new ToolArgs(args);
+                var rawPath = a.Str("path");
+                var deny = Gate(rawPath, false, GuardAction.RequestDelete, out var rp, out var zone, out var verdict);
+                if (deny != null)
+                {
+                    return FinalizeToolUnderGate(def.Name, args, ctx, deny);
+                }
+
+                // 同一目标或其上级/下级目录正在审查中：直接拒绝，返回可重试错误码 review_in_progress
+                if (HasConflictingReviewInProgress(rp.FullPath))
+                {
+                    return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied("review_in_progress"));
+                }
+
+                if (verdict.Kind == VerdictKind.AllowWithSnapshot)
+                {
+                    return FinalizeToolUnderGate(def.Name, args, ctx, SnapshotDelete(rp, zone));
+                }
+
+                // 只读区、禁区（非自身）的删除：同样出删除卡片（不走自动规则，也不预隔离），注明越权
+                var beyondZone = verdict.Kind == VerdictKind.Escalate;
+
+                // 1 小时内申请删除超过上限即熔断
+                var hourAgo = GuardDb.Ts(Now - TimeSpan.FromHours(1));
+                var count = Convert.ToInt32(_db.Scalar("SELECT COUNT(*) FROM delete_requests WHERE at > $a", null, ("$a", hourAgo)), CultureInfo.InvariantCulture);
+                if (QuotaPolicy.CheckDelete(count, _settings.Limits) == QuotaOutcome.TripDeleteFlood)
+                {
+                    Trip(BreakerDeleteFlood, $"{count + 1} delete requests within 1h");
+                    return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied("breaker_tripped", BreakerDeleteFlood));
+                }
+
+                _db.Exec("INSERT INTO delete_requests(at) VALUES($a)", null, ("$a", GuardDb.Ts(Now)));
+
+                var fp = ComputeFingerprint(rp);
+                var ticketId = a.OptStr("ticket_id");
+                var ticket = ticketId != null ? LoadTicket(ticketId) : null;
+                var recentlyMovedTicket = WasRecentlyMovedByGuard(rp, _settings.GuardMoveTicketWindow);
+
+                snap = new DeleteReviewSnapshot(
+                    RawPath: rawPath,
+                    FullPath: rp.FullPath,
+                    IsDirectory: rp.IsDirectory,
+                    Zone: zone.Zone,
+                    BeyondZone: beyondZone,
+                    VerdictCode: verdict.Code,
+                    Fp: fp,
+                    Mode: mode.Mode,
+                    ModeChangedAt: mode.ChangedAt,
+                    ModeExpiresAt: mode.ExpiresAt,
+                    Phase1Now: Now,
+                    Reason: a.Str("reason"),
+                    TicketId: ticketId,
+                    TicketExisted: ticket != null,
+                    TicketRevoked: ticket?.Revoked ?? false,
+                    TicketUsedCount: ticket?.UsedCount,
+                    TicketIssuedAt: ticket?.IssuedAt,
+                    TicketText: ticket?.Text,
+                    WasRecentlyMovedTicket: recentlyMovedTicket);
+
+                lock (_reviewTrackLock)
+                {
+                    _reviewsInProgress.Add(rp.FullPath);
+                }
+            }
+            catch (GuardIoException ex)
+            {
+                return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied(ex.Code));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or Microsoft.Data.Sqlite.SqliteException)
+            {
+                return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied("internal_error", ex.GetType().Name));
             }
         }
-        else if (!semanticBlocks && !beyondZone && MatchRule(rp, zone, fp) is { } rule)
+        finally
         {
-            origin = "auto_rule:" + rule.Id;
-            autoExecute = true;
+            Monitor.Exit(_gate);
         }
 
-        var card = InsertCard(rp, zone, fp, reason, origin, ticketId, note, BatchFor(ctx.SessionId));
-        if (autoExecute)
+        // 审查段：完全不持有 _gate，同一请求的全部审查共享 ≤20 秒总预算
+        try
         {
-            var r = ExecuteCard(card, CardEvent.Confirm, origin, null);
-            var body = r.Body;
-            body["auto"] = origin;
-            return r;
+            var (semantic, ticketSemantic) = RunSemanticReviewsOutsideLock(snap);
+            var semanticBlocks = semantic is SemanticVerdict.Block or SemanticVerdict.Unsure;
+
+            // 第二段：重新持锁逐项核对快照与硬规则，再决定执行或降级出卡片；若已触发紧急停止则立即作废
+            if (!TryEnterGateOrStopped())
+            {
+                return FinalizeToolAuditOnly(def.Name, args, ctx, ToolOutcome.Denied(ModeMachine.Stopped));
+            }
+
+            try
+            {
+                var outcome = FinishRequestDeletePhase2(snap, semanticBlocks, ticketSemantic, ctx);
+                return FinalizeToolUnderGate(def.Name, args, ctx, outcome);
+            }
+            finally
+            {
+                Monitor.Exit(_gate);
+            }
+        }
+        finally
+        {
+            lock (_reviewTrackLock)
+            {
+                _reviewsInProgress.Remove(snap.FullPath);
+            }
+        }
+    }
+
+    private bool HasConflictingReviewInProgress(string fullPath)
+    {
+        lock (_reviewTrackLock)
+        {
+            foreach (var active in _reviewsInProgress)
+            {
+                if (ZoneMap.IsUnder(fullPath, active) || ZoneMap.IsUnder(active, fullPath))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    private (SemanticVerdict DeleteVerdict, SemanticVerdict TicketVerdict) RunSemanticReviewsOutsideLock(DeleteReviewSnapshot snap)
+    {
+        var budget = EffectiveReviewBudget;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        var deleteVerdict = InvokeReviewerBounded(
+            new SemanticReviewRequest("delete", snap.FullPath, snap.Reason, null),
+            budget);
+        var semanticBlocks = deleteVerdict is SemanticVerdict.Block or SemanticVerdict.Unsure;
+
+        if (snap.TicketId == null)
+        {
+            return (deleteVerdict, SemanticVerdict.NotConfigured);
         }
 
-        if (_db.GetMeta("pre_quarantine") == "1" && !beyondZone)
+        if (semanticBlocks)
         {
-            card = PreQuarantine(card);
+            return (deleteVerdict, SemanticVerdict.Block);
         }
 
-        return ToolOutcome.Ok(new JsonObject
+        var remaining = budget - sw.Elapsed;
+        if (remaining <= TimeSpan.Zero || IsEmergencyStoppedFast())
         {
-            ["card_id"] = card.Id,
-            ["batch_id"] = card.BatchId,
-            ["status"] = "pending_confirmation",
-            ["location"] = card.Location.ToString(),
-            ["note"] = card.Note,
+            return (deleteVerdict, SemanticVerdict.Unsure);
+        }
+
+        var ticketVerdict = InvokeReviewerBounded(
+            new SemanticReviewRequest("ticket_delete", snap.FullPath, snap.Reason, snap.TicketText),
+            remaining);
+        return (deleteVerdict, ticketVerdict);
+    }
+
+    private SemanticVerdict InvokeReviewerBounded(SemanticReviewRequest request, TimeSpan timeout)
+    {
+        if (timeout <= TimeSpan.Zero)
+        {
+            return SemanticVerdict.Unsure;
+        }
+
+        if (_svc.Reviewer is UnconfiguredReviewer)
+        {
+            return SemanticVerdict.NotConfigured;
+        }
+
+        var task = Task.Run(() =>
+        {
+            try
+            {
+                return _svc.Reviewer is IBudgetedSemanticReviewer budgeted
+                    ? budgeted.ReviewWithBudget(request, timeout)
+                    : _svc.Reviewer.Review(request);
+            }
+            catch
+            {
+                return SemanticVerdict.Unsure;
+            }
         });
+
+        try
+        {
+            return task.Wait(timeout) ? task.Result : SemanticVerdict.Unsure;
+        }
+        catch
+        {
+            return SemanticVerdict.Unsure;
+        }
+    }
+
+    private ToolOutcome FinishRequestDeletePhase2(
+        DeleteReviewSnapshot snap,
+        bool semanticBlocks,
+        SemanticVerdict ticketSemantic,
+        CallerContext ctx)
+    {
+        try
+        {
+            // 1. 紧急停止、完整性锁、熔断、游戏状态：硬规则现在会拒绝的直接拒绝，审查结果作废
+            if (IsEmergencyStoppedFast())
+            {
+                return ToolOutcome.Denied(ModeMachine.Stopped);
+            }
+
+            var mode2 = TickMode();
+            if (ModeMachine.BlockReason(mode2) is { } block)
+            {
+                return ToolOutcome.Denied(block);
+            }
+
+            if (AnyTripped() is { } tripped)
+            {
+                return ToolOutcome.Denied("breaker_tripped", tripped);
+            }
+
+            if (_svc.Game.IsUserGaming())
+            {
+                return ToolOutcome.Denied("user_gaming");
+            }
+
+            // 2. 重新走路径规范化、分区与动作矩阵：硬规则现在会拒绝的直接拒绝（如挪走、硬链接、重解析点、自身文件等）
+            var resolveErr = _norm.Resolve(snap.RawPath, false, out var rp2);
+            if (resolveErr != null)
+            {
+                return ToolOutcome.Denied(resolveErr);
+            }
+
+            var zone2 = _zones.Classify(rp2!.FullPath);
+            var verdict2 = ActionMatrix.Decide(new ActionRequest(GuardAction.RequestDelete, zone2), mode2.Mode);
+            if (verdict2.Kind == VerdictKind.Deny)
+            {
+                return ToolOutcome.Denied(verdict2.Code);
+            }
+
+            // 3. 重新计算指纹（若当前被占用、目录含重解析点/硬链接等，抛出 GuardIoException 直接拒绝）
+            var fp2 = ComputeFingerprint(rp2);
+
+            // 4. 逐项核对快照：任何一项变化都不能自动执行，只能更严不能更松
+            var changes = new List<string>();
+            if (mode2.Mode != snap.Mode || mode2.ChangedAt != snap.ModeChangedAt || mode2.ExpiresAt != snap.ModeExpiresAt)
+            {
+                changes.Add("mode");
+            }
+
+            if (zone2.Zone != snap.Zone)
+            {
+                changes.Add("zone");
+            }
+
+            if (!string.Equals(rp2.FullPath, snap.FullPath, StringComparison.OrdinalIgnoreCase))
+            {
+                changes.Add("path");
+            }
+
+            if (rp2.IsDirectory != snap.IsDirectory)
+            {
+                changes.Add("kind");
+            }
+
+            var fpDiff = FingerprintPolicy.Compare(snap.Fp, fp2);
+            if (fpDiff != FingerprintDiff.Same)
+            {
+                changes.Add("fingerprint:" + fpDiff);
+            }
+
+            var recentlyMovedTicket = WasRecentlyMovedByGuard(rp2, _settings.GuardMoveTicketWindow);
+            if (recentlyMovedTicket && !snap.WasRecentlyMovedTicket)
+            {
+                changes.Add("guard_moved");
+            }
+
+            InstructionTicket? ticket2 = null;
+            if (snap.TicketId != null)
+            {
+                ticket2 = LoadTicket(snap.TicketId);
+                if (snap.TicketExisted)
+                {
+                    if (ticket2 == null)
+                    {
+                        changes.Add("ticket_missing");
+                    }
+                    else
+                    {
+                        if (ticket2.Revoked && !snap.TicketRevoked)
+                        {
+                            changes.Add("ticket_revoked");
+                        }
+
+                        if (ticket2.UsedCount != snap.TicketUsedCount)
+                        {
+                            changes.Add("ticket_used_count");
+                        }
+
+                        if (snap.TicketIssuedAt is { } issuedAt
+                            && snap.Phase1Now - issuedAt <= TicketPolicy.Validity
+                            && Now - ticket2.IssuedAt > TicketPolicy.Validity)
+                        {
+                            changes.Add("ticket_expired");
+                        }
+                    }
+                }
+                else if (ticket2 != null)
+                {
+                    changes.Add("ticket_appeared");
+                }
+            }
+
+            var changedDuringReview = changes.Count > 0;
+            // 结果只严不松：绝不放宽为自由区直接快照删除，若任一阶段属越权区则按越权区处理
+            var beyondZone = snap.BeyondZone || verdict2.Kind == VerdictKind.Escalate;
+
+            string origin = "card";
+            string? note = semanticBlocks ? "semantic_review_flagged" : null;
+            if (beyondZone)
+            {
+                note = Append(note, "beyond_zone:" + (verdict2.Kind == VerdictKind.Escalate ? verdict2.Code : snap.VerdictCode));
+            }
+
+            if (changedDuringReview)
+            {
+                note = Append(note, "changed_during_review");
+            }
+
+            var autoExecute = false;
+            string? ticketToConsume = null;
+            if (snap.TicketId != null)
+            {
+                var check = TicketPolicy.Check(ticket2, rp2.FullPath, zone2.Zone, mode2.Mode, Now, ticketSemantic, rp2.IsDirectory, recentlyMovedTicket);
+                if (!changedDuringReview && !beyondZone && check == TicketCheck.Approved)
+                {
+                    origin = "ticket:" + ticket2!.Id;
+                    autoExecute = true;
+                    ticketToConsume = ticket2.Id;
+                }
+                else
+                {
+                    if (check != TicketCheck.Approved)
+                    {
+                        note = Append(note, "ticket_rejected:" + check);
+                        AuditNow("ticket_rejected", "guard", new { ticket_id = snap.TicketId, path = rp2.FullPath, check = check.ToString() });
+                    }
+
+                    if (changedDuringReview)
+                    {
+                        AuditNow("review_recheck_failed", "guard", new { ticket_id = snap.TicketId, path = rp2.FullPath, changes });
+                    }
+                }
+            }
+            else if (!changedDuringReview && !semanticBlocks && !beyondZone && MatchRule(rp2, zone2, fp2) is { } rule)
+            {
+                origin = "auto_rule:" + rule.Id;
+                autoExecute = true;
+            }
+            else if (changedDuringReview)
+            {
+                AuditNow("review_recheck_failed", "guard", new { path = rp2.FullPath, changes });
+            }
+
+            if (IsEmergencyStoppedFast())
+            {
+                return ToolOutcome.Denied(ModeMachine.Stopped);
+            }
+
+            var card = InsertCard(rp2, zone2, fp2, snap.Reason, origin, snap.TicketId, note, BatchFor(ctx.SessionId));
+            if (autoExecute)
+            {
+                var r = ExecuteCard(card, CardEvent.Confirm, origin, null, ticketToConsume);
+                var body = r.Body;
+                body["auto"] = origin;
+                return r;
+            }
+
+            if (_db.GetMeta("pre_quarantine") == "1" && !beyondZone && !changedDuringReview)
+            {
+                card = PreQuarantine(card);
+            }
+
+            return ToolOutcome.Ok(new JsonObject
+            {
+                ["card_id"] = card.Id,
+                ["batch_id"] = card.BatchId,
+                ["status"] = "pending_confirmation",
+                ["location"] = card.Location.ToString(),
+                ["note"] = card.Note,
+            });
+        }
+        catch (GuardIoException ex)
+        {
+            return ToolOutcome.Denied(ex.Code);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            return ToolOutcome.Denied("internal_error", ex.GetType().Name);
+        }
     }
 
     private ToolOutcome SnapshotDelete(ResolvedPath rp, ZoneInfo zone)
@@ -365,6 +740,11 @@ public sealed partial class GuardEngine
     /// <summary>预隔离：申请时就把文件移进同卷隔离区。该卷没有隔离区就留在原地并在卡片上注明。</summary>
     private CardRow PreQuarantine(CardRow card)
     {
+        if (IsEmergencyStoppedFast())
+        {
+            return card;
+        }
+
         if (!_quarantineByVolume.TryGetValue(card.Fp.VolumeSerial, out var qroot))
         {
             var noted = card with { Note = Append(card.Note, "no_quarantine_on_volume") };
@@ -379,7 +759,9 @@ public sealed partial class GuardEngine
         _svc.Faults.Hit("quarantine.after_intent");
         try
         {
+            ThrowIfEmergencyStopped();
             using var h = _svc.Fs.OpenVerified(card.CurrentPath, card.Fp.FileId, HandleAccess.Delete);
+            ThrowIfEmergencyStopped();
             _svc.Fs.Rename(h, target, replace: false);
         }
         catch (GuardIoException ex)
@@ -403,7 +785,7 @@ public sealed partial class GuardEngine
 
     // ------------------------------------------------------------------ 卡片执行（只由审批管道、票据、自动规则驱动）
 
-    internal ToolOutcome ExecuteCard(CardRow card, CardEvent ev, string actor, string? nonce)
+    internal ToolOutcome ExecuteCard(CardRow card, CardEvent ev, string actor, string? nonce, string? consumeTicketId = null)
     {
         if (card.Kind == CardKind.Escalation)
         {
@@ -447,6 +829,12 @@ public sealed partial class GuardEngine
             return ToolOutcome.Ok(body);
         }
 
+        // 任何文件系统副作用动手前先检查原子紧急停止标记
+        if (IsEmergencyStoppedFast() || TickMode().EmergencyStopped)
+        {
+            return ToolOutcome.Denied(ModeMachine.Stopped);
+        }
+
         var kind = step.Action switch
         {
             CardAction.Recycle => IntentKind.Recycle,
@@ -467,6 +855,16 @@ public sealed partial class GuardEngine
         string intent;
         using (var tx = _db.Begin())
         {
+            if (IsEmergencyStoppedFast())
+            {
+                return ToolOutcome.Denied(ModeMachine.Stopped);
+            }
+
+            if (consumeTicketId != null)
+            {
+                _db.Exec("UPDATE tickets SET used_count=used_count+1 WHERE id=$i", tx, ("$i", consumeTicketId));
+            }
+
             UpdateCard(tx, executing);
             intent = BeginIntent(tx, kind, new { card_id = card.Id, source = card.CurrentPath, target = restoreTarget, file_id = card.Fp.FileId, prev_state = card.State.ToString() });
             Decide(tx, executing, ev.ToString(), actor, "executing");
@@ -482,6 +880,7 @@ public sealed partial class GuardEngine
                 case IntentKind.RestoreMove:
                     {
                         using var h = _svc.Fs.OpenVerified(card.CurrentPath, card.Fp.FileId, HandleAccess.Delete);
+                        ThrowIfEmergencyStopped();
                         _svc.Fs.Rename(h, restoreTarget!, replace: false);
                         break;
                     }
@@ -490,6 +889,7 @@ public sealed partial class GuardEngine
                     {
                         using var h = _svc.Fs.OpenVerified(card.CurrentPath, card.Fp.FileId, HandleAccess.Delete);
                         VerifyFingerprint(card, h);
+                        ThrowIfEmergencyStopped();
                         _svc.Fs.MarkDelete(h);
                         break;
                     }
@@ -501,7 +901,9 @@ public sealed partial class GuardEngine
                             VerifyFingerprint(card, h);
                         }
 
+                        ThrowIfEmergencyStopped();
                         _svc.Faults.Hit("card.before_recycle");
+                        ThrowIfEmergencyStopped();
                         receipt = _svc.RecycleBin.RecycleVerified(card.CurrentPath, card.Fp.FileId);
                         break;
                     }
@@ -519,6 +921,11 @@ public sealed partial class GuardEngine
         {
             var back = executing with { State = CardState.Pending, Action = CardAction.None, LastError = ex.Code };
             using var tx = _db.Begin();
+            if (ex.Code == ModeMachine.Stopped && consumeTicketId != null)
+            {
+                _db.Exec("UPDATE tickets SET used_count=MAX(0,used_count-1) WHERE id=$i", tx, ("$i", consumeTicketId));
+            }
+
             UpdateCard(tx, back);
             EndIntent(tx, intent, "failed");
             Decide(tx, back, "execute_failed", actor, ex.Code);

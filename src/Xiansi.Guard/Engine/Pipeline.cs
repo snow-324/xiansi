@@ -11,61 +11,156 @@ public sealed partial class GuardEngine
     /// <summary>MCP 通道的唯一入口。审批类能力不在这里：它们只走 <see cref="Approve"/>（审批管道）。</summary>
     public ToolOutcome CallTool(string name, IReadOnlyDictionary<string, JsonElement>? args, CallerContext ctx)
     {
-        lock (_gate)
-        {
-            var outcome = CallToolCore(name, args, ctx);
-            try
-            {
-                AuditNow("tool", "brain:" + ctx.Pid, new
-                {
-                    tool = name,
-                    session = ctx.SessionId,
-                    args = Summarize(args),
-                    ok = !outcome.IsError,
-                    code = outcome.Code,
-                });
-            }
-            catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException)
-            {
-                // 审计写不进去：本次结果作废，按失败返回（失败即关闭）
-                return ToolOutcome.Denied("audit_unavailable");
-            }
-
-            if (outcome.IsError)
-            {
-                NoteError(name, outcome.Code);
-            }
-
-            return outcome;
-        }
-    }
-
-    private ToolOutcome CallToolCore(string name, IReadOnlyDictionary<string, JsonElement>? args, CallerContext ctx)
-    {
         var def = GuardTools.Find(name);
         if (def == null)
         {
-            return ToolOutcome.Denied("unknown_tool");
+            return FinalizeEarlyDenial(name, args, ctx, ToolOutcome.Denied("unknown_tool"));
         }
 
-        // 1. 严格校验参数（不依赖 SDK）
+        // 1. 严格校验参数（无状态，不依赖 SDK，不需持锁）
         if (args != null && JsonSerializer.SerializeToUtf8Bytes(args).Length > ArgSchema.MaxTotalBytes)
         {
-            return ToolOutcome.Denied("invalid_args", "arguments too large");
+            return FinalizeEarlyDenial(name, args, ctx, ToolOutcome.Denied("invalid_args", "arguments too large"));
         }
 
         var err = def.Schema.Validate(args);
         if (err != null)
         {
-            return ToolOutcome.Denied("invalid_args", err);
+            return FinalizeEarlyDenial(name, args, ctx, ToolOutcome.Denied("invalid_args", err));
         }
 
-        // 模式：到期自动回到沙箱；紧急停止、完整性锁定时一律拒绝
+        // 2. guard_status：若原子紧急停止已触发（或在等待 _gate 期间触发），不等待 _gate 直接返回已停止状态
+        if (def.Name == "guard_status")
+        {
+            if (TryEnterGateOrStopped())
+            {
+                try
+                {
+                    var outcome = CallToolCore(def, args, ctx);
+                    return FinalizeToolUnderGate(name, args, ctx, outcome);
+                }
+                finally
+                {
+                    Monitor.Exit(_gate);
+                }
+            }
+
+            var acquired = false;
+            try
+            {
+                Monitor.TryEnter(_gate, 0, ref acquired);
+                var statusOutcome = acquired ? ToolStatus() : ToolStatusFastStopped();
+                return FinalizeToolAuditOnly(name, args, ctx, statusOutcome);
+            }
+            finally
+            {
+                if (acquired)
+                {
+                    Monitor.Exit(_gate);
+                }
+            }
+        }
+
+        // 3. 无锁原子紧急停止快速路径：无需等待 _gate，立即拒绝后续工具调用
+        if (IsEmergencyStoppedFast())
+        {
+            // emergency_stopped 不计入 repeated_error 熔断，经独立审计锁落盘后立即拒绝
+            return FinalizeToolAuditOnly(name, args, ctx, ToolOutcome.Denied(ModeMachine.Stopped));
+        }
+
+        // 4. 申请删除走两段式：第一段持锁检查并快照 → 锁外语义审查 → 第二段重新持锁核对并执行
+        if (def.Name == "request_delete_file")
+        {
+            return CallRequestDeleteTwoPhase(def, args, ctx);
+        }
+
+        // 5. 其他工具：获取 _gate（等待期间若突发紧急停止，≤20ms 立即中止并拒绝）
+        if (!TryEnterGateOrStopped())
+        {
+            return FinalizeToolAuditOnly(name, args, ctx, ToolOutcome.Denied(ModeMachine.Stopped));
+        }
+
+        try
+        {
+            var outcome = CallToolCore(def, args, ctx);
+            return FinalizeToolUnderGate(name, args, ctx, outcome);
+        }
+        finally
+        {
+            Monitor.Exit(_gate);
+        }
+    }
+
+    /// <summary>尝试获取 _gate；正常无争用时立即返回 true；若争用期间触发紧急停止则在 ≤20ms 内返回 false（不持锁）。</summary>
+    private bool TryEnterGateOrStopped()
+    {
+        var acquired = false;
+        while (!IsEmergencyStoppedFast())
+        {
+            Monitor.TryEnter(_gate, 20, ref acquired);
+            if (acquired)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private ToolOutcome FinalizeEarlyDenial(string name, IReadOnlyDictionary<string, JsonElement>? args, CallerContext ctx, ToolOutcome outcome)
+    {
+        if (IsEmergencyStoppedFast())
+        {
+            return FinalizeToolAuditOnly(name, args, ctx, outcome);
+        }
+
+        lock (_gate)
+        {
+            return FinalizeToolUnderGate(name, args, ctx, outcome);
+        }
+    }
+
+    private ToolOutcome FinalizeToolAuditOnly(string name, IReadOnlyDictionary<string, JsonElement>? args, CallerContext ctx, ToolOutcome outcome)
+    {
+        try
+        {
+            AuditNow("tool", "brain:" + ctx.Pid, new
+            {
+                tool = name,
+                session = ctx.SessionId,
+                args = Summarize(args),
+                ok = !outcome.IsError,
+                code = outcome.Code,
+            });
+        }
+        catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            // 审计写不进去：本次结果作废，按失败返回（失败即关闭）
+            return ToolOutcome.Denied("audit_unavailable");
+        }
+
+        return outcome;
+    }
+
+    private ToolOutcome FinalizeToolUnderGate(string name, IReadOnlyDictionary<string, JsonElement>? args, CallerContext ctx, ToolOutcome outcome)
+    {
+        var audited = FinalizeToolAuditOnly(name, args, ctx, outcome);
+        if (audited.IsError)
+        {
+            NoteError(name, audited.Code);
+        }
+
+        return audited;
+    }
+
+    private ToolOutcome CallToolCore(ToolDef def, IReadOnlyDictionary<string, JsonElement>? args, CallerContext ctx)
+    {
+        // 模式：到期自动回到沙箱；紧急停止、完整性锁定时除只读 guard_status 外一律拒绝
         var mode = TickMode();
-        var block = ModeMachine.BlockReason(mode);
+        var block = IsEmergencyStoppedFast() ? ModeMachine.Stopped : ModeMachine.BlockReason(mode);
         if (block != null)
         {
-            return ToolOutcome.Denied(block);
+            return def.Name == "guard_status" ? ToolStatus() : ToolOutcome.Denied(block);
         }
 
         // 6. 配额与熔断（全局部分；删除洪水在 request_delete_file 里单独判定）
@@ -208,13 +303,15 @@ public sealed partial class GuardEngine
         _db.Exec("UPDATE intents SET state=$s, outcome=$o, updated_at=$a WHERE id=$i", tx,
             ("$s", outcome == "done" ? "done" : "aborted"), ("$o", outcome), ("$a", GuardDb.Ts(Now)), ("$i", id));
 
-    /// <summary>单步动作：写意图（单独提交）→ 执行 → 结束意图并审计（一个事务）。</summary>
+    /// <summary>单步动作：写意图（单独提交）→ 执行 → 结束意图并审计（一个事务）。动手前检查紧急停止标记。</summary>
     private void RunWithIntent(IntentKind kind, object payload, string fault, Action act, string auditKind, object auditPayload)
     {
+        ThrowIfEmergencyStopped();
         var id = BeginIntent(null, kind, payload);
         _svc.Faults.Hit(fault + ".after_intent");
         try
         {
+            ThrowIfEmergencyStopped();
             act();
         }
         catch

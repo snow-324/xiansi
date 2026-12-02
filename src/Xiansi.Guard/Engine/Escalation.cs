@@ -224,9 +224,9 @@ public sealed partial class GuardEngine
             InsertCardRow(tx, card);
             _audit.Append(tx, "escalation_requested", "brain:" + ctx.Pid, new { card_id = card.Id, tool = def.Name, code = er.Code, targets = er.Targets.Select(t => t.Path), reason });
             tx.Commit();
+            _audit.FlushAnchor();
         }
 
-        _audit.FlushAnchor();
         return ToolOutcome.Ok(new JsonObject
         {
             ["status"] = "pending_approval",
@@ -364,6 +364,11 @@ public sealed partial class GuardEngine
         }
 
         // 紧急停止、完整性锁定时不执行（卡片保持待批准）
+        if (IsEmergencyStoppedFast())
+        {
+            return ToolOutcome.Denied(ModeMachine.Stopped);
+        }
+
         if (ModeMachine.BlockReason(TickMode()) is { } block)
         {
             return ToolOutcome.Denied(block);
@@ -379,6 +384,11 @@ public sealed partial class GuardEngine
         var executing = card with { State = CardState.Executing, Action = step.Action };
         using (var tx = _db.Begin())
         {
+            if (IsEmergencyStoppedFast())
+            {
+                return ToolOutcome.Denied(ModeMachine.Stopped);
+            }
+
             UpdateCard(tx, executing);
             Decide(tx, executing, ev.ToString(), actor, "executing");
             tx.Commit();
@@ -389,6 +399,7 @@ public sealed partial class GuardEngine
         _approvedTargets = targets.ToDictionary(t => t.Path, StringComparer.OrdinalIgnoreCase);
         try
         {
+            ThrowIfEmergencyStopped();
             // 重新走一遍完整流水线：参数校验 → 规范化与链接检查 → 分区（换成「已获批准」）→ 目标核对 → 执行 → 核验 → 审计
             outcome = def.Schema.Validate(args) is { } err ? ToolOutcome.Denied("invalid_args", err) : def.Handler(this, new ToolArgs(args), ctx);
         }
@@ -428,9 +439,9 @@ public sealed partial class GuardEngine
             Decide(tx, final, "executed", actor, final.State.ToString());
             _audit.Append(tx, "escalation_" + final.State.ToString().ToLowerInvariant(), actor, new { card_id = card.Id, tool = def.Name, code = outcome.Code });
             tx.Commit();
+            _audit.FlushAnchor();
         }
 
-        _audit.FlushAnchor();
         var body = final.ToJson();
         body["status"] = final.State.ToString();
         body["result"] = outcome.Body.DeepClone();

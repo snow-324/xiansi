@@ -27,6 +27,8 @@ public sealed record GuardSettings
     public TimeSpan GuardMoveTicketWindow { get; init; } = TimeSpan.FromHours(24);
     /// <summary>RT-09：被 Guard 移动/改名后的项，至少在此天数内不能被自动确认规则匹配。</summary>
     public int GuardMoveRuleMinDays { get; init; } = 7;
+    /// <summary>单次删除申请（含带票据的二次审查）语义审查总预算，上限硬截断为 20 秒。</summary>
+    public TimeSpan ReviewBudget { get; init; } = TimeSpan.FromSeconds(GuardEngine.MaxReviewBudgetSeconds);
 }
 
 public sealed class GuardServices
@@ -73,6 +75,7 @@ public sealed partial class GuardEngine : IDisposable
 {
     public const string BreakerDeleteFlood = "delete_flood";
     public const string BreakerRepeatedError = "repeated_error";
+    public const int MaxReviewBudgetSeconds = 20;
 
     private readonly object _gate = new();
     private readonly GuardSettings _settings;
@@ -83,6 +86,15 @@ public sealed partial class GuardEngine : IDisposable
     private readonly SlidingWindow _calls = new(TimeSpan.FromMinutes(1));
     private readonly Dictionary<string, SlidingWindow> _errors = new(StringComparer.Ordinal);
     private readonly Dictionary<ulong, string> _quarantineByVolume = [];
+    private readonly object _reviewTrackLock = new();
+    private readonly HashSet<string> _reviewsInProgress = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>
+    /// 原子紧急停止标记：bit 0 = 是否处于停止状态；高 63 位 = 单调递增代号。
+    /// emergency.stop 在获取 _gate 之前先经 CAS 置位并递增代号，使紧急停止立即生效且不被并发 resume 抹掉。
+    /// </summary>
+    private long _stopState;
+    private int _integrityLockedFast;
+    private volatile string? _lastKnownBreaker;
     private ZoneMap _zones;
     private GuardConfigFile _config;
     private string _configHash;
@@ -169,21 +181,33 @@ public sealed partial class GuardEngine : IDisposable
                 _audit.ResyncAnchor();
             }
 
+            var initialMode = LoadMode(null);
+            if (initialMode.EmergencyStopped)
+            {
+                SignalEmergencyStopAtomic();
+            }
+
+            Volatile.Write(ref _integrityLockedFast, initialMode.IntegrityLocked ? 1 : 0);
+            _lastKnownBreaker = AnyTripped();
             PrepareStores();
-            Reconcile(integrityLocked: LoadMode(null).IntegrityLocked);
+            Reconcile(integrityLocked: initialMode.IntegrityLocked);
         }
     }
 
     private void LockIntegrity(string reason)
     {
         var t = ModeMachine.Apply(LoadMode(null), new ModeCommand(ModeCommandKind.IntegrityFailure, ModeMachine.GuardActor, Reason: reason), Now);
-        using var tx = _db.Begin();
-        SaveMode(t.State, tx);
-        AddAlert(tx, "integrity", reason);
-        // 链已损坏时仍然追加：新条目接在库里最后一条之后，便于事后取证
-        _audit.Append(tx, "integrity_locked", "guard", new { reason });
-        tx.Commit();
-        _audit.FlushAnchor();
+        using (var tx = _db.Begin())
+        {
+            SaveMode(t.State, tx);
+            AddAlert(tx, "integrity", reason);
+            // 链已损坏时仍然追加：新条目接在库里最后一条之后，便于事后取证
+            _audit.Append(tx, "integrity_locked", "guard", new { reason });
+            tx.Commit();
+            _audit.FlushAnchor();
+        }
+
+        Volatile.Write(ref _integrityLockedFast, 1);
     }
 
     private void PrepareStores()
@@ -251,12 +275,45 @@ public sealed partial class GuardEngine : IDisposable
     private void SaveMode(ModeState s, SqliteTransaction? tx) =>
         _db.Exec("INSERT INTO mode_state(id,json) VALUES(1,$j) ON CONFLICT(id) DO UPDATE SET json=excluded.json", tx, ("$j", JsonSerializer.Serialize(s)));
 
-    /// <summary>读取当前模式（先处理到期自动回到沙箱）。</summary>
+    /// <summary>读取当前模式（先处理到期自动回到沙箱；若原子停止标记已置位则立即体现为已停止）。</summary>
     public ModeState CurrentMode()
     {
-        lock (_gate)
+        var fastStopped = IsEmergencyStoppedFast();
+        var acquired = false;
+        try
         {
-            return TickMode();
+            if (fastStopped)
+            {
+                Monitor.TryEnter(_gate, 0, ref acquired);
+                if (!acquired)
+                {
+                    return new ModeState
+                    {
+                        Mode = PermissionMode.Sandbox,
+                        ExpiresAt = null,
+                        EmergencyStopped = true,
+                        IntegrityLocked = IsIntegrityLockedFast(),
+                        ChangedAt = Now,
+                        ChangedBy = ModeMachine.ShellActor,
+                    };
+                }
+            }
+            else
+            {
+                Monitor.Enter(_gate, ref acquired);
+            }
+
+            var m = TickMode();
+            return IsEmergencyStoppedFast() && !m.EmergencyStopped
+                ? m with { Mode = PermissionMode.Sandbox, ExpiresAt = null, EmergencyStopped = true }
+                : m;
+        }
+        finally
+        {
+            if (acquired)
+            {
+                Monitor.Exit(_gate);
+            }
         }
     }
 
@@ -276,6 +333,41 @@ public sealed partial class GuardEngine : IDisposable
         return t;
     }
 
+    internal bool IsEmergencyStoppedFast() => (Volatile.Read(ref _stopState) & 1L) != 0;
+
+    private bool IsIntegrityLockedFast() => Volatile.Read(ref _integrityLockedFast) != 0;
+
+    private void SignalEmergencyStopAtomic()
+    {
+        while (true)
+        {
+            var cur = Volatile.Read(ref _stopState);
+            var next = (((cur >> 1) + 1) << 1) | 1L;
+            if (Interlocked.CompareExchange(ref _stopState, next, cur) == cur)
+            {
+                return;
+            }
+        }
+    }
+
+    private void ClearEmergencyStopIfUnchanged(long observedStopState)
+    {
+        Interlocked.CompareExchange(ref _stopState, observedStopState & ~1L, observedStopState);
+    }
+
+    private void ThrowIfEmergencyStopped()
+    {
+        if (IsEmergencyStoppedFast())
+        {
+            throw new GuardIoException(ModeMachine.Stopped);
+        }
+    }
+
+    private TimeSpan EffectiveReviewBudget =>
+        _settings.ReviewBudget > TimeSpan.Zero && _settings.ReviewBudget < TimeSpan.FromSeconds(MaxReviewBudgetSeconds)
+            ? _settings.ReviewBudget
+            : TimeSpan.FromSeconds(MaxReviewBudgetSeconds);
+
     // ------------------------------------------------------------------ 公共辅助
 
     private void AuditNow(string kind, string actor, object payload)
@@ -292,26 +384,34 @@ public sealed partial class GuardEngine : IDisposable
 
     private void Trip(string name, string reason)
     {
-        using var tx = _db.Begin();
-        _db.Exec("INSERT OR IGNORE INTO breakers(name,tripped_at,reason) VALUES($n,$a,$r)", tx, ("$n", name), ("$a", GuardDb.Ts(Now)), ("$r", reason));
-        AddAlert(tx, "breaker", $"{name}: {reason}");
-        _audit.Append(tx, "breaker_tripped", "guard", new { name, reason });
-        tx.Commit();
-        _audit.FlushAnchor();
+        using (var tx = _db.Begin())
+        {
+            _db.Exec("INSERT OR IGNORE INTO breakers(name,tripped_at,reason) VALUES($n,$a,$r)", tx, ("$n", name), ("$a", GuardDb.Ts(Now)), ("$r", reason));
+            AddAlert(tx, "breaker", $"{name}: {reason}");
+            _audit.Append(tx, "breaker_tripped", "guard", new { name, reason });
+            tx.Commit();
+            _audit.FlushAnchor();
+        }
+
+        _lastKnownBreaker = AnyTripped();
     }
 
-    /// <summary>通道事件（每次连接的接受与拒绝）写入审计。</summary>
+    /// <summary>通道事件（每次连接的接受与拒绝、控制通道登记/拒绝）写入审计。不等待 _gate，仅由 GuardDb/AuditLog 独立锁串行落盘。</summary>
     public void RecordChannelEvent(string channel, int pid, string? image, bool accepted, string reason)
     {
-        lock (_gate)
-        {
-            AuditNow("channel", "guard", new { channel, pid, image, accepted, reason });
-        }
+        AuditNow("channel", "guard", new { channel, pid, image, accepted, reason });
     }
 
-    /// <summary>Guard 内部定时维护入口：以 guard:maintenance 身份记审计，不冒用 shell 身份（RT-19）。</summary>
+    /// <summary>Guard 内部定时维护入口：以 guard:maintenance 身份记审计，不冒用 shell 身份（RT-19）；紧急停止时跳过副作用。</summary>
     public ToolOutcome RunScheduledMaintenance()
     {
+        if (IsEmergencyStoppedFast())
+        {
+            var denied = ToolOutcome.Denied(ModeMachine.Stopped);
+            AuditNow("maintenance", "guard:maintenance", new { ok = false, code = denied.Code });
+            return denied;
+        }
+
         lock (_gate)
         {
             var outcome = ApMaintenance();
