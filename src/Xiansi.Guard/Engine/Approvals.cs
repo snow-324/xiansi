@@ -60,6 +60,20 @@ public sealed partial class GuardEngine
         new("alerts.list", new ArgSchema(), (e, a) => e.ApAlerts()),
         new("alerts.ack", new ArgSchema(new ArgSpec("alert_id", ArgType.Integer) { Min = 1 }), (e, a) => e.ApAckAlert(a.OptInt("alert_id")!.Value)),
         new("maintenance.run", new ArgSchema(), (e, a) => e.ApMaintenance()),
+        new("reviewer.get", new ArgSchema(), (e, a) => e.ApReviewerGet()),
+        new("reviewer.set", new ArgSchema(
+                new ArgSpec("mode", ArgType.String, false) { Enum = ["set", "off"] },
+                new ArgSpec("protocol", ArgType.String, false) { Enum = ["openai_compatible", "anthropic"] },
+                new ArgSpec("base_url", ArgType.String, false) { MinLength = 1, MaxLength = 2048 },
+                new ArgSpec("model", ArgType.String, false) { MinLength = 1, MaxLength = 256 },
+                new ArgSpec("key_action", ArgType.String, false) { Enum = ["set", "env", "keep", "clear"] },
+                new ArgSpec("api_key", ArgType.String, false) { MinLength = 1, MaxLength = 4096 },
+                new ArgSpec("key_env_var", ArgType.String, false) { MinLength = 1, MaxLength = 128 },
+                new ArgSpec("input_price_per_million_cny", ArgType.Number, false) { MinDecimal = 0m, MaxDecimal = Platform.LlmSemanticReviewer.MaxPricePerMillionCny },
+                new ArgSpec("output_price_per_million_cny", ArgType.Number, false) { MinDecimal = 0m, MaxDecimal = Platform.LlmSemanticReviewer.MaxPricePerMillionCny },
+                new ArgSpec("timeout_seconds", ArgType.Integer, false) { Min = 1, Max = Platform.LlmSemanticReviewer.MaxTimeoutSeconds },
+                new ArgSpec("use_system_proxy", ArgType.Boolean, false)),
+            (e, a) => e.ApReviewerSet(a)),
     ];
 
     /// <summary>审批管道的唯一入口。调用方身份（Shell）由通道层核验。</summary>
@@ -107,7 +121,7 @@ public sealed partial class GuardEngine
     {
         try
         {
-            AuditNow("approval", ShellActor, new { method, args = Summarize(args), ok = !outcome.IsError, code = outcome.Code });
+            AuditNow("approval", ShellActor, new { method, args = Summarize(args, method), ok = !outcome.IsError, code = outcome.Code });
             return outcome;
         }
         catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException)
@@ -363,7 +377,7 @@ public sealed partial class GuardEngine
             _errors.Clear();
         }
 
-        _lastKnownBreaker = AnyTripped();
+        RefreshBreakerCache();
         return ToolOutcome.Ok(new JsonObject { ["name"] = name });
     }
 
@@ -423,7 +437,7 @@ public sealed partial class GuardEngine
         Volatile.Write(ref _integrityLockedFast, 0);
         _config = cfg;
         _configHash = hash;
-        _zones = new ZoneMap(RuntimeZones(cfg, _settings, _svc.Fs));
+        _zones = new ZoneMap(RuntimeZones(cfg, _settings, _svc.Fs, _svc.Reviewer));
         return ApModeGet();
     }
 
@@ -643,4 +657,162 @@ public sealed partial class GuardEngine
         {
         }
     }
+
+    // ------------------------------------------------------------------ 审查模型配置（只经审批管道，不经 Core）
+
+    private static readonly string[] ReviewerSetConfigFields =
+    [
+        "protocol",
+        "base_url",
+        "model",
+        "key_action",
+        "api_key",
+        "key_env_var",
+        "input_price_per_million_cny",
+        "output_price_per_million_cny",
+        "timeout_seconds",
+        "use_system_proxy",
+    ];
+
+    private ToolOutcome ApReviewerGet()
+    {
+        var view = _svc.Reviewer is Platform.IConfigurableSemanticReviewer configurable
+            ? configurable.GetConfigView()
+            : Platform.ReviewerConfigView.Unconfigured with { Configured = _svc.Reviewer.IsConfigured };
+        return BuildReviewerConfigOutcome(view);
+    }
+
+    private ToolOutcome ApReviewerSet(ToolArgs a)
+    {
+        if (_svc.Reviewer is not Platform.IConfigurableSemanticReviewer configurable)
+        {
+            return ToolOutcome.Denied("reviewer_not_configurable");
+        }
+
+        var mode = a.OptStr("mode") ?? "set";
+        if (mode == "off")
+        {
+            foreach (var field in ReviewerSetConfigFields)
+            {
+                if (a.Has(field))
+                {
+                    return ToolOutcome.Denied("invalid_args", $"off mode forbids field: {field}");
+                }
+            }
+
+            var offRes = configurable.TryApplyConfig(new Platform.ReviewerConfigUpdate(Off: true));
+            if (!offRes.Ok)
+            {
+                return ToolOutcome.Denied(offRes.ErrorCode ?? "internal_error", offRes.ErrorMessage);
+            }
+
+            AuditNow("reviewer_config_changed", ShellActor, new { action = "off", configured = false, key_status = "none" });
+            return BuildReviewerConfigOutcome(offRes.View!);
+        }
+
+        var protocol = a.OptStr("protocol");
+        if (protocol == null)
+        {
+            return ToolOutcome.Denied("invalid_args", "arg_missing: protocol");
+        }
+
+        var baseUrl = a.OptStr("base_url");
+        if (baseUrl == null)
+        {
+            return ToolOutcome.Denied("invalid_args", "arg_missing: base_url");
+        }
+
+        var model = a.OptStr("model");
+        if (model == null)
+        {
+            return ToolOutcome.Denied("invalid_args", "arg_missing: model");
+        }
+
+        var keyAction = a.OptStr("key_action");
+        if (keyAction == null)
+        {
+            return ToolOutcome.Denied("invalid_args", "arg_missing: key_action");
+        }
+
+        if (keyAction == "set")
+        {
+            if (!a.Has("api_key"))
+            {
+                return ToolOutcome.Denied("invalid_args", "arg_missing: api_key");
+            }
+
+            if (a.Has("key_env_var"))
+            {
+                return ToolOutcome.Denied("invalid_args", "key_env_var is forbidden when key_action=set");
+            }
+        }
+        else if (keyAction == "env")
+        {
+            if (!a.Has("key_env_var"))
+            {
+                return ToolOutcome.Denied("invalid_args", "arg_missing: key_env_var");
+            }
+
+            if (a.Has("api_key"))
+            {
+                return ToolOutcome.Denied("invalid_args", "api_key is forbidden when key_action=env");
+            }
+        }
+        else if (a.Has("api_key") || a.Has("key_env_var"))
+        {
+            return ToolOutcome.Denied("invalid_args", $"api_key and key_env_var are forbidden when key_action={keyAction}");
+        }
+
+        var update = new Platform.ReviewerConfigUpdate(
+            Off: false,
+            Protocol: protocol,
+            BaseUrl: baseUrl,
+            Model: model,
+            KeyAction: keyAction,
+            PlaintextApiKey: a.OptStr("api_key"),
+            KeyEnvVar: a.OptStr("key_env_var"),
+            InputPricePerMillionCny: a.OptDecimal("input_price_per_million_cny") ?? 0m,
+            OutputPricePerMillionCny: a.OptDecimal("output_price_per_million_cny") ?? 0m,
+            TimeoutSeconds: (int)(a.OptInt("timeout_seconds") ?? Platform.LlmSemanticReviewer.MaxTimeoutSeconds),
+            UseSystemProxy: a.OptBool("use_system_proxy") ?? false);
+
+        var res = configurable.TryApplyConfig(update);
+        if (!res.Ok)
+        {
+            return ToolOutcome.Denied(res.ErrorCode ?? "invalid_args", res.ErrorMessage);
+        }
+
+        var view = res.View!;
+        AuditNow("reviewer_config_changed", ShellActor, new
+        {
+            action = "set",
+            configured = view.Configured,
+            protocol = view.Protocol,
+            base_url = view.BaseUrl,
+            model = view.Model,
+            input_price_per_million_cny = view.InputPricePerMillionCny,
+            output_price_per_million_cny = view.OutputPricePerMillionCny,
+            timeout_seconds = view.TimeoutSeconds,
+            use_system_proxy = view.UseSystemProxy,
+            key_action = keyAction,
+            key_status = view.KeyStatus,
+            key_env_var = view.KeyEnvVar,
+        });
+        return BuildReviewerConfigOutcome(view);
+    }
+
+    private static ToolOutcome BuildReviewerConfigOutcome(Platform.ReviewerConfigView view) =>
+        ToolOutcome.Ok(new JsonObject
+        {
+            ["configured"] = view.Configured,
+            ["protocol"] = view.Protocol,
+            ["base_url"] = view.BaseUrl,
+            ["model"] = view.Model,
+            ["input_price_per_million_cny"] = view.InputPricePerMillionCny,
+            ["output_price_per_million_cny"] = view.OutputPricePerMillionCny,
+            ["timeout_seconds"] = view.TimeoutSeconds,
+            ["use_system_proxy"] = view.UseSystemProxy,
+            ["key_status"] = view.KeyStatus,
+            ["key_env_var"] = view.KeyEnvVar,
+        });
 }

@@ -14,16 +14,38 @@ public sealed partial class GuardEngine
         var stopped = m.EmergencyStopped || IsEmergencyStoppedFast();
         var mode = stopped ? PermissionMode.Sandbox : m.Mode;
         var expiresAt = stopped ? null : m.ExpiresAt;
-        var breaker = AnyTripped();
-        _lastKnownBreaker = breaker;
-        return BuildStatusOutcome(mode, expiresAt, stopped, m.IntegrityLocked, breaker);
+        var breakers = RefreshBreakerCache();
+        var breaker = breakers.Count > 0 ? breakers[0].Name : null;
+        return BuildStatusOutcome(mode, expiresAt, stopped, m.IntegrityLocked, breaker, breakers);
     }
 
-    private ToolOutcome ToolStatusFastStopped() =>
-        BuildStatusOutcome(PermissionMode.Sandbox, null, emergencyStopped: true, IsIntegrityLockedFast(), _lastKnownBreaker);
-
-    private ToolOutcome BuildStatusOutcome(PermissionMode mode, DateTimeOffset? expiresAt, bool emergencyStopped, bool integrityLocked, string? breaker)
+    private ToolOutcome ToolStatusFastStopped()
     {
+        var breakers = _lastKnownBreakers;
+        var breaker = breakers.Count > 0 ? breakers[0].Name : _lastKnownBreaker;
+        return BuildStatusOutcome(PermissionMode.Sandbox, null, emergencyStopped: true, IsIntegrityLockedFast(), breaker, breakers);
+    }
+
+    private ToolOutcome BuildStatusOutcome(
+        PermissionMode mode,
+        DateTimeOffset? expiresAt,
+        bool emergencyStopped,
+        bool integrityLocked,
+        string? breaker,
+        IReadOnlyList<BreakerEntry> breakers)
+    {
+        var breakerArr = new JsonArray();
+        foreach (var b in breakers)
+        {
+            var safeReason = DisplaySanitizer.SanitizeReason(b.Reason, out _);
+            breakerArr.Add(new JsonObject
+            {
+                ["name"] = b.Name,
+                ["tripped_at"] = b.TrippedAt,
+                ["reason"] = safeReason,
+            });
+        }
+
         var body = new JsonObject
         {
             ["mode"] = mode.ToString(),
@@ -31,6 +53,7 @@ public sealed partial class GuardEngine
             ["emergency_stopped"] = emergencyStopped,
             ["integrity_locked"] = integrityLocked,
             ["breaker"] = breaker,
+            ["breakers"] = breakerArr,
             ["reviewer_configured"] = _svc.Reviewer.IsConfigured,
         };
         if (_svc.Reviewer is ISemanticReviewerMetrics rm)

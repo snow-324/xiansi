@@ -9,6 +9,7 @@ public enum ArgType
     Integer,
     Boolean,
     StringArray,
+    Number,
 }
 
 /// <summary>单个参数的约束。</summary>
@@ -18,6 +19,8 @@ public sealed record ArgSpec(string Name, ArgType Type, bool Required = true)
     public int MaxLength { get; init; } = 1024;
     public long Min { get; init; } = long.MinValue;
     public long Max { get; init; } = long.MaxValue;
+    public decimal MinDecimal { get; init; } = decimal.MinValue;
+    public decimal MaxDecimal { get; init; } = decimal.MaxValue;
     public IReadOnlyList<string>? Enum { get; init; }
     public int MinItems { get; init; }
     public int MaxItems { get; init; } = 32;
@@ -89,6 +92,14 @@ public sealed class ArgSchema
                 }
 
                 return n < spec.Min || n > spec.Max ? "arg_range" : null;
+
+            case ArgType.Number:
+                if (v.ValueKind != JsonValueKind.Number || !v.TryGetDecimal(out var d))
+                {
+                    return "arg_type";
+                }
+
+                return d < spec.MinDecimal || d > spec.MaxDecimal ? "arg_range" : null;
 
             case ArgType.Boolean:
                 return v.ValueKind is JsonValueKind.True or JsonValueKind.False ? null : "arg_type";
@@ -162,6 +173,9 @@ public sealed class ArgSchema
                     break;
                 case ArgType.Integer:
                     p["type"] = "integer";
+                    break;
+                case ArgType.Number:
+                    p["type"] = "number";
                     break;
                 case ArgType.Boolean:
                     p["type"] = "boolean";

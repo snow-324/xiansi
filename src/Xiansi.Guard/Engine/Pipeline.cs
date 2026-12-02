@@ -226,7 +226,32 @@ public sealed partial class GuardEngine
         }
     }
 
-    private static JsonObject Summarize(IReadOnlyDictionary<string, JsonElement>? args)
+    private static readonly HashSet<string> SafeReviewerSetAuditKeys = new(StringComparer.Ordinal)
+    {
+        "mode",
+        "protocol",
+        "base_url",
+        "model",
+        "key_action",
+        "key_env_var",
+        "input_price_per_million_cny",
+        "output_price_per_million_cny",
+        "timeout_seconds",
+        "use_system_proxy",
+    };
+
+    private static bool IsSensitiveArgName(string key) =>
+        key.Equals("api_key", StringComparison.OrdinalIgnoreCase)
+        || key.Equals("apikey", StringComparison.OrdinalIgnoreCase)
+        || key.Equals("key", StringComparison.OrdinalIgnoreCase)
+        || key.Equals("secret", StringComparison.OrdinalIgnoreCase)
+        || key.Equals("token", StringComparison.OrdinalIgnoreCase)
+        || key.Equals("password", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("api_key", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("secret", StringComparison.OrdinalIgnoreCase)
+        || key.Contains("password", StringComparison.OrdinalIgnoreCase);
+
+    private static JsonObject Summarize(IReadOnlyDictionary<string, JsonElement>? args, string? method = null)
     {
         var o = new JsonObject();
         if (args == null)
@@ -234,8 +259,15 @@ public sealed partial class GuardEngine
             return o;
         }
 
+        var isReviewerSet = string.Equals(method, "reviewer.set", StringComparison.Ordinal);
         foreach (var (k, v) in args.Take(16))
         {
+            if (IsSensitiveArgName(k) || (isReviewerSet && !SafeReviewerSetAuditKeys.Contains(k)))
+            {
+                o[k] = "[REDACTED]";
+                continue;
+            }
+
             var raw = v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText();
             o[k] = raw.Length <= 300 ? raw : raw[..300] + $"…(+{raw.Length - 300})";
         }

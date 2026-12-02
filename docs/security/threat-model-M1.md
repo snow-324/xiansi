@@ -1,8 +1,8 @@
 # 闲思 M1 威胁模型：Guard 服务
 
-- 日期：2026-12-01（按总方案 v0.9.2 修订：越权动作出卡片）；2026-12-02（M1 修复轮按红队报告 `redteam-M1.md` 修订；同日按 ADR-032 修订：语义审查出锁、原子紧急停止与独立审计锁）
+- 日期：2026-12-01（按总方案 v0.9.2 修订：越权动作出卡片）；2026-12-02（M1 修复轮按红队报告 `redteam-M1.md` 修订；同日按 ADR-032 修订：语义审查出锁、原子紧急停止与独立审计锁；同日按 ADR-034 修订：审查模型配置走审批管道独立保存与状态熔断列表）
 - 范围：`src/Xiansi.Guard`（Guard 进程）与 `src/Xiansi.Analyzers`。不含大模型、沙箱执行、浏览器、出站代理、Supervisor、Shell（这些在后续阶段）。
-- 相关：ADR-004（Guard 作为 MCP 服务）、ADR-009（M1 的解释与偏离）、ADR-010（管道协议）、ADR-012（M1 修复轮安全收紧与回收站子进程方案）、ADR-032（Guard 语义审查出锁、两段式核对与原子紧急停止）
+- 相关：ADR-004（Guard 作为 MCP 服务）、ADR-009（M1 的解释与偏离）、ADR-010（管道协议）、ADR-012（M1 修复轮安全收紧与回收站子进程方案）、ADR-032（Guard 语义审查出锁、两段式核对与原子紧急停止）、ADR-034（Guard 审查模型配置走审批管道与熔断列表）
 
 ## 1. 要保护的东西
 
@@ -41,7 +41,9 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 - 速率：每分钟 120 次调用；同一错误 10 分钟 20 次熔断；1 小时 200 个删除申请熔断。
 
 ### TB2 审批管道（Shell → Guard）
-- 同 TB1 的对端核验，PID = 登记的 Shell。帧格式严格（见 ADR-010），26 个方法（`Engine/Approvals.cs`）。
+- 同 TB1 的对端核验，PID = 登记的 Shell。帧格式严格（见 ADR-010），28 个方法（`Engine/Approvals.cs`，含 ADR-034 新增的 `reviewer.get` 与 `reviewer.set`）。
+- **审查模型配置隔离（ADR-034）**：`reviewer.get` / `reviewer.set` 仅在审批管道登记，不经 Core、不在 MCP 管道暴露；参数经闭集 schema（含 `ArgType.Number`）与 URL/协议/单价/超时（≤20 秒）校验；明文 Key 仅本次调用传入并立即经 `LlmConfigStore.WithProtectedKey`（DPAPI CurrentUser）加密原子写入 Guard 配置目录的 `reviewer.json`（受 `SelfPaths` 永远保护）；显式环境变量只存名不自动回退读取 ambient Key；`reviewer.get`、`status`、错误响应及审计日志（`Summarize` 敏感字段打码）均永不外泄 Key；配置损坏或 DPAPI 解密失败时返回 `Unsure` 失败即关闭，绝不因此放行。
+- **状态熔断列表与显示消毒（ADR-034）**：`status` / `guard_status` 新增 `breakers` 数组（`name`、`tripped_at`、`reason`，兼容保留原 `breaker` 字段），其中 `reason` 输出前经 `DisplaySanitizer.SanitizeReason` 转义双向控制符、零宽字符与控制字符。
 - **紧急停止立即生效（ADR-032）**：`emergency.stop` 校验参数后在获取 `_gate` 之前先以无锁 CAS 原子置位停止标记并递增代号，使 `guard_status`（唯一允许在停止/锁定期间查询状态的只读无参工具）立即可见已停止、后续一切工具调用与全部副作用执行点（两段式删除第二段、越权卡片、自动规则、维护任务、对账、写盘意图）在毫秒级阻断；持久化失败时仍保持停止状态并报错。
 - **Shell 被攻破 = 审批权被攻破**，这是设计上的前提；Shell 的加固在 M2/M4。
 
@@ -144,11 +146,13 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 | **审查窗口 TOCTOU（目标改内容/替换/挪走/硬链接/换目录/Junction/Guard 改名洗白；模式/分区/完整性锁/熔断/票据变更）** | 第二段重新持锁逐项重算并比对第一段快照，任一变化拒绝或降级 `changed_during_review` 卡片（只严不松）；紧急停止使在途审查作废 | `ReviewLockAdversarialTests.Target_*`、`Mode_*`、`Zone_*`、`Integrity_*`、`Breaker_*`、`Ticket_*`、`ReviewLockRedTeamTests.*` |
 | **同一目标或上下级并发删除导致单次票据双花 / 重复执行** | `_reviewsInProgress` 按 `ZoneMap.IsUnder` 双向排斥，并发立即返回 `review_in_progress`；票据计数在入 `Executing` 事务内原子递增 | `ReviewLockAdversarialTests.Concurrent_*`、`ReviewLockRedTeamTests.Parallel_race_*` |
 | **紧急停止持久化失败导致刹车失效 / 并发写审计破坏哈希链** | 持久化失败报错但保留原子停止位；独立数据库叶锁保证哈希链顺序、回滚清理与失败即关闭语义不变 | `ReviewLockAdversarialTests.Emergency_stop_stays_active_*`、`Concurrent_channel_and_engine_audit_*` |
+| **大脑经 MCP 或文件系统篡改审查模型配置 / 窃取审查 Key（ADR-034）** | `reviewer.get`/`reviewer.set` 仅登记在审批管道；`reviewer.json` 属 `SelfPaths` 永远拒绝且不出卡片；DPAPI 加密原子落盘；返回值/错误/审计/磁盘文件零明文 Key；配置损坏或密文篡改时返回 `Unsure` 失败即关闭 | `ReviewerConfigAdversarialTests.*`、`ReviewerConfigRedTeamTests.*`、`ArgSchemaNumberTests.*` |
+| **熔断原因注入双向控制符/换行欺骗控制台展示（ADR-034）** | `status.breakers[].reason` 经 `DisplaySanitizer.SanitizeReason` 转义为 `⟦U+XXXX⟧` 并折叠换行 | `ReviewerConfigAdversarialTests.Status_includes_breakers_*`、`ReviewerConfigRedTeamTests.Bidi_and_control_chars_*` |
 
 属性测试（FsCheck，每条 1000 例）：含毒段的路径一律拒绝；设备/UNC 前缀一律拒绝；禁区与自身路径不论大小写都是 Z0；任何一层有重解析点必被拒；Z0 永不放行、全权限永不比沙箱宽、自身文件永远拒绝且不出卡片；卡片只有经过确认事件才能被删；非 Shell 永远开不了全权限；语义审查只能拦不能放。
 
 ## 5. 覆盖率
-策略核心（`Xiansi.Guard.Policy`：路径规范化、分区、动作矩阵、删除卡片与越权卡片状态机、票据、模式状态、配额、对账判定、参数 schema、显示消毒与后果分类）**行 100%（1774/1774）、分支 100%（1350/1350）**。适配层由契约、对抗、红队回归与混沌测试把关。完整数据见 `docs/handoff/M1-coverage.md` 与 `artifacts/coverage/summary.md`（由 `scripts/test.ps1` 生成）。
+策略核心（`Xiansi.Guard.Policy`：路径规范化、分区、动作矩阵、删除卡片与越权卡片状态机、票据、模式状态、配额、对账判定、参数 schema、显示消毒与后果分类）**行 100%（1790/1790）、分支 100%（1372/1372）**。适配层由契约、对抗、红队回归与混沌测试把关。完整数据见 `docs/handoff/M1-coverage.md` 与 `artifacts/coverage/summary.md`（由 `scripts/test.ps1` 生成）。
 
 ## 6. 没有覆盖的威胁与残余风险（留待后续阶段）
 
