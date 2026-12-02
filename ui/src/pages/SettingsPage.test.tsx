@@ -2,7 +2,8 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { SettingsPage } from './SettingsPage';
-import { callsOf, mock, renderWith } from '../test/helpers';
+import { TIER_LABELS } from '../format';
+import { callsOf, mock, rejecting, renderWith } from '../test/helpers';
 
 const SECRET = 'sk-test-0123456789abcdef-NOT-A-REAL-KEY';
 
@@ -72,5 +73,53 @@ describe('花费阈值', () => {
     await userEvent.type(within(form).getByRole('textbox'), '今天要把笔记整理完');
     await userEvent.click(go);
     await waitFor(() => expect(callsOf(b, 'spend.grant_override')).toEqual([{ reason: '今天要把笔记整理完', hours: 2 }]));
+  });
+});
+
+describe('大脑三档模型的 Base URL 在前端就按规则校验（第 3 条）', () => {
+  const TRIAGE_URL = `${TIER_LABELS.triage} Base URL`;
+  /** 清空后原样输入（`[`、`{` 在 userEvent 里是特殊符号，写两遍才是字面字符）。 */
+  async function setUrl(form: HTMLElement, url: string) {
+    const input = within(form).getByRole('textbox', { name: TRIAGE_URL });
+    await userEvent.clear(input);
+    await userEvent.type(input, url.replace(/[[{]/g, '$&$&'));
+  }
+
+  it.each(['http://api.example.com/v1', 'http://192.168.1.10:8080/v1', 'http://127.0.0.2/v1', 'http://localhost@evil.example/v1', 'file:///C:/x', 'ftp://api.example.com/'])(
+    '%s：当场标红、不能保存，models.set 一次都没发',
+    async (url) => {
+      const b = mock();
+      renderWith(<SettingsPage overview={b.data.overview} />, b);
+      const form = await screen.findByTestId('tier-form-triage');
+      await setUrl(form, url);
+      const save = within(form).getByRole('button', { name: '保存这一档' });
+      expect(save).toBeDisabled();
+      expect(within(form).getByText(/只允许|不能带用户名/)).toBeInTheDocument();
+      await userEvent.type(within(form).getByRole('textbox', { name: TRIAGE_URL }), '{Enter}');
+      expect(callsOf(b, 'models.set')).toEqual([]);
+    },
+  );
+
+  it.each(['http://127.0.0.1:11434/v1', 'http://localhost:8080/v1', 'http://[::1]:8000/v1', 'https://api.example.com/v1'])('%s 可以保存', async (url) => {
+    const b = mock();
+    renderWith(<SettingsPage overview={b.data.overview} />, b);
+    const form = await screen.findByTestId('tier-form-triage');
+    await setUrl(form, url);
+    await userEvent.click(within(form).getByRole('button', { name: '保存这一档' }));
+    await waitFor(() => expect(callsOf(b, 'models.set')).toHaveLength(1));
+    expect((callsOf(b, 'models.set')[0] as { config: { base_url: string } }).config.base_url).toBe(url);
+  });
+
+  it('后端（Shell / Core）拒绝时，把错误代码和说明原样显示，说明当不可信文字', async () => {
+    const b = mock();
+    const bridge = rejecting(b, 'models.set', 'invalid_params', 'base_url rejected: <b>not loopback</b>\u2066');
+    const { container } = renderWith(<SettingsPage overview={b.data.overview} />, bridge);
+    const form = await screen.findByTestId('tier-form-triage');
+    await userEvent.click(within(form).getByRole('button', { name: '保存这一档' }));
+    const err = await within(form).findByTestId('backend-error');
+    expect(within(err).getByTestId('backend-error-code')).toHaveTextContent('invalid_params');
+    expect(within(err).getByTestId('backend-error-message').textContent).toBe('base_url rejected: <b>not loopback</b>⟦U+2066⟧');
+    expect(container.querySelector('b')).toBeNull();
+    expect(within(form).queryByText('已保存')).toBeNull();
   });
 });

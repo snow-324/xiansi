@@ -21,15 +21,17 @@ import type {
   ModelTierConfig,
   ModelTierName,
   Overview,
-  ReviewerSource,
   SpendLimits,
   SpendThresholdName,
 } from '../bridge/contract';
-import { describeError } from '../bridge/client';
+import { rawError, type RawError } from '../bridge/client';
 import { useAction, useBridge } from '../bridge/react';
+import { BackendError } from '../components/BackendError';
 import { KeyValues, Section } from '../components/Section';
 import { formatTime, THRESHOLD_LABELS, TIER_LABELS, yuan } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
+import { checkBaseUrl } from '../validation/baseUrl';
+import { ReviewerSettings } from './ReviewerSettings';
 
 const useStyles = makeStyles({
   col: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalM },
@@ -48,6 +50,7 @@ export function SettingsPage({ overview }: { overview: Overview | null }) {
     <div className={s.col}>
       <SpendSettings overview={overview} />
       <ModelSettingsSection />
+      <ReviewerSettings />
       {overview && <GuardSettings preQuarantine={overview.pre_quarantine} />}
     </div>
   );
@@ -214,23 +217,22 @@ function ModelSettingsSection() {
   const s = useStyles();
   const bridge = useBridge();
   const [models, setModels] = useState<ModelSettings | null>(null);
-  const [err, setErr] = useState<string | null>(null);
+  const [err, setErr] = useState<RawError | null>(null);
   const [tier, setTier] = useState<ModelTierName>('triage');
-  const reviewer = useAction();
 
   useEffect(() => {
     bridge
       .call('models.get', {})
       .then(setModels)
-      .catch((e: unknown) => setErr(describeError(e)));
+      .catch((e: unknown) => setErr(rawError(e)));
   }, [bridge]);
 
   return (
-    <Section title="模型接口" testId="model-settings">
+    <Section title="大脑的模型接口" testId="model-settings">
       <Text size={200} className={s.hint}>
-        首次启动全部为空，没配置时只运行规则引擎。只填一档时，其他档位共用它。Key 用 Windows DPAPI 加密保存，界面上永远不显示已保存的 Key。
+        大脑（Core）用的三档模型。首次启动全部为空，没配置时只运行规则引擎。只填一档时，其他档位共用它。Key 用 Windows DPAPI 加密保存，界面上永远不显示已保存的 Key。审查模型不在这里，见下面单独一块。
       </Text>
-      {err && <Text className={s.err}>读取失败：{err}</Text>}
+      <BackendError error={err} prefix="读取失败" />
       {!models && !err && <Spinner size="tiny" />}
       {models && (
         <>
@@ -243,25 +245,6 @@ function ModelSettingsSection() {
             ))}
           </TabList>
           <TierForm key={tier} tier={tier} config={models.tiers[tier]} onSaved={setModels} />
-          <Field label="审查模型（Guard 语义审查用哪一档；只拦不放，失败照样出卡片）">
-            <Select
-              value={models.reviewer}
-              disabled={reviewer.busy}
-              onChange={(_, d) =>
-                void reviewer.run(() => bridge.call('models.set_reviewer', { reviewer: d.value as ReviewerSource })).then((r) => r && setModels(r))
-              }
-              aria-label="审查模型"
-            >
-              {TIERS.map((t) => (
-                <option key={t} value={t}>
-                  {TIER_LABELS[t]}
-                  {t === 'triage' ? '（默认）' : ''}
-                </option>
-              ))}
-              <option value="off">不配置（卡片上没有审查意见）</option>
-            </Select>
-          </Field>
-          {reviewer.error && <Text className={s.err}>{reviewer.error}</Text>}
         </>
       )}
     </Section>
@@ -304,31 +287,48 @@ const KEY_STATUS: Record<ModelTierConfig['key_status'], string> = {
 export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; config: ModelTierConfig | null; onSaved: (m: ModelSettings) => void }) {
   const s = useStyles();
   const bridge = useBridge();
-  const act = useAction();
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<RawError | null>(null);
   const [d, setD] = useState<TierDraft>(() => draftFrom(config));
   const [saved, setSaved] = useState(false);
   const set = <K extends keyof TierDraft>(k: K, v: TierDraft[K]) => {
-    setD((x) => ({ ...x, [k]: v }));
+    // 换成别的 Key 处理方式时，已经敲进去的 Key 立即丢掉（不藏在看不见的状态里）
+    setD((x) => ({ ...x, [k]: v, ...(k === 'keyAction' && v !== 'set' ? { keyValue: '' } : {}) }));
     setSaved(false);
   };
 
   const priceIn = Number(d.priceIn);
   const priceOut = Number(d.priceOut);
-  const urlOk = /^https?:\/\/\S+$/i.test(d.base_url.trim());
+  // 第 3 条：只允许 https，http 只允许本机回环（控制台这一处自己查，Shell 和 Core 另外各查一遍）
+  const url = checkBaseUrl(d.base_url);
   const keyOk = d.keyAction === 'set' ? d.keyValue.length > 0 : d.keyAction === 'env' ? /^[A-Za-z_][A-Za-z0-9_]*$/.test(d.keyEnv) : true;
-  const valid = urlOk && d.model.trim().length > 0 && priceIn >= 0 && priceOut >= 0 && keyOk;
+  const valid = url.ok && d.model.trim().length > 0 && priceIn >= 0 && priceOut >= 0 && keyOk;
+
+  const run = async <T,>(fn: () => Promise<T>): Promise<T | undefined> => {
+    setBusy(true);
+    setErr(null);
+    try {
+      return await fn();
+    } catch (e) {
+      setErr(rawError(e));
+      return undefined;
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const save = async () => {
     const key: ModelKeyUpdate =
       d.keyAction === 'set' ? { action: 'set', value: d.keyValue } : d.keyAction === 'env' ? { action: 'env', env_var: d.keyEnv } : { action: d.keyAction };
     // 无论成功与否，Key 都立即从表单里清掉（不留在界面状态里）
     setD((x) => ({ ...x, keyValue: '' }));
-    const r = await act.run(() =>
+    if (!valid || !url.ok) return; // 前端再拦一次
+    const r = await run(() =>
       bridge.call('models.set', {
         tier,
         config: {
           protocol: d.protocol,
-          base_url: d.base_url.trim(),
+          base_url: url.value,
           model: d.model.trim(),
           key,
           price: { input_per_mtok_cny: priceIn, output_per_mtok_cny: priceOut },
@@ -344,7 +344,7 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
   };
 
   const clear = async () => {
-    const r = await act.run(() => bridge.call('models.set', { tier, config: null }));
+    const r = await run(() => bridge.call('models.set', { tier, config: null }));
     if (r) {
       onSaved(r);
       setD(draftFrom(null));
@@ -360,8 +360,13 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
             <option value="anthropic">Anthropic</option>
           </Select>
         </Field>
-        <Field label="Base URL" className={s.wide} validationState={d.base_url && !urlOk ? 'error' : 'none'} validationMessage={d.base_url && !urlOk ? '以 http:// 或 https:// 开头' : undefined}>
-          <Input value={d.base_url} onChange={(_, v) => set('base_url', v.value)} placeholder="https://api.example.com/v1" />
+        <Field
+          label="Base URL"
+          className={s.wide}
+          validationState={d.base_url && !url.ok ? 'error' : 'none'}
+          validationMessage={d.base_url && !url.ok ? url.message : undefined}
+        >
+          <Input value={d.base_url} onChange={(_, v) => set('base_url', v.value)} placeholder="https://api.example.com/v1" aria-label={`${TIER_LABELS[tier]} Base URL`} />
         </Field>
         <Field label="模型名">
           <Input value={d.model} onChange={(_, v) => set('model', v.value)} />
@@ -402,17 +407,17 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
         <Switch checked={d.proxy} onChange={(_, v) => set('proxy', v.checked)} label="走系统代理" />
       </div>
       <div className={s.row}>
-        <Button appearance="primary" disabled={!valid || act.busy} onClick={() => void save()}>
+        <Button appearance="primary" disabled={!valid || busy} onClick={() => void save()}>
           保存这一档
         </Button>
         {config && (
-          <Button disabled={act.busy} onClick={() => void clear()}>
+          <Button disabled={busy} onClick={() => void clear()}>
             清空这一档
           </Button>
         )}
         {saved && <Text className={s.ok}>已保存</Text>}
-        {act.error && <Text className={s.err}>{act.error}</Text>}
       </div>
+      <BackendError error={err} />
     </div>
   );
 }

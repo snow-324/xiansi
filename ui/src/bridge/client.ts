@@ -152,24 +152,41 @@ function safeParse(s: string): unknown {
   }
 }
 
+/** 常见错误代码的中文说明（只用来补充说明，不代替后端给的原文）。 */
+export const ERROR_LABELS: Readonly<Record<string, string>> = {
+  guard_unavailable: 'Guard 未连接',
+  core_unavailable: '大脑（Core）未连接',
+  timeout: '请求超时',
+  invalid_transition: '卡片状态已变化，这个操作不再适用',
+  card_not_found: '卡片不存在',
+  bad_confirmation_nonce: '确认码无效或已过期，请重新申请永久删除',
+  emergency_stopped: '紧急停止中',
+  integrity_locked: '完整性锁定中',
+  fingerprint_mismatch: '文件已被改动，卡片作废',
+  unknown_method: 'Shell 不认识这个方法',
+  invalid_params: '参数不正确',
+  invalid_args: '参数不正确',
+  key_protect_failed: 'Key 加密保存失败',
+  reviewer_not_configurable: '这个 Guard 不支持在线配置审查模型',
+  audit_unavailable: '审计记录写不进去，配置没有改',
+};
+
 /** 把桥接错误翻成给人看的中文。 */
 export function describeError(err: unknown): string {
   if (err instanceof BridgeError) {
-    const known: Record<string, string> = {
-      guard_unavailable: 'Guard 未连接',
-      core_unavailable: '大脑（Core）未连接',
-      timeout: '请求超时',
-      invalid_transition: '卡片状态已变化，这个操作不再适用',
-      card_not_found: '卡片不存在',
-      bad_confirmation_nonce: '确认码无效或已过期，请重新申请永久删除',
-      emergency_stopped: '紧急停止中',
-      integrity_locked: '完整性锁定中',
-      fingerprint_mismatch: '文件已被改动，卡片作废',
-      unknown_method: 'Shell 不认识这个方法',
-      invalid_params: '参数不正确',
-      invalid_args: '参数不正确',
-    };
-    return known[err.code] ? `${known[err.code]}（${err.code}）` : `${err.message}（${err.code}）`;
+    const label = Object.hasOwn(ERROR_LABELS, err.code) ? ERROR_LABELS[err.code] : undefined;
+    return label ? `${label}（${err.code}）` : `${err.message}（${err.code}）`;
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+/** 后端拒绝时的原文：错误代码 + 后端给的说明（不翻译、不改写；说明按不可信文字显示）。 */
+export interface RawError {
+  code: string | null;
+  message: string;
+}
+
+export function rawError(err: unknown): RawError {
+  if (err instanceof BridgeError) return { code: err.code, message: err.message };
+  return { code: null, message: err instanceof Error ? err.message : String(err) };
 }

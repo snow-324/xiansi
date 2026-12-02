@@ -13,7 +13,7 @@
  *   2. 带 `[Shell]` 标记的方法由 `ShellHost` 实现（紧急停止要同时通知 Guard 与 Core 等）。
  *   3. 带 `[Core]` 标记的方法经 Supervisor 转发给 Core（活动模式、指令、思考日志、花费、模型接口）。
  *      这些方法 M4 时 Core 还没有，Shell 一侧实现时按这里的格式补上线路消息。
- *   4. React 拿不到任何令牌；Key 只从 React 发往 Shell（`models.set`），任何结果里都**不会**出现 Key。
+ *   4. React 拿不到任何令牌；Key 只从 React 发往 Shell（`models.set`、`reviewer.set`），任何结果里都**不会**出现 Key。
  *   5. 所有来自大脑或文件系统的文字（路径、理由、文件名、步骤摘要）在 React 一侧都按不可信纯文本显示。
  *
  * 说明文档：`ui/src/bridge/README.md`；决策：`docs/adr/ADR-040-控制台桥接层契约.md`。
@@ -75,7 +75,13 @@ export type GuardErrorCode =
   | 'bad_confirmation_nonce'
   | 'emergency_stopped'
   | 'integrity_locked'
-  | 'fingerprint_mismatch';
+  | 'fingerprint_mismatch'
+  /** `reviewer.set`：DPAPI 加密 Key 失败。 */
+  | 'key_protect_failed'
+  /** `reviewer.set`：这个 Guard 的审查器不支持在线配置。 */
+  | 'reviewer_not_configurable'
+  /** `reviewer.set`：审计写不进去，配置不改。 */
+  | 'audit_unavailable';
 
 export interface BridgeEvent<E extends EventName = EventName> {
   v: typeof CONTRACT_VERSION;
@@ -300,10 +306,18 @@ export interface PermissionStatus {
   lock_reason: string | null;
 }
 
+/**
+ * 一个已触发的熔断。Shell 把 Guard `status.breakers` 的每一项原样放进 `overview.get`，不改名
+ * （见 `docs/handoff/Guard-审查配置.md`「新接口契约」第 3 节）。
+ */
 export interface BreakerStatus {
   name: BreakerName;
   tripped_at: IsoTime | null;
-  detail: string | null;
+  /**
+   * 触发原因（字段名用 Guard 的 `reason`）。Guard 已经用 `DisplaySanitizer.SanitizeReason` 把双向控制符、
+   * 零宽字符、控制字符转义成 `⟦U+XXXX⟧`，换行压成空格；其中可能含大脑给出的工具名，控制台仍按不可信文字显示。
+   */
+  reason: string | null;
 }
 
 export interface Alert {
@@ -422,13 +436,79 @@ export interface ModelTierInput {
   use_system_proxy: boolean;
 }
 
-/** 审查模型用哪一档；`off` 表示不配置（失败即关闭：照样出卡片，只是没有审查意见）。 */
-export type ReviewerSource = ModelTierName | 'off';
-
+/**
+ * 大脑的三档模型。审查模型**不在这里**：它是 Guard 自己的一套独立接口配置，走 `reviewer.get` / `reviewer.set`
+ * （总方案第 21 节第 51 条）。旧的 `models.set_reviewer`（从三档里挑一档）已作废。
+ */
 export interface ModelSettings {
   tiers: Record<ModelTierName, ModelTierConfig | null>;
-  reviewer: ReviewerSource;
 }
+
+// ============================================================================ 审查模型（Guard 语义审查）
+
+/**
+ * 审查模型的配置（读出来的样子）：Guard 审批管道 `reviewer.get` / `reviewer.set` 的结果，Shell 原样转发。
+ * 格式以 `docs/handoff/Guard-审查配置.md`「新接口契约」第 1 节为准。**永远没有 Key 字段**（明文、密文都没有）。
+ *
+ * 审查模型独立于大脑的模型，要单独填 Key：这样大脑左右不了审查它的那个模型。
+ */
+export interface ReviewerConfig {
+  /** Guard 的结果里还带着 `ok: true`，Shell 原样转发；控制台不用它。 */
+  ok?: boolean;
+  /**
+   * 现在能不能用。没有配置、已关闭、配置文件损坏、Key 解不开、或者 `key_status = env` 但环境变量没设置时都是 `false`
+   * （此时仍可能带着已保存的非敏感字段）。
+   */
+  configured: boolean;
+  protocol: ModelProtocol | null;
+  base_url: string | null;
+  model: string | null;
+  /** 元 / 百万 token。 */
+  input_price_per_million_cny: number | null;
+  output_price_per_million_cny: number | null;
+  /** 1..20 秒（与 ADR-032 共享 20 秒总预算一致）。 */
+  timeout_seconds: number | null;
+  use_system_proxy: boolean | null;
+  /** `none`：没有 Key；`stored`：Guard 已用 DPAPI 加密保存（永不回显）；`env`：从环境变量读取。 */
+  key_status: 'none' | 'stored' | 'env';
+  /** 只在 `key_status = env` 时是变量名（不是值），否则 `null`。 */
+  key_env_var: string | null;
+}
+
+/** `reviewer.set` 里除 Key 以外的字段（`mode` 省略 = `set`；控制台总是写明 `set`，并且总是带上全部可选字段）。 */
+export interface ReviewerSetFields {
+  mode?: 'set';
+  protocol: ModelProtocol;
+  /** 长度 1..2048；只允许 `https`，`http` 只允许本机回环（见 `validation/baseUrl.ts`）。 */
+  base_url: string;
+  /** 长度 1..256，非空白，不含控制字符。 */
+  model: string;
+  /** 0..100000，默认 0。 */
+  input_price_per_million_cny?: number;
+  output_price_per_million_cny?: number;
+  /** 整数 1..20，默认 20。 */
+  timeout_seconds?: number;
+  /** 默认 `false`。 */
+  use_system_proxy?: boolean;
+}
+
+/** Key 的处理：四选一。`api_key` 只在 `set` 时出现、`key_env_var` 只在 `env` 时出现，其余情况 Guard 一律拒绝。 */
+export type ReviewerKeyUpdate =
+  /** 设置新 Key：只随这一次请求发送，Guard 立即用 DPAPI 加密落盘。长度 1..4096，不含 `\r` `\n` `\0`。 */
+  | { key_action: 'set'; api_key: string }
+  /** 只写环境变量名（`^[A-Za-z_][A-Za-z0-9_]*$`，1..128）；Guard 不会自己去找别的变量。 */
+  | { key_action: 'env'; key_env_var: string }
+  /** 保留已存的 Key（DPAPI 密文或环境变量名）；还没有可保留的 Key 时 Guard 返回 `invalid_args`。 */
+  | { key_action: 'keep' }
+  /** 清除 Key。 */
+  | { key_action: 'clear' };
+
+/** `reviewer.set` 的参数：要么 `{mode:"off"}`（关闭审查模型，不许带任何别的字段），要么一套完整的接口配置。 */
+export type ReviewerSetParams = { mode: 'off' } | (ReviewerSetFields & ReviewerKeyUpdate);
+
+export const REVIEWER_TIMEOUT_MIN = 1;
+export const REVIEWER_TIMEOUT_MAX = 20;
+export const REVIEWER_PRICE_MAX = 100_000;
 
 // ============================================================================ 方法表
 
@@ -540,10 +620,20 @@ export interface MethodMap {
   // ---------------------------------------------------------------- 模型接口 [Core · LLM Router]
   /** [Core] 读模型接口设置。**结果里永远没有 Key。** */
   'models.get': { params: Record<string, never>; result: ModelSettings };
-  /** [Core] 写一个档位；`config: null` 表示清空这一档。Key 只随 `key.action = set` 发送一次，Core 用 DPAPI 加密保存。结果同 `models.get`。 */
+  /**
+   * [Core] 写一个档位；`config: null` 表示清空这一档。Key 只随 `key.action = set` 发送一次，Core 用 DPAPI 加密保存。结果同 `models.get`。
+   * `base_url` 只允许 `https`，`http` 只允许本机回环（控制台、Shell、Core 各查一遍）。
+   */
   'models.set': { params: { tier: ModelTierName; config: ModelTierInput | null }; result: ModelSettings };
-  /** [Core] 审查模型用哪一档（默认 triage）。 */
-  'models.set_reviewer': { params: { reviewer: ReviewerSource }; result: ModelSettings };
+
+  // ---------------------------------------------------------------- 审查模型 [Guard]
+  /** [Guard] `reviewer.get`：不带任何参数（Guard 对任何多余字段都返回 `invalid_args`）。**结果里永远没有 Key。** */
+  'reviewer.get': { params: Record<string, never>; result: ReviewerConfig };
+  /**
+   * [Guard] `reviewer.set`：Shell 严格校验（多余字段、Base URL 规则）后原样转给 Guard，Guard 的结果原样返回（同 `reviewer.get`）。
+   * 失败时原有配置字节级不变。
+   */
+  'reviewer.set': { params: ReviewerSetParams; result: ReviewerConfig };
 }
 
 export type MethodName = keyof MethodMap;
@@ -583,8 +673,15 @@ export const METHOD_NAMES = [
   'spend.revoke_override',
   'models.get',
   'models.set',
-  'models.set_reviewer',
+  'reviewer.get',
+  'reviewer.set',
 ] as const satisfies readonly MethodName[];
+
+/** 方法总数（M4 收尾：去掉 `models.set_reviewer`，加上 `reviewer.get` / `reviewer.set`，32 → 33）。 */
+export const METHOD_COUNT = 33;
+
+/** 编译期检查：`MethodMap` 里的每个方法都列进了 `METHOD_NAMES`（漏列一个，这一行就过不了类型检查）。 */
+export const METHOD_TABLE_COMPLETE: Exclude<MethodName, (typeof METHOD_NAMES)[number]> extends never ? true : false = true;
 
 // ============================================================================ 事件（Shell 主动推送）
 

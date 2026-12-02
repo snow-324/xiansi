@@ -215,9 +215,18 @@ function AlertsAndBreakers({ o }: { o: Overview }) {
       {o.breakers.map((b) => (
         <MessageBar key={b.name} intent="error" layout="multiline">
           <MessageBarBody>
-            <MessageBarTitle>熔断：{BREAKER_LABELS[b.name] ?? b.name}</MessageBarTitle>
-            {b.tripped_at && `${formatTime(b.tripped_at)} 触发。`}
-            {b.detail && <UntrustedText text={b.detail} />} 熔断期间相关动作一律拒绝，复位后恢复。
+            <MessageBarTitle>熔断：{BREAKER_LABELS[b.name] ?? '未知熔断'}</MessageBarTitle>
+            <KeyValues
+              testId={`breaker-${b.name}`}
+              items={[
+                // 名字来自 Guard 的固定集合；不认识的名字同样按不可信文字显示
+                ['名字', <UntrustedText text={b.name} path showWarnings={false} data-testid="breaker-name" />],
+                ['时间', <span data-testid="breaker-time">{b.tripped_at ? formatTime(b.tripped_at) : '（Guard 没有给出）'}</span>],
+                // 原因可能含大脑给出的工具名：Guard 已转义危险字符，控制台仍当不可信文字，再标一遍
+                ['原因', b.reason ? <UntrustedText text={b.reason} data-testid="breaker-reason" /> : <span data-testid="breaker-reason">（Guard 没有给出）</span>],
+              ]}
+            />
+            熔断期间相关动作一律拒绝，复位后恢复。
           </MessageBarBody>
           <MessageBarActions>
             <Button onClick={() => void act.run(() => bridge.call('breakers.reset', { name: b.name }))}>复位</Button>

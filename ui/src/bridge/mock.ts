@@ -13,10 +13,11 @@ import {
   type MethodResult,
   type ModelTierConfig,
   type Overview,
+  type ReviewerConfig,
   type SpendStatus,
   type SpendThresholdName,
 } from './contract';
-import { buildScenario, type MockData, type ScenarioName } from './scenarios';
+import { buildScenario, emptyReviewer, type MockData, type ScenarioName } from './scenarios';
 
 /**
  * 模拟桥接层：只在 `npm run dev` 和测试里用，产物里不会打包进去（见 `main.tsx`）。
@@ -544,7 +545,8 @@ export class MockBridge implements Bridge {
           this.data.models.tiers[tier] = null;
           return this.data.models;
         }
-        if (!/^https?:\/\//i.test(cfg.base_url)) this.fail('invalid_params', 'Base URL 必须以 http:// 或 https:// 开头');
+        if (!mockBackendUrlOk(cfg.base_url, false))
+          this.fail('invalid_params', 'base_url: only https, or http on loopback (127.0.0.1, ::1, localhost)');
         if (!cfg.model.trim()) this.fail('invalid_params', '模型名不能为空');
         const prev = this.data.models.tiers[tier];
         let keyStatus: ModelTierConfig['key_status'] = prev?.key_status ?? 'none';
@@ -578,12 +580,101 @@ export class MockBridge implements Bridge {
         };
         return this.data.models;
       }
-      case 'models.set_reviewer':
-        this.coreReady();
-        this.data.models.reviewer = p.reviewer as MockData['models']['reviewer'];
-        return this.data.models;
+      case 'reviewer.get':
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_args', 'reviewer.get takes no arguments');
+        return this.data.reviewer;
+      case 'reviewer.set': {
+        this.guardReady();
+        const next = this.reviewerSet(p);
+        this.data.reviewer = next;
+        o.reviewer_configured = next.configured;
+        this.emit('overview.changed', this.overview());
+        return next;
+      }
     }
     return this.fail('unknown_method', String(method));
+  }
+
+  /**
+   * 按 Guard `reviewer.set` 的规则模拟（`docs/handoff/Guard-审查配置.md`「新接口契约」第 2 节）：
+   * 多余字段、类型错误、越界、互斥字段冲突一律 `invalid_args`，原配置不变。Key 从不保存在模拟数据里。
+   */
+  private reviewerSet(p: Record<string, unknown>): ReviewerConfig {
+    const bad = (why: string): never => this.fail('invalid_args', why);
+    const allowed = new Set([
+      'mode',
+      'protocol',
+      'base_url',
+      'model',
+      'key_action',
+      'api_key',
+      'key_env_var',
+      'input_price_per_million_cny',
+      'output_price_per_million_cny',
+      'timeout_seconds',
+      'use_system_proxy',
+    ]);
+    for (const k of Object.keys(p)) if (!allowed.has(k)) bad(`unknown field: ${k}`);
+    if (p.mode === 'off') {
+      if (Object.keys(p).length !== 1) bad('mode=off takes no other fields');
+      return emptyReviewer();
+    }
+    if (p.mode !== undefined && p.mode !== 'set') bad('mode must be set or off');
+    if (p.protocol !== 'openai_compatible' && p.protocol !== 'anthropic') bad('protocol');
+    if (typeof p.base_url !== 'string' || p.base_url.length < 1 || p.base_url.length > 2048 || !mockBackendUrlOk(p.base_url, true))
+      bad('base_url must be https, or http on a loopback host');
+    if (typeof p.model !== 'string' || !p.model.trim() || p.model.length > 256 || /[\u0000-\u001f\u007f]/.test(p.model)) bad('model');
+    const num = (k: string, min: number, max: number, def: number, int = false): number => {
+      const v = p[k];
+      if (v === undefined) return def;
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < min || v > max || (int && !Number.isInteger(v))) bad(k);
+      return v as number;
+    };
+    const priceIn = num('input_price_per_million_cny', 0, 100_000, 0);
+    const priceOut = num('output_price_per_million_cny', 0, 100_000, 0);
+    const timeout = num('timeout_seconds', 1, 20, 20, true);
+    if (p.use_system_proxy !== undefined && typeof p.use_system_proxy !== 'boolean') bad('use_system_proxy');
+
+    const prev = this.data.reviewer;
+    let keyStatus: ReviewerConfig['key_status'];
+    let envVar: string | null = null;
+    switch (p.key_action) {
+      case 'set':
+        if (p.key_env_var !== undefined) bad('key_env_var not allowed');
+        if (typeof p.api_key !== 'string' || !p.api_key.trim() || p.api_key.length > 4096 || /[\r\n\0]/.test(p.api_key)) bad('api_key');
+        keyStatus = 'stored'; // 真实 Guard 用 DPAPI 加密保存；模拟层直接丢弃
+        break;
+      case 'env':
+        if (p.api_key !== undefined) bad('api_key not allowed');
+        if (typeof p.key_env_var !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(p.key_env_var)) bad('key_env_var');
+        keyStatus = 'env';
+        envVar = p.key_env_var as string;
+        break;
+      case 'keep':
+      case 'clear':
+        if (p.api_key !== undefined || p.key_env_var !== undefined) bad('api_key / key_env_var not allowed');
+        if (p.key_action === 'keep') {
+          if (prev.key_status === 'none') bad('no key to keep');
+          keyStatus = prev.key_status;
+          envVar = prev.key_env_var;
+        } else keyStatus = 'none';
+        break;
+      default:
+        return bad('key_action');
+    }
+    return {
+      configured: keyStatus !== 'none',
+      protocol: p.protocol as ReviewerConfig['protocol'],
+      base_url: p.base_url as string,
+      model: p.model as string,
+      input_price_per_million_cny: priceIn,
+      output_price_per_million_cny: priceOut,
+      timeout_seconds: timeout,
+      use_system_proxy: p.use_system_proxy === true,
+      key_status: keyStatus,
+      key_env_var: envVar,
+    };
   }
 
   /** Guard 在紧急停止和完整性锁定时拒绝执行越权卡片（`ExecuteEscalation` 里的 `ModeMachine.BlockReason`）；删除卡片不受影响。 */
@@ -602,4 +693,24 @@ export class MockBridge implements Bridge {
       this.emit('journal.appended', { cycle_id: c.cycle_id });
     }
   }
+}
+
+/**
+ * 模拟「后端」那一处的地址检查（独立于控制台表单的 `validation/baseUrl.ts`，故意不复用，
+ * 这样测试能看出表单自己拦没拦）。Guard 的 `reviewer.set` 允许 `127.0.0.0/8`（`allow127Range = true`），
+ * 简报给 Core 的 `models.set` 只列了 `127.0.0.1`、`::1`、`localhost`。
+ */
+function mockBackendUrlOk(raw: string, allow127Range: boolean): boolean {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.username || u.password || u.hash || raw.includes('#')) return false;
+  if (u.protocol === 'https:') return true;
+  if (u.protocol !== 'http:') return false;
+  const h = u.hostname.toLowerCase();
+  if (h === 'localhost' || h === '[::1]' || h === '127.0.0.1') return true;
+  return allow127Range && /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
 }
