@@ -65,37 +65,54 @@ public sealed partial class GuardEngine
     /// <summary>审批管道的唯一入口。调用方身份（Shell）由通道层核验。</summary>
     public ToolOutcome Approve(string method, IReadOnlyDictionary<string, JsonElement>? args)
     {
+        var def = ApprovalMethods.FirstOrDefault(d => d.Method == method);
+        if (def == null)
+        {
+            return FinalizeApprovalAudit(method, args, ToolOutcome.Denied("unknown_method"));
+        }
+
+        if (def.Schema.Validate(args) is { } err)
+        {
+            return FinalizeApprovalAudit(method, args, ToolOutcome.Denied("invalid_args", err));
+        }
+
+        // 要求 2：emergency.stop 进来后，先不拿 _gate、用原子操作设停止标记，再拿锁持久化并写审计
+        if (method == "emergency.stop")
+        {
+            SignalEmergencyStopAtomic();
+        }
+
         lock (_gate)
         {
-            var def = ApprovalMethods.FirstOrDefault(d => d.Method == method);
             ToolOutcome outcome;
-            if (def == null)
+            try
             {
-                outcome = ToolOutcome.Denied("unknown_method");
+                outcome = def.Handler(this, new ToolArgs(args));
             }
-            else if (def.Schema.Validate(args) is { } err)
+            catch (Platform.GuardIoException ex)
             {
-                outcome = ToolOutcome.Denied("invalid_args", err);
+                outcome = ToolOutcome.Denied(ex.Code);
             }
-            else
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException or Microsoft.Data.Sqlite.SqliteException)
             {
-                try
-                {
-                    outcome = def.Handler(this, new ToolArgs(args));
-                }
-                catch (Platform.GuardIoException ex)
-                {
-                    outcome = ToolOutcome.Denied(ex.Code);
-                }
-                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException or Microsoft.Data.Sqlite.SqliteException)
-                {
-                    // 例如 integrity.accept 时配置文件不合法：拒绝，保持锁定
-                    outcome = ToolOutcome.Denied("internal_error", ex.GetType().Name + ": " + ex.Message);
-                }
+                // 例如 integrity.accept 时配置文件不合法，或 emergency.stop 持久化失败：拒绝，保持停止/锁定状态
+                outcome = ToolOutcome.Denied("internal_error", ex.GetType().Name + ": " + ex.Message);
             }
 
+            return FinalizeApprovalAudit(method, args, outcome);
+        }
+    }
+
+    private ToolOutcome FinalizeApprovalAudit(string method, IReadOnlyDictionary<string, JsonElement>? args, ToolOutcome outcome)
+    {
+        try
+        {
             AuditNow("approval", ShellActor, new { method, args = Summarize(args), ok = !outcome.IsError, code = outcome.Code });
             return outcome;
+        }
+        catch (Exception ex) when (ex is IOException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            return ToolOutcome.Denied("audit_unavailable", ex.GetType().Name);
         }
     }
 
@@ -131,10 +148,20 @@ public sealed partial class GuardEngine
     /// </summary>
     private ToolOutcome ApBatchConfirm(string batchId, IReadOnlyList<string> cardIds)
     {
+        if (IsEmergencyStoppedFast() || TickMode().EmergencyStopped)
+        {
+            return ToolOutcome.Denied(ModeMachine.Stopped);
+        }
+
         var results = new JsonArray();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var id in cardIds)
         {
+            if (IsEmergencyStoppedFast())
+            {
+                return ToolOutcome.Denied(ModeMachine.Stopped);
+            }
+
             if (!seen.Add(id))
             {
                 continue;
@@ -275,11 +302,12 @@ public sealed partial class GuardEngine
     private ToolOutcome ApModeGet()
     {
         var m = TickMode();
+        var stopped = m.EmergencyStopped || IsEmergencyStoppedFast();
         return ToolOutcome.Ok(new JsonObject
         {
-            ["mode"] = m.Mode.ToString(),
-            ["expires_at"] = m.ExpiresAt?.ToString("O"),
-            ["emergency_stopped"] = m.EmergencyStopped,
+            ["mode"] = (stopped ? PermissionMode.Sandbox : m.Mode).ToString(),
+            ["expires_at"] = stopped ? null : m.ExpiresAt?.ToString("O"),
+            ["emergency_stopped"] = stopped,
             ["integrity_locked"] = m.IntegrityLocked,
             ["lock_reason"] = m.LockReason,
         });
@@ -297,18 +325,33 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApMode(ModeCommand cmd)
     {
+        var observedStop = Volatile.Read(ref _stopState);
         var before = LoadMode(null);
+        if (IsEmergencyStoppedFast() && !before.EmergencyStopped)
+        {
+            // 若上次 emergency.stop 持久化失败，内存仍保持停止态，状态机按已停止处理
+            before = before with { Mode = PermissionMode.Sandbox, ExpiresAt = null, EmergencyStopped = true };
+        }
+
         var t = ModeMachine.Apply(before, cmd, Now);
         if (!t.Ok)
         {
             return ToolOutcome.Denied(t.Code);
         }
 
-        using var tx = _db.Begin();
-        SaveMode(t.State, tx);
-        _audit.Append(tx, "mode_changed", cmd.Actor, new { command = cmd.Kind.ToString(), from = before.Mode.ToString(), to = t.State.Mode.ToString(), expires_at = t.State.ExpiresAt });
-        tx.Commit();
-        _audit.FlushAnchor();
+        using (var tx = _db.Begin())
+        {
+            SaveMode(t.State, tx);
+            _audit.Append(tx, "mode_changed", cmd.Actor, new { command = cmd.Kind.ToString(), from = before.Mode.ToString(), to = t.State.Mode.ToString(), expires_at = t.State.ExpiresAt });
+            tx.Commit();
+            _audit.FlushAnchor();
+        }
+
+        if (cmd.Kind == ModeCommandKind.Resume)
+        {
+            ClearEmergencyStopIfUnchanged(observedStop);
+        }
+
         return ApModeGet();
     }
 
@@ -320,6 +363,7 @@ public sealed partial class GuardEngine
             _errors.Clear();
         }
 
+        _lastKnownBreaker = AnyTripped();
         return ToolOutcome.Ok(new JsonObject { ["name"] = name });
     }
 
@@ -332,10 +376,18 @@ public sealed partial class GuardEngine
     private ToolOutcome ApIntegrityVerify()
     {
         var (_, hash) = GuardConfigFile.Load(_settings.ConfigPath);
+        var auditErr = _audit.Verify(AuditFrom());
+        var configErr = hash == _db.GetMeta("config_hash") ? null : "config_hash_mismatch";
+        if (auditErr != null || configErr != null)
+        {
+            var reason = string.Join("; ", new[] { auditErr, configErr }.Where(x => x != null));
+            LockIntegrity(reason);
+        }
+
         return ToolOutcome.Ok(new JsonObject
         {
-            ["audit"] = _audit.Verify(AuditFrom()) ?? "ok",
-            ["config"] = hash == _db.GetMeta("config_hash") ? "ok" : "config_hash_mismatch",
+            ["audit"] = auditErr ?? "ok",
+            ["config"] = configErr ?? "ok",
         });
     }
 
@@ -353,18 +405,22 @@ public sealed partial class GuardEngine
         }
 
         var auditState = _audit.Verify(AuditFrom());
-        using var tx = _db.Begin();
-        _db.SetMeta("config_hash", hash, tx);
-        SaveMode(t.State, tx);
-        var seq = _audit.Append(tx, "integrity_accepted", ShellActor, new { config_hash = hash, audit = auditState ?? "ok" });
-        if (auditState != null)
+        using (var tx = _db.Begin())
         {
-            // 断链被你确认过：之后从这一条开始校验（旧的断链仍留在库里供取证）
-            _db.SetMeta("audit_rebase_seq", seq.ToString(CultureInfo.InvariantCulture), tx);
+            _db.SetMeta("config_hash", hash, tx);
+            SaveMode(t.State, tx);
+            var seq = _audit.Append(tx, "integrity_accepted", ShellActor, new { config_hash = hash, audit = auditState ?? "ok" });
+            if (auditState != null)
+            {
+                // 断链被你确认过：之后从这一条开始校验（旧的断链仍留在库里供取证）
+                _db.SetMeta("audit_rebase_seq", seq.ToString(CultureInfo.InvariantCulture), tx);
+            }
+
+            tx.Commit();
+            _audit.FlushAnchor();
         }
 
-        tx.Commit();
-        _audit.FlushAnchor();
+        Volatile.Write(ref _integrityLockedFast, 0);
         _config = cfg;
         _configHash = hash;
         _zones = new ZoneMap(RuntimeZones(cfg, _settings, _svc.Fs));
@@ -403,21 +459,38 @@ public sealed partial class GuardEngine
         return ToolOutcome.Ok(new JsonObject { ["alert_id"] = id });
     }
 
-    /// <summary>维护：14 天未处理的卡片提醒一次（卡片永远不会自动执行）；清理超过保留期的快照。</summary>
+    /// <summary>维护：14 天未处理的卡片提醒一次（卡片永远不会自动执行）；清理超过保留期的快照。紧急停止时跳过副作用。</summary>
     private ToolOutcome ApMaintenance()
     {
+        if (IsEmergencyStoppedFast() || TickMode().EmergencyStopped)
+        {
+            return ToolOutcome.Denied(ModeMachine.Stopped);
+        }
+
         var cutoff = GuardDb.Ts(Now - _settings.CardReminderAge);
         var due = LoadCards("state IN ('Pending','AwaitingPermanentConfirm') AND reminded=0 AND created_at < $c", ("$c", cutoff));
+        var reminded = 0;
         foreach (var c in due)
         {
+            if (IsEmergencyStoppedFast())
+            {
+                return ToolOutcome.Denied(ModeMachine.Stopped);
+            }
+
             using var tx = _db.Begin();
             UpdateCard(tx, c with { Reminded = true });
             AddAlert(tx, "card_reminder", $"{c.Id} {c.OriginalPath}");
             tx.Commit();
+            reminded++;
         }
 
         var purged = PurgeSnapshots();
-        return ToolOutcome.Ok(new JsonObject { ["reminded"] = due.Count, ["snapshots_purged"] = purged });
+        if (IsEmergencyStoppedFast())
+        {
+            return ToolOutcome.Denied(ModeMachine.Stopped);
+        }
+
+        return ToolOutcome.Ok(new JsonObject { ["reminded"] = reminded, ["snapshots_purged"] = purged });
     }
 
     /// <summary>
@@ -434,6 +507,11 @@ public sealed partial class GuardEngine
 
         foreach (var row in rows)
         {
+            if (IsEmergencyStoppedFast())
+            {
+                return purged;
+            }
+
             if (row.CreatedAt > cutoff)
             {
                 continue;
@@ -459,6 +537,11 @@ public sealed partial class GuardEngine
                     if (existsDir)
                     {
                         _svc.Fs.HashDirectoryManifest(row.SnapPath, int.MaxValue);
+                        if (IsEmergencyStoppedFast())
+                        {
+                            return purged;
+                        }
+
                         Directory.Delete(longSnap, recursive: true);
                     }
                     else
@@ -467,6 +550,11 @@ public sealed partial class GuardEngine
                         if (info.IsReparsePoint)
                         {
                             throw new Platform.GuardIoException(Platform.IoCodes.DirHasReparse, 0, row.SnapPath);
+                        }
+
+                        if (IsEmergencyStoppedFast())
+                        {
+                            return purged;
                         }
 
                         File.Delete(longSnap);
@@ -478,6 +566,11 @@ public sealed partial class GuardEngine
                 }
                 else
                 {
+                    if (IsEmergencyStoppedFast())
+                    {
+                        return purged;
+                    }
+
                     // 非自由区原件快照：到期后走安全回收站，绝不永久删除
                     var receipt = _svc.RecycleBin.RecycleVerified(row.SnapPath, null);
                     if (receipt == null)
@@ -512,6 +605,11 @@ public sealed partial class GuardEngine
         {
             foreach (var dayDir in Directory.EnumerateDirectories(_config.SnapshotRoot))
             {
+                if (IsEmergencyStoppedFast())
+                {
+                    return purged;
+                }
+
                 var name = Path.GetFileName(dayDir);
                 if (!DateTime.TryParseExact(name, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var day)
                     || day.AddDays(1) > cutoff.UtcDateTime)
