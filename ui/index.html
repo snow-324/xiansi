@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <!--
+      CSP（M4）：只允许本地打包进来的脚本、样式、字体和图片；不连外网；不允许 eval、内联脚本、插件、表单提交和 <base>。
+      style-src 需要 'unsafe-inline'：Fluent UI v9 的 Griffel 在运行时插入 <style>。
+      require-trusted-types-for：任何往 innerHTML 一类危险接口写字符串的代码都会被浏览器拒绝（双保险，代码里本来就禁止 dangerouslySetInnerHTML）。
+      开发服务器（npm run dev）会把这一行换成开发用的宽松版本（见 vite.config.ts），构建产物里是下面这一行原样。
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'none'; media-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>闲思控制台</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

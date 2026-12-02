@@ -1,0 +1,266 @@
+import { useState } from 'react';
+import {
+  Button,
+  makeStyles,
+  MessageBar,
+  MessageBarActions,
+  MessageBarBody,
+  MessageBarTitle,
+  ProgressBar,
+  Select,
+  Spinner,
+  Text,
+  tokens,
+} from '@fluentui/react-components';
+import type { ActivityMode, Overview, SpendThresholdName } from '../bridge/contract';
+import { useAction, useBridge } from '../bridge/react';
+import { KeyValues, Section } from '../components/Section';
+import { PermissionModePanel } from '../components/PermissionModePanel';
+import { ACTIVITY_HINTS, ACTIVITY_LABELS, BREAKER_LABELS, formatTime, LIFE_LABELS, THRESHOLD_LABELS, yuan } from '../format';
+import { UntrustedText } from '../text/UntrustedText';
+import type { PageName } from '../App';
+
+const useStyles = makeStyles({
+  grid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))',
+    gap: tokens.spacingHorizontalM,
+  },
+  wide: { gridColumn: '1 / -1' },
+  big: { fontSize: tokens.fontSizeBase500, fontWeight: tokens.fontWeightSemibold },
+  hint: { color: tokens.colorNeutralForeground3 },
+  meter: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalXXS },
+  meterHead: { display: 'flex', justifyContent: 'space-between', gap: tokens.spacingHorizontalS },
+  list: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalXS },
+  err: { color: tokens.colorPaletteRedForeground1 },
+});
+
+export function OverviewPage({ overview, onOpen }: { overview: Overview | null; onOpen: (p: PageName) => void }) {
+  const s = useStyles();
+  if (!overview) return <Spinner label="正在读取状态…" />;
+  const o = overview;
+  return (
+    <div className={s.grid}>
+      <AlertsAndBreakers o={o} />
+      <Section title="状态" testId="status-section">
+        <span className={s.big} data-testid="life-state">
+          {LIFE_LABELS[o.life.state]}
+        </span>
+        {o.life.state === 'yielding' && o.life.game_process && (
+          <Text>
+            命中的游戏进程：<UntrustedText text={o.life.game_process} path />
+          </Text>
+        )}
+        {o.life.state === 'safe_mode' && o.life.safe_mode_reason && (
+          <Text>
+            原因：<UntrustedText text={o.life.safe_mode_reason} />
+          </Text>
+        )}
+        <ActivityModeSelect mode={o.activity_mode} coreUp={o.connections.core} />
+        <KeyValues
+          items={[
+            ['Guard', o.connections.guard ? '已连接' : '未连接'],
+            ['大脑（Core）', o.connections.core ? '已连接' : '未运行'],
+            ['语义审查', o.reviewer_configured ? '已配置' : '未配置（照样出卡片，只是没有审查意见）'],
+          ]}
+        />
+      </Section>
+      <Section title="下一个闹钟" testId="alarm-section">
+        {o.next_alarm ? (
+          <>
+            <span className={s.big}>{formatTime(o.next_alarm.at)}</span>
+            <Text>
+              理由（大脑所写）：<UntrustedText text={o.next_alarm.reason} multiline />
+            </Text>
+          </>
+        ) : (
+          <Text className={s.hint}>
+            {o.life.state === 'awake'
+              ? '正醒着，这个周期结束时会定下一个闹钟。'
+              : o.activity_mode === 'paused' || o.activity_mode === 'respond_only'
+                ? '不自主唤醒（暂停或仅响应）。'
+                : o.spend.autonomous_paused
+                  ? '花费触顶，自主唤醒已暂停。'
+                  : '没有闹钟。'}
+          </Text>
+        )}
+      </Section>
+      <Section title="花费" testId="spend-section" actions={<Button size="small" onClick={() => onOpen('settings')}>调整上限</Button>}>
+        <Meter label="今日" used={o.spend.used.today_cny} name="daily" o={o} />
+        <Meter label="本月" used={o.spend.used.month_cny} name="monthly" o={o} />
+        <Meter label="最近 1 小时" used={o.spend.used.last_hour_cny} name="hourly" o={o} />
+        <Text size={200} className={s.hint}>
+          本月其中 Guard 语义审查 {yuan(o.spend.guard_review_month_cny)}
+        </Text>
+        {o.spend.override && (
+          <Text size={200}>
+            临时放行中：<UntrustedText text={o.spend.override.reason} />
+            {o.spend.override.expires_at && `，到 ${formatTime(o.spend.override.expires_at)}`}
+            {o.spend.override.extra_cny !== null && `，额外 ${yuan(o.spend.override.extra_cny)}`}
+          </Text>
+        )}
+      </Section>
+      <Section title="权限模式" testId="permission-section">
+        <PermissionModePanel permission={o.permission} />
+      </Section>
+      <Section
+        title="待确认卡片"
+        actions={
+          <Button size="small" appearance="primary" onClick={() => onOpen('cards')}>
+            去处理
+          </Button>
+        }
+      >
+        <KeyValues
+          items={[
+            ['越权请求', `${o.pending.escalation} 张`],
+            ['删除', `${o.pending.delete} 张`],
+            ['预隔离', o.pre_quarantine ? '开（申请删除时先移进同卷隔离区）' : '关'],
+          ]}
+        />
+      </Section>
+    </div>
+  );
+}
+
+function Meter({ label, used, name, o }: { label: string; used: number; name: SpendThresholdName; o: Overview }) {
+  const s = useStyles();
+  const t = o.spend.limits[name];
+  const capped = o.spend.capped.includes(name);
+  const ratio = t.enabled && t.limit_cny > 0 ? Math.min(1, used / t.limit_cny) : 0;
+  return (
+    <div className={s.meter} data-testid={`meter-${name}`}>
+      <div className={s.meterHead}>
+        <Text>
+          {label} {yuan(used)}
+        </Text>
+        <Text className={capped ? s.err : s.hint}>
+          {t.enabled ? `${THRESHOLD_LABELS[name]} ${yuan(t.limit_cny)}` : `${THRESHOLD_LABELS[name]}：已关闭`}
+          {capped && '（已触顶）'}
+        </Text>
+      </div>
+      {t.enabled && <ProgressBar value={ratio} color={capped ? 'error' : ratio >= 0.8 ? 'warning' : 'brand'} thickness="large" />}
+    </div>
+  );
+}
+
+function ActivityModeSelect({ mode, coreUp }: { mode: ActivityMode; coreUp: boolean }) {
+  const s = useStyles();
+  const bridge = useBridge();
+  const act = useAction();
+  return (
+    <div className={s.meter}>
+      <Text size={200} className={s.hint}>
+        活动模式（和权限模式是两个独立的开关）
+      </Text>
+      <Select
+        value={mode}
+        disabled={!coreUp || act.busy}
+        aria-label="活动模式"
+        onChange={(_, d) => void act.run(() => bridge.call('activity.set', { mode: d.value as ActivityMode }))}
+      >
+        {(Object.keys(ACTIVITY_LABELS) as ActivityMode[]).map((m) => (
+          <option key={m} value={m}>
+            {ACTIVITY_LABELS[m]}：{ACTIVITY_HINTS[m]}
+          </option>
+        ))}
+      </Select>
+      {act.error && (
+        <Text size={200} className={s.err} role="alert">
+          {act.error}
+        </Text>
+      )}
+    </div>
+  );
+}
+
+function AlertsAndBreakers({ o }: { o: Overview }) {
+  const s = useStyles();
+  const bridge = useBridge();
+  const act = useAction();
+  const [verify, setVerify] = useState<{ audit: string; config: string } | null>(null);
+  const items =
+    o.breakers.length + o.alerts.length + (o.permission.integrity_locked ? 1 : 0) + (o.spend.capped.length > 0 ? 1 : 0) + (o.life.state === 'safe_mode' ? 1 : 0);
+  if (items === 0) return null;
+  return (
+    <div className={`${s.wide} ${s.list}`} data-testid="alerts">
+      {o.life.state === 'safe_mode' && (
+        <MessageBar intent="error">
+          <MessageBarBody>
+            <MessageBarTitle>安全模式</MessageBarTitle>
+            大脑反复崩溃，现在只运行 Shell 和 Guard，不跑 AI。可以从托盘菜单「退出安全模式」。
+          </MessageBarBody>
+        </MessageBar>
+      )}
+      {o.permission.integrity_locked && (
+        <MessageBar intent="error" layout="multiline">
+          <MessageBarBody>
+            <MessageBarTitle>完整性锁定</MessageBarTitle>
+            Guard 发现配置或审计记录对不上，已锁定所有工具调用。原因代码：<UntrustedText text={o.permission.lock_reason ?? '未知'} />
+            {verify && (
+              <div>
+                核对结果：审计 {verify.audit}，配置 {verify.config}
+              </div>
+            )}
+            <div>确认是你自己改的配置之后，可以「接受当前配置并解锁」（断链只会被标注，事后仍可取证）。</div>
+          </MessageBarBody>
+          <MessageBarActions>
+            <Button onClick={() => void act.run(() => bridge.call('integrity.verify', {})).then((r) => r && setVerify(r))}>重新核对</Button>
+            <Button appearance="primary" onClick={() => void act.run(() => bridge.call('integrity.accept', {}))}>
+              接受当前配置并解锁
+            </Button>
+          </MessageBarActions>
+        </MessageBar>
+      )}
+      {o.breakers.map((b) => (
+        <MessageBar key={b.name} intent="error" layout="multiline">
+          <MessageBarBody>
+            <MessageBarTitle>熔断：{BREAKER_LABELS[b.name] ?? b.name}</MessageBarTitle>
+            {b.tripped_at && `${formatTime(b.tripped_at)} 触发。`}
+            {b.detail && <UntrustedText text={b.detail} />} 熔断期间相关动作一律拒绝，复位后恢复。
+          </MessageBarBody>
+          <MessageBarActions>
+            <Button onClick={() => void act.run(() => bridge.call('breakers.reset', { name: b.name }))}>复位</Button>
+          </MessageBarActions>
+        </MessageBar>
+      ))}
+      {o.spend.capped.length > 0 && (
+        <MessageBar intent="warning">
+          <MessageBarBody>
+            <MessageBarTitle>花费触顶</MessageBarTitle>
+            {o.spend.capped.map((c) => THRESHOLD_LABELS[c]).join('、')}已到。
+            {o.spend.override ? '临时放行中，自主唤醒继续。' : '自主唤醒已暂停；你的指令照常执行（照常计费）。可以在「设置」里调高上限或临时放行。'}
+          </MessageBarBody>
+        </MessageBar>
+      )}
+      {o.alerts.map((a) => (
+        <MessageBar key={a.id} intent="warning" layout="multiline">
+          <MessageBarBody>
+            <MessageBarTitle>
+              {ALERT_LABELS[a.kind] ?? a.kind} · {formatTime(a.at)}
+            </MessageBarTitle>
+            <UntrustedText text={a.message} />
+          </MessageBarBody>
+          <MessageBarActions>
+            <Button size="small" onClick={() => void act.run(() => bridge.call('alerts.ack', { alert_id: a.id }))}>
+              知道了
+            </Button>
+          </MessageBarActions>
+        </MessageBar>
+      ))}
+      {act.error && (
+        <Text className={s.err} role="alert">
+          {act.error}
+        </Text>
+      )}
+    </div>
+  );
+}
+
+const ALERT_LABELS: Record<string, string> = {
+  card_reminder: '卡片 14 天没处理',
+  breaker_tripped: '熔断',
+  integrity: '完整性',
+  recycle_unverified: '没能证实进了回收站',
+  snapshot_purge_failed: '快照清理失败',
+};
