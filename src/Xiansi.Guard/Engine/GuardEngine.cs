@@ -92,9 +92,12 @@ public sealed partial class GuardEngine : IDisposable
     /// 原子紧急停止标记：bit 0 = 是否处于停止状态；高 63 位 = 单调递增代号。
     /// emergency.stop 在获取 _gate 之前先经 CAS 置位并递增代号，使紧急停止立即生效且不被并发 resume 抹掉。
     /// </summary>
+    private sealed record BreakerEntry(string Name, string TrippedAt, string Reason);
+
     private long _stopState;
     private int _integrityLockedFast;
     private volatile string? _lastKnownBreaker;
+    private volatile IReadOnlyList<BreakerEntry> _lastKnownBreakers = [];
     private ZoneMap _zones;
     private GuardConfigFile _config;
     private string _configHash;
@@ -107,7 +110,7 @@ public sealed partial class GuardEngine : IDisposable
         _svc = svc;
         _config = config;
         _configHash = configHash;
-        _zones = new ZoneMap(RuntimeZones(config, settings, svc.Fs));
+        _zones = new ZoneMap(RuntimeZones(config, settings, svc.Fs, svc.Reviewer));
         _norm = new PathNormalizer(svc.Fs);
         Directory.CreateDirectory(settings.DataDir);
         _db = new GuardDb(Path.Combine(settings.DataDir, "guard.db"));
@@ -188,7 +191,7 @@ public sealed partial class GuardEngine : IDisposable
             }
 
             Volatile.Write(ref _integrityLockedFast, initialMode.IntegrityLocked ? 1 : 0);
-            _lastKnownBreaker = AnyTripped();
+            RefreshBreakerCache();
             PrepareStores();
             Reconcile(integrityLocked: initialMode.IntegrityLocked);
         }
@@ -230,7 +233,7 @@ public sealed partial class GuardEngine : IDisposable
     /// 运行时的分区：在配置之外，把 Guard 自己的数据目录、配置所在目录、隔离区、快照区和程序目录一律加进「闲思自身文件」（永远拒绝，不出卡片）。
     /// 对磁盘上已存在的路径同时取其最终路径写法（RT-19，防止 8.3 短名导致匹配落空）。
     /// </summary>
-    private static ZoneConfig RuntimeZones(GuardConfigFile cfg, GuardSettings settings, IGuardFileSystem fs)
+    private static ZoneConfig RuntimeZones(GuardConfigFile cfg, GuardSettings settings, IGuardFileSystem fs, ISemanticReviewer? reviewer = null)
     {
         var z = cfg.ToZoneConfig();
         var self = new List<string>(z.SelfPaths);
@@ -244,10 +247,16 @@ public sealed partial class GuardEngine : IDisposable
             }
         }
 
-        foreach (var p in cfg.QuarantineRoots.Append(cfg.SnapshotRoot)
-                     .Append(settings.DataDir)
-                     .Append(Path.GetDirectoryName(Path.GetFullPath(settings.ConfigPath))!)
-                     .Append(AppContext.BaseDirectory))
+        var extraPaths = cfg.QuarantineRoots.Append(cfg.SnapshotRoot)
+            .Append(settings.DataDir)
+            .Append(Path.GetDirectoryName(Path.GetFullPath(settings.ConfigPath))!)
+            .Append(AppContext.BaseDirectory);
+        if (reviewer is IConfigurableSemanticReviewer cfgRev && !string.IsNullOrWhiteSpace(cfgRev.ConfigPath))
+        {
+            extraPaths = extraPaths.Append(cfgRev.ConfigPath);
+        }
+
+        foreach (var p in extraPaths)
         {
             var full = Path.GetFullPath(p);
             AddSelf(full);
@@ -382,6 +391,19 @@ public sealed partial class GuardEngine : IDisposable
 
     private string? AnyTripped() => _db.Scalar("SELECT name FROM breakers ORDER BY name LIMIT 1") as string;
 
+    private IReadOnlyList<BreakerEntry> LoadTrippedBreakers() =>
+        _db.Query(
+            "SELECT name, tripped_at, reason FROM breakers ORDER BY name",
+            r => new BreakerEntry(r.GetString(0), r.GetString(1), r.GetString(2)));
+
+    private IReadOnlyList<BreakerEntry> RefreshBreakerCache()
+    {
+        var list = LoadTrippedBreakers();
+        _lastKnownBreakers = list;
+        _lastKnownBreaker = list.Count > 0 ? list[0].Name : null;
+        return list;
+    }
+
     private void Trip(string name, string reason)
     {
         using (var tx = _db.Begin())
@@ -393,7 +415,7 @@ public sealed partial class GuardEngine : IDisposable
             _audit.FlushAnchor();
         }
 
-        _lastKnownBreaker = AnyTripped();
+        RefreshBreakerCache();
     }
 
     /// <summary>通道事件（每次连接的接受与拒绝、控制通道登记/拒绝）写入审计。不等待 _gate，仅由 GuardDb/AuditLog 独立锁串行落盘。</summary>

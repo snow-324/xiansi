@@ -118,6 +118,62 @@ public interface IBudgetedSemanticReviewer : ISemanticReviewer
     SemanticVerdict ReviewWithBudget(SemanticReviewRequest request, TimeSpan maxDuration);
 }
 
+/// <summary>审查模型只读视图（永不包含 Key 明文或密文）。</summary>
+public sealed record ReviewerConfigView(
+    bool Configured,
+    string? Protocol,
+    string? BaseUrl,
+    string? Model,
+    decimal? InputPricePerMillionCny,
+    decimal? OutputPricePerMillionCny,
+    int? TimeoutSeconds,
+    bool? UseSystemProxy,
+    string KeyStatus,
+    string? KeyEnvVar)
+{
+    public static ReviewerConfigView Unconfigured { get; } = new(
+        Configured: false,
+        Protocol: null,
+        BaseUrl: null,
+        Model: null,
+        InputPricePerMillionCny: null,
+        OutputPricePerMillionCny: null,
+        TimeoutSeconds: null,
+        UseSystemProxy: null,
+        KeyStatus: "none",
+        KeyEnvVar: null);
+}
+
+/// <summary>审批管道 <c>reviewer.set</c> 的配置更新指令。</summary>
+public sealed record ReviewerConfigUpdate(
+    bool Off,
+    string? Protocol = null,
+    string? BaseUrl = null,
+    string? Model = null,
+    string? KeyAction = null,
+    string? PlaintextApiKey = null,
+    string? KeyEnvVar = null,
+    decimal InputPricePerMillionCny = 0m,
+    decimal OutputPricePerMillionCny = 0m,
+    int TimeoutSeconds = LlmSemanticReviewer.MaxTimeoutSeconds,
+    bool UseSystemProxy = false);
+
+public sealed record ReviewerConfigApplyResult(
+    bool Ok,
+    ReviewerConfigView? View = null,
+    string? ErrorCode = null,
+    string? ErrorMessage = null);
+
+/// <summary>支持经审批管道读取与原子更新配置的语义审查扩展接口（不经过 Core）。</summary>
+public interface IConfigurableSemanticReviewer : ISemanticReviewer
+{
+    string ConfigPath { get; }
+
+    ReviewerConfigView GetConfigView();
+
+    ReviewerConfigApplyResult TryApplyConfig(ReviewerConfigUpdate update);
+}
+
 public sealed record SemanticReviewRequest(string Kind, string Path, string? Reason, string? InstructionText);
 
 /// <summary>M1 默认：没配置审查模型。</summary>

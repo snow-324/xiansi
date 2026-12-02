@@ -16,7 +16,11 @@ public sealed class ToolArgs
 
     public long? OptInt(string name) => _raw.TryGetValue(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt64() : null;
 
+    public decimal? OptDecimal(string name) => _raw.TryGetValue(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDecimal() : null;
+
     public bool? OptBool(string name) => _raw.TryGetValue(name, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : null;
+
+    public bool Has(string name) => _raw.TryGetValue(name, out var v) && v.ValueKind != JsonValueKind.Null;
 
     public IReadOnlyList<string> Arr(string name) =>
         _raw.TryGetValue(name, out var v) && v.ValueKind == JsonValueKind.Array ? [.. v.EnumerateArray().Select(e => e.GetString()!)] : [];
