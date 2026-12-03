@@ -1,4 +1,5 @@
 using System.Globalization;
+using Xiansi.Common.Processes;
 using Xiansi.Supervisor.Autostart;
 using Xiansi.Supervisor.Children;
 
@@ -8,6 +9,7 @@ namespace Xiansi.Supervisor;
 /// Supervisor 入口（无界面，WinExe）。
 /// <code>
 /// Xiansi.Supervisor run [--data-root D] [--guard-exe P] [--core-exe P] [--shell-exe P] [--guard-config P]
+///                       [--guard-mode console|service] [--guard-service-name XiansiGuard] [--service-poll-ms N]
 ///                       [--start-reason boot|recover|manual] [--pipe-suffix S] [--shell-headless]
 ///                       [--guard-arg X]… [--core-arg X]… [--shell-arg X]… [--restart-base-ms N] [--crash-limit N] [--crash-window-s N]
 /// Xiansi.Supervisor stop              [--data-root D]    请求正在运行的 Supervisor 优雅退出
@@ -19,6 +21,8 @@ internal static class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        var hardening = ProcessHardening.ApplyStartupBaseline(ProcessHardeningProfile.BackgroundService);
+
         if (args.Length == 0)
         {
             return 2;
@@ -27,7 +31,7 @@ internal static class Program
         var opts = ParseOptions(args.Skip(1).ToArray());
         return args[0] switch
         {
-            "run" => await RunAsync(args.Skip(1).ToArray(), opts).ConfigureAwait(false),
+            "run" => await RunAsync(args.Skip(1).ToArray(), opts, hardening).ConfigureAwait(false),
             "stop" => Stop(opts),
             "install-autostart" => Install(opts),
             "uninstall-autostart" => Uninstall(opts),
@@ -35,8 +39,34 @@ internal static class Program
         };
     }
 
-    private static async Task<int> RunAsync(string[] rawArgs, Dictionary<string, List<string>> o)
+    internal static GuardRunMode ParseGuardMode(string? value)
     {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return GuardRunMode.Console;
+        }
+
+        return value.Trim().ToLowerInvariant() switch
+        {
+            "service" => GuardRunMode.Service,
+            "console" => GuardRunMode.Console,
+            _ => throw new ArgumentException($"Unsupported --guard-mode value: {value}", nameof(value)),
+        };
+    }
+
+    private static async Task<int> RunAsync(string[] rawArgs, Dictionary<string, List<string>> o, ProcessHardeningReport hardening)
+    {
+        GuardRunMode guardMode;
+        try
+        {
+            guardMode = ParseGuardMode(One(o, "guard-mode"));
+        }
+        catch (ArgumentException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 2;
+        }
+
         var supervisorExe = Environment.ProcessPath!;
         var baseDir = AppContext.BaseDirectory;
         var options = new SupervisorOptions
@@ -46,6 +76,9 @@ internal static class Program
             CoreExe = One(o, "core-exe") ?? Path.Combine(baseDir, "Xiansi.Core.exe"),
             ShellExe = One(o, "shell-exe") ?? Path.Combine(baseDir, "Xiansi.Shell.exe"),
             GuardConfig = One(o, "guard-config") ?? string.Empty,
+            GuardMode = guardMode,
+            GuardServiceName = One(o, "guard-service-name") ?? "XiansiGuard",
+            ServicePollInterval = TimeSpan.FromMilliseconds(Math.Max(200, Num(o, "service-poll-ms") ?? 5000)),
             PipeSuffix = One(o, "pipe-suffix") ?? string.Empty,
             StartReason = One(o, "start-reason") ?? "boot",
             ShellHeadless = o.ContainsKey("shell-headless"),
@@ -97,7 +130,7 @@ internal static class Program
             }
         }
 
-        Log("supervisor_start", $"pid={Environment.ProcessId} reason={options.StartReason} starts_in_window={starts} safe={state.SafeMode}");
+        Log("supervisor_start", $"pid={Environment.ProcessId} mode={options.GuardMode} reason={options.StartReason} starts_in_window={starts} safe={state.SafeMode} hardening={hardening.Summary}");
         using var launcher = new RealChildLauncher();
         using var orch = new Orchestrator(options, launcher, TimeProvider.System, state, Log);
         var exit = new TaskCompletionSource();

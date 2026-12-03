@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using Xiansi.Common.Protocol;
 using Xiansi.Supervisor.Children;
 using Xiansi.Supervisor.Restart;
+using Xiansi.Supervisor.Services;
 
 namespace Xiansi.Supervisor;
 
@@ -79,14 +80,14 @@ public sealed class GuardControl
 }
 
 /// <summary>
-/// Supervisor 的编排核心（ADR-020）：
+/// Supervisor 的编排核心（ADR-020 / ADR-036 / ADR-039）：
 /// <list type="number">
-/// <item>启动顺序：先拉起 Core 和 Shell，再拉起 Guard，经 Guard 标准输入按 ADR-010 交出两者的 PID 和令牌；
+/// <item>开发/测试模式（默认 Console）：先拉起 Core 和 Shell，再拉起 Guard，经 Guard 标准输入按 ADR-010 交出两者的 PID 和令牌；
 /// 然后把 Guard 的 PID 和各自的令牌经 Core、Shell 的标准输入交给它们（供核对管道对端）。</item>
-/// <item>Job：Guard、Core 在 Job 里（KILL_ON_JOB_CLOSE）；Shell 不在，由它监视 Supervisor。</item>
-/// <item>崩溃恢复：指数退避重启；Core 或 Shell 重启后，经控制通道把新的 PID 和令牌重新登记给 Guard（旧连接断开、旧令牌作废）；
-/// Guard 重启后给 Core、Shell 新的 Guard PID 和令牌。</item>
-/// <item>10 分钟内 Guard + Core 崩溃 5 次：安全模式（只开 Shell，不跑 Core），Shell 提示用户。</item>
+/// <item>生产服务模式（Service）：不拉起也不强杀 Guard 子进程，仅以普通权限只读查询 Windows 服务 <c>XiansiGuard</c> 的状态（QUERY_STATUS，零 UAC）；
+/// 服务异常停止或未安装时向状态与告警通道上报，用户会话组件（Core、Shell）照常守护与游戏让路。</item>
+/// <item>Job：Console 模式下 Guard、Core 在 Job 里（KILL_ON_JOB_CLOSE）；Shell 不在，由它监视 Supervisor。</item>
+/// <item>崩溃恢复：指数退避重启；10 分钟内 Guard + Core 崩溃 5 次进入安全模式（只开 Shell，不跑 Core）。</item>
 /// <item>转发：Shell 的用户指令、紧急停止经这里送到 Core；Core 的状态送到 Shell。</item>
 /// </list>
 /// 所有事件在一道异步串行门里处理；时间由 <see cref="TimeProvider"/> 提供，便于单元测试。
@@ -98,6 +99,7 @@ public sealed class Orchestrator : IDisposable
     private readonly TimeProvider _clock;
     private readonly SupervisorState _state;
     private readonly Action<string, string> _log;
+    private readonly IGuardServiceProbe _serviceProbe;
     private readonly RestartPolicy _policy;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private int _busy;
@@ -106,6 +108,7 @@ public sealed class Orchestrator : IDisposable
     private IChild? _core;
     private IChild? _shell;
     private GuardControl? _control;
+    private GuardServiceSnapshot? _lastServiceStatus;
     private string? _lastCoreStatus;
     private string _mcpToken = string.Empty;
     private string _approvalToken = string.Empty;
@@ -113,13 +116,20 @@ public sealed class Orchestrator : IDisposable
     private bool _safe;
     private int _coreLaunches;
 
-    public Orchestrator(SupervisorOptions options, IChildLauncher launcher, TimeProvider clock, SupervisorState state, Action<string, string>? log = null)
+    public Orchestrator(
+        SupervisorOptions options,
+        IChildLauncher launcher,
+        TimeProvider clock,
+        SupervisorState state,
+        Action<string, string>? log = null,
+        IGuardServiceProbe? serviceProbe = null)
     {
         _o = options;
         _launcher = launcher;
         _clock = clock;
         _state = state;
         _log = log ?? ((_, _) => { });
+        _serviceProbe = serviceProbe ?? WindowsGuardServiceProbe.Instance;
         _policy = new RestartPolicy(options.Restart);
     }
 
@@ -128,7 +138,11 @@ public sealed class Orchestrator : IDisposable
 
     public bool SafeMode => _safe;
 
-    public int? GuardPid => _guard?.Pid;
+    public GuardRunMode GuardMode => _o.GuardMode;
+
+    public GuardServiceSnapshot? LastGuardServiceStatus => _lastServiceStatus;
+
+    public int? GuardPid => _o.GuardMode == GuardRunMode.Service ? _lastServiceStatus?.ProcessId : _guard?.Pid;
 
     public int? CorePid => _core?.Pid;
 
@@ -154,9 +168,18 @@ public sealed class Orchestrator : IDisposable
             }
 
             LaunchShell();
-            await LaunchGuardAsync().ConfigureAwait(false);
-            SendReadyToPeers();
-            _log("start", $"guard={_guard?.Pid} core={_core?.Pid} shell={_shell?.Pid} safe={_safe}");
+            if (_o.GuardMode == GuardRunMode.Service)
+            {
+                PollGuardService(isInitial: true);
+                StartServiceMonitorLoop();
+                _log("start", $"mode=service service={_o.GuardServiceName} state={_lastServiceStatus?.StateCode ?? "unknown"} guard_pid={_lastServiceStatus?.ProcessId} core={_core?.Pid} shell={_shell?.Pid} safe={_safe}");
+            }
+            else
+            {
+                await LaunchGuardAsync().ConfigureAwait(false);
+                SendReadyToPeers();
+                _log("start", $"guard={_guard?.Pid} core={_core?.Pid} shell={_shell?.Pid} safe={_safe}");
+            }
         }
         finally
         {
@@ -244,6 +267,131 @@ public sealed class Orchestrator : IDisposable
         _core?.WriteLine(Wire.Line(Wire.GuardReady, ("guard_pid", _guard.Pid), ("mcp_pipe", _o.McpPipe), ("token", _mcpToken)));
         _shell?.WriteLine(Wire.Line(Wire.GuardReady, ("guard_pid", _guard.Pid), ("approval_pipe", _o.ApprovalPipe), ("token", _approvalToken)));
     }
+
+    // ------------------------------------------------------------------ 服务模式只读巡检
+
+    private void StartServiceMonitorLoop()
+    {
+        var interval = _o.ServicePollInterval > TimeSpan.Zero ? _o.ServicePollInterval : TimeSpan.FromSeconds(5);
+        Fire(async () =>
+        {
+            while (!_stopping && !_cts.IsCancellationRequested)
+            {
+                try
+                {
+                    await IdleDelayAsync(interval).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                await _gate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    if (_stopping)
+                    {
+                        return;
+                    }
+
+                    PollGuardService(isInitial: false);
+                }
+                finally
+                {
+                    _gate.Release();
+                }
+            }
+        });
+    }
+
+    private void PollGuardService(bool isInitial)
+    {
+        var prev = _lastServiceStatus;
+        var current = _serviceProbe.Query(_o.GuardServiceName);
+        _lastServiceStatus = current;
+
+        var changed = isInitial
+            || prev == null
+            || prev.State != current.State
+            || (current.IsRunning && prev.ProcessId != current.ProcessId);
+
+        if (!changed)
+        {
+            return;
+        }
+
+        if (current.IsRunning)
+        {
+            _log(isInitial ? "guard_service_running" : "guard_service_recovered",
+                $"service={_o.GuardServiceName} pid={current.ProcessId}");
+            _shell?.WriteLine(Wire.Line(Wire.Status,
+                ("guard_mode", "service"),
+                ("guard_service_name", _o.GuardServiceName),
+                ("guard_service_state", current.StateCode),
+                ("guard_pid", current.ProcessId),
+                ("guard_service_alert", null)));
+            SendServiceReadyToPeer(_core, isCore: true, current.ProcessId ?? 0);
+            SendServiceReadyToPeer(_shell, isCore: false, current.ProcessId ?? 0);
+            if (!isInitial && prev is { IsRunning: false })
+            {
+                _shell?.WriteLine(Wire.Line(Wire.Notice, ("text", $"Guard 服务（{_o.GuardServiceName}）已恢复运行。")));
+            }
+        }
+        else
+        {
+            var alert = BuildServiceAlertMessage(_o.GuardServiceName, current);
+            _log("guard_service_down",
+                $"service={_o.GuardServiceName} state={current.StateCode} win32={current.Win32Error} detail={current.Detail ?? "-"}");
+            _core?.WriteLine(Wire.Line(Wire.GuardDown,
+                ("guard_mode", "service"),
+                ("guard_service_state", current.StateCode),
+                ("reason", alert)));
+            _shell?.WriteLine(Wire.Line(Wire.GuardDown,
+                ("guard_mode", "service"),
+                ("guard_service_state", current.StateCode),
+                ("reason", alert)));
+            _shell?.WriteLine(Wire.Line(Wire.Status,
+                ("guard_mode", "service"),
+                ("guard_service_name", _o.GuardServiceName),
+                ("guard_service_state", current.StateCode),
+                ("guard_pid", null),
+                ("guard_service_alert", alert)));
+            _shell?.WriteLine(Wire.Line(Wire.Notice, ("text", alert)));
+        }
+    }
+
+    private void SendServiceReadyToPeer(IChild? peer, bool isCore, int guardPid)
+    {
+        if (peer == null)
+        {
+            return;
+        }
+
+        if (isCore)
+        {
+            peer.WriteLine(Wire.Line(Wire.GuardReady,
+                ("guard_mode", "service"),
+                ("guard_pid", guardPid),
+                ("mcp_pipe", _o.McpPipe),
+                ("token", string.Empty)));
+        }
+        else
+        {
+            peer.WriteLine(Wire.Line(Wire.GuardReady,
+                ("guard_mode", "service"),
+                ("guard_pid", guardPid),
+                ("approval_pipe", _o.ApprovalPipe),
+                ("token", string.Empty)));
+        }
+    }
+
+    private static string BuildServiceAlertMessage(string serviceName, GuardServiceSnapshot snap) => snap.State switch
+    {
+        GuardServiceState.NotInstalled => $"Guard 服务（{serviceName}）未安装，请以管理员身份运行安装脚本（不会自动提权）。",
+        GuardServiceState.AccessDenied => $"无法查询 Guard 服务（{serviceName}）状态（拒绝访问，win32={snap.Win32Error}），请检查服务 ACL。",
+        GuardServiceState.Stopped => $"Guard 服务（{serviceName}）已停止运行，请以管理员身份检查并启动服务（Supervisor 不会自动触发 UAC）。",
+        _ => $"Guard 服务（{serviceName}）当前不可用（状态：{snap.StateCode}），请以管理员身份检查服务状态。",
+    };
 
     // ------------------------------------------------------------------ 子进程的输出
 
@@ -474,16 +622,36 @@ public sealed class Orchestrator : IDisposable
                 LaunchShell();
                 await RegisterPeerAsync("shell", _shell!, isCore: false).ConfigureAwait(false);
                 break;
-            case "guard" when _guard == null:
+            case "guard" when _o.GuardMode == GuardRunMode.Console && _guard == null:
                 await LaunchGuardAsync().ConfigureAwait(false);
                 SendReadyToPeers();
                 break;
         }
     }
 
-    /// <summary>Core 或 Shell 重启后：生成新令牌，经控制通道登记新的 PID 和令牌给 Guard（旧连接断开、旧令牌作废），成功后再把 Guard 的 PID 和令牌交给它。</summary>
+    /// <summary>Core 或 Shell 重启后：Console 模式下经控制通道登记新的 PID 和令牌；Service 模式下若服务在运行则直接补发 GuardReady。</summary>
     private async Task RegisterPeerAsync(string role, IChild peer, bool isCore)
     {
+        if (_o.GuardMode == GuardRunMode.Service)
+        {
+            if (_lastServiceStatus is { IsRunning: true } running)
+            {
+                SendServiceReadyToPeer(peer, isCore, running.ProcessId ?? 0);
+            }
+            else if (!isCore && _lastServiceStatus is { } down)
+            {
+                var alert = BuildServiceAlertMessage(_o.GuardServiceName, down);
+                peer.WriteLine(Wire.Line(Wire.Status,
+                    ("guard_mode", "service"),
+                    ("guard_service_name", _o.GuardServiceName),
+                    ("guard_service_state", down.StateCode),
+                    ("guard_pid", null),
+                    ("guard_service_alert", alert)));
+            }
+
+            return;
+        }
+
         if (_guard == null || _control == null)
         {
             // Guard 也在重启：等它起来时会用当前的 PID 重新引导并通知
