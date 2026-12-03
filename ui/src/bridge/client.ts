@@ -169,6 +169,11 @@ export const ERROR_LABELS: Readonly<Record<string, string>> = {
   key_protect_failed: 'Key 加密保存失败',
   reviewer_not_configurable: '这个 Guard 不支持在线配置审查模型',
   audit_unavailable: '审计记录写不进去，配置没有改',
+  requires_elevation: '需要在 Windows UAC 提权确认窗口中确认后才能执行',
+  elevation_cancelled: '你已取消 Windows 提权确认，操作未执行',
+  elevation_timeout: '提权确认已超时，请重新发起操作',
+  elevation_failed: '无法拉起提权确认窗口（Xiansi.Confirm），请检查安装完整性',
+  not_locked: '当前不处于完整性锁定状态',
 };
 
 /** 把桥接错误翻成给人看的中文。 */

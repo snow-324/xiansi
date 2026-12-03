@@ -18,7 +18,9 @@ $scanDirs = @(
     (Join-Path $root "src\Xiansi.Guard\bin\$cfg\net10.0-windows"),
     (Join-Path $root "src\Xiansi.Core\bin\$cfg\net10.0-windows"),
     (Join-Path $root "src\Xiansi.Supervisor\bin\$cfg\net10.0-windows"),
-    (Join-Path $root "src\Xiansi.Shell\bin\$cfg\net10.0-windows")
+    (Join-Path $root "src\Xiansi.Shell\bin\$cfg\net10.0-windows"),
+    (Join-Path $root "src\Xiansi.Agent\bin\$cfg\net10.0-windows"),
+    (Join-Path $root "src\Xiansi.Confirm\bin\$cfg\net10.0-windows")
 )
 $scanArgs = @()
 foreach ($d in $scanDirs) { $scanArgs += @('--dir', $d) }

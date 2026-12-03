@@ -32,6 +32,9 @@ public static partial class BridgeValidator
     public const int FullAccessHoursMax = 168;
 
     private static readonly Regex EnvVarRx = EnvVarRegex();
+    private static readonly Regex ActionIdRx = ActionIdRegex();
+    private static readonly Regex StrictUrlRx = StrictUrlRegex();
+    private static readonly Regex AuthorityHostPortRx = AuthorityHostPortRegex();
 
     private static readonly HashSet<string> EnvelopeKeys = new(StringComparer.Ordinal)
     {
@@ -73,6 +76,11 @@ public static partial class BridgeValidator
         "models.set",
         "reviewer.get",
         "reviewer.set",
+        "witness.get",
+        "witness.set",
+        "witness.test",
+        "proxy.get",
+        "proxy.set",
     };
 
     public static readonly IReadOnlySet<string> GuardMethods = new HashSet<string>(StringComparer.Ordinal)
@@ -98,6 +106,11 @@ public static partial class BridgeValidator
         "settings.set_pre_quarantine",
         "reviewer.get",
         "reviewer.set",
+        "witness.get",
+        "witness.set",
+        "witness.test",
+        "proxy.get",
+        "proxy.set",
     };
 
     private static readonly HashSet<string> CardStates = new(StringComparer.Ordinal)
@@ -345,12 +358,16 @@ public static partial class BridgeValidator
         or "mode.get"
         or "alerts.list"
         or "integrity.verify"
-        or "integrity.accept"
+        // integrity.accept 支持可选 action_id，移至下方单独校验
         or "spend.get"
         or "spend.revoke_override"
         or "models.get"
-        or "reviewer.get" => RequireEmptyObject(p),
+        or "reviewer.get"
+        or "witness.get"
+        or "witness.test"
+        or "proxy.get" => RequireEmptyObject(p),
 
+        "integrity.accept" => ValidateIntegrityAccept(p),
         "mode.set" => ValidateModeSet(p),
         "activity.set" => ValidateActivitySet(p),
         "command.send" => ValidateCommandSend(p),
@@ -373,6 +390,8 @@ public static partial class BridgeValidator
         "spend.grant_override" => ValidateSpendGrantOverride(p),
         "models.set" => ValidateModelsSet(p),
         "reviewer.set" => ValidateReviewerSet(p),
+        "witness.set" => ValidateWitnessSet(p),
+        "proxy.set" => ValidateProxySet(p),
         _ => "未知方法",
     };
 
@@ -394,12 +413,22 @@ public static partial class BridgeValidator
 
     private static string? ValidateModeSet(JsonElement p)
     {
-        if (CheckAllowedKeys(p, "mode", "hours") is { } extra)
+        if (CheckAllowedKeys(p, "mode", "hours", "action_id") is { } extra)
         {
             return extra;
         }
 
         if (!TryGetNonEmptyString(p, "mode", 1, 32, out var mode) || mode is not ("sandbox" or "full_access"))
+        {
+            return "mode 必须是 sandbox 或 full_access";
+        }
+
+        if (ValidateOptionalActionId(p) is { } actionErr)
+        {
+            return actionErr;
+        }
+
+        if (p.ValueKind == JsonValueKind.Undefined)
         {
             return "mode 必须是 sandbox 或 full_access";
         }
@@ -680,9 +709,14 @@ public static partial class BridgeValidator
 
     private static string? ValidateSetPreQuarantine(JsonElement p)
     {
-        if (CheckAllowedKeys(p, "enabled") is { } extra)
+        if (CheckAllowedKeys(p, "enabled", "action_id") is { } extra)
         {
             return extra;
+        }
+
+        if (ValidateOptionalActionId(p) is { } actionErr)
+        {
+            return actionErr;
         }
 
         if (!p.TryGetProperty("enabled", out var enElem) || enElem.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
@@ -946,7 +980,8 @@ public static partial class BridgeValidator
                 "input_price_per_million_cny",
                 "output_price_per_million_cny",
                 "timeout_seconds",
-                "use_system_proxy") is { } extra)
+                "use_system_proxy",
+                "action_id") is { } extra)
         {
             return extra;
         }
@@ -966,12 +1001,27 @@ public static partial class BridgeValidator
 
         if (mode == "off")
         {
-            if (CheckAllowedKeys(p, "mode") is { } offExtra)
+            if (CheckAllowedKeys(p, "mode", "action_id") is { } offExtra)
             {
-                return offExtra;
+                return offExtra ?? "invalid";
+            }
+
+            if (ValidateOptionalActionId(p) is { } offActionErr)
+            {
+                return offActionErr;
+            }
+
+            if (p.ValueKind == JsonValueKind.Undefined)
+            {
+                return null;
             }
 
             return null;
+        }
+
+        if (ValidateOptionalActionId(p) is { } reviewerActionErr)
+        {
+            return reviewerActionErr;
         }
 
         if (!TryGetNonEmptyString(p, "protocol", 1, 32, out var proto) || !ModelProtocols.Contains(proto))
@@ -1184,6 +1234,228 @@ public static partial class BridgeValidator
         return count < minItems ? $"{name} 至少需要 {minItems} 项" : null;
     }
 
+    // EnvVarRegex attribute relocated below
+    public static bool IsValidActionId(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw) && ActionIdRx.IsMatch(raw);
+
+    private static string? ValidateOptionalActionId(JsonElement p)
+    {
+        if (!p.TryGetProperty("action_id", out var actElem))
+        {
+            return null;
+        }
+
+        if (actElem.ValueKind != JsonValueKind.String || !IsValidActionId(actElem.GetString()))
+        {
+            return "action_id 格式无效";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateIntegrityAccept(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "action_id") is { } extra)
+        {
+            return extra;
+        }
+
+        return ValidateOptionalActionId(p);
+    }
+
+    private static string? ValidateWitnessSet(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "mode", "url", "method", "body", "proxy_url", "action_id") is { } extra)
+        {
+            return extra;
+        }
+
+        if (ValidateOptionalActionId(p) is { } actionErr)
+        {
+            return actionErr;
+        }
+
+        var mode = "set";
+        if (p.TryGetProperty("mode", out var modeElem))
+        {
+            if (modeElem.ValueKind != JsonValueKind.String
+                || modeElem.GetString() is not ("set" or "off"))
+            {
+                return "mode 必须是 set 或 off";
+            }
+
+            mode = modeElem.GetString()!;
+        }
+
+        if (mode == "off")
+        {
+            return CheckAllowedKeys(p, "mode", "action_id");
+        }
+
+        if (!TryGetNonEmptyString(p, "url", 1, 2048, out var url) || !IsAllowedStrictLoopbackOrHttpsUrl(url))
+        {
+            return "url 只允许 https://，或本机回环地址（127.0.0.1、[::1]、localhost）的 http://，且不能含 userinfo 或 # 片段";
+        }
+
+        if (p.TryGetProperty("method", out var methodElem))
+        {
+            if (methodElem.ValueKind != JsonValueKind.String
+                || methodElem.GetString() is not ("GET" or "POST"))
+            {
+                return "method 必须是 GET 或 POST";
+            }
+        }
+
+        if (p.TryGetProperty("body", out var bodyElem))
+        {
+            if (bodyElem.ValueKind != JsonValueKind.String
+                || bodyElem.GetString() is not ("json" or "text"))
+            {
+                return "body 必须是 json 或 text";
+            }
+        }
+
+        if (p.TryGetProperty("proxy_url", out var proxyElem) && proxyElem.ValueKind != JsonValueKind.Null)
+        {
+            if (proxyElem.ValueKind != JsonValueKind.String)
+            {
+                return "proxy_url 必须是字符串或 null";
+            }
+
+            var proxyUrl = proxyElem.GetString()!;
+            if (!string.IsNullOrEmpty(proxyUrl) && !IsAllowedStrictLoopbackOrHttpsUrl(proxyUrl))
+            {
+                return "proxy_url 只允许 https://，或本机回环地址（127.0.0.1、[::1]、localhost）的 http://，且不能含 userinfo 或 # 片段";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateProxySet(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "mode", "proxy_url", "action_id") is { } extra)
+        {
+            return extra;
+        }
+
+        if (ValidateOptionalActionId(p) is { } actionErr)
+        {
+            return actionErr;
+        }
+
+        var mode = "set";
+        if (p.TryGetProperty("mode", out var modeElem))
+        {
+            if (modeElem.ValueKind != JsonValueKind.String
+                || modeElem.GetString() is not ("set" or "off"))
+            {
+                return "mode 必须是 set 或 off";
+            }
+
+            mode = modeElem.GetString()!;
+        }
+
+        if (mode == "off")
+        {
+            return CheckAllowedKeys(p, "mode", "action_id");
+        }
+
+        if (!TryGetNonEmptyString(p, "proxy_url", 1, 2048, out var proxyUrl) || !IsAllowedStrictLoopbackOrHttpsUrl(proxyUrl))
+        {
+            return "proxy_url 只允许 https://，或本机回环地址（127.0.0.1、[::1]、localhost）的 http://，且不能含 userinfo 或 # 片段";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 严格校验机外见证 URL 与显式代理 URL（对齐 <c>ui/src/validation/baseUrl.ts</c>）：
+    /// 只允许 <c>https://</c>，以及严格原文匹配 <c>127.0.0.1</c>、<c>[::1]</c>、<c>localhost</c> 的 <c>http://</c>；
+    /// 拒绝 userinfo（<c>@</c>）、<c>#</c> 片段、反斜杠、空白、控制字符及非常规回环写法（如 <c>127.0.0.2</c>、<c>127.1</c>）。
+    /// </summary>
+    public static bool IsAllowedStrictLoopbackOrHttpsUrl(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        var trimmed = raw.Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 2048)
+        {
+            return false;
+        }
+
+        foreach (var c in trimmed)
+        {
+            if (char.IsWhiteSpace(c)
+                || char.IsControl(c)
+                || c == '\\'
+                || (c >= '\u200B' && c <= '\u200F')
+                || (c >= '\u202A' && c <= '\u202E')
+                || (c >= '\u2066' && c <= '\u2069')
+                || c == '\uFEFF')
+            {
+                return false;
+            }
+        }
+
+        var m = StrictUrlRx.Match(trimmed);
+        if (!m.Success)
+        {
+            return false;
+        }
+
+        var scheme = m.Groups[1].Value;
+        var authority = m.Groups[2].Value;
+        var rest = m.Groups[3].Value;
+        if (authority.Contains('@', StringComparison.Ordinal) || rest.Contains('#', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var hp = AuthorityHostPortRx.Match(authority);
+        if (!hp.Success)
+        {
+            return false;
+        }
+
+        var rawHost = hp.Groups[1].Value;
+        if (hp.Groups[2].Success && (!int.TryParse(hp.Groups[2].Value, out var port) || port < 1 || port > 65535))
+        {
+            return false;
+        }
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)
+            || !string.IsNullOrEmpty(uri.UserInfo)
+            || !string.IsNullOrEmpty(uri.Fragment)
+            || string.IsNullOrEmpty(uri.Host)
+            || uri.HostNameType == UriHostNameType.Unknown)
+        {
+            return false;
+        }
+
+        if (string.Equals(scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return string.Equals(rawHost, "127.0.0.1", StringComparison.Ordinal)
+            || string.Equals(rawHost, "[::1]", StringComparison.Ordinal)
+            || string.Equals(rawHost, "localhost", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // EnvVarRegex attribute relocated below
     [GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]{0,127}$", RegexOptions.CultureInvariant)]
     private static partial Regex EnvVarRegex();
+
+    [GeneratedRegex(@"^[A-Za-z0-9_-]{1,64}$", RegexOptions.CultureInvariant)]
+    private static partial Regex ActionIdRegex();
+
+    [GeneratedRegex(@"^(https?)://([^/?#]*)(.*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex StrictUrlRegex();
+
+    [GeneratedRegex(@"^(\[[0-9A-Fa-f:.]+\]|[^:\[\]]+)(?::(\d{1,5}))?$", RegexOptions.CultureInvariant)]
+    private static partial Regex AuthorityHostPortRegex();
 }

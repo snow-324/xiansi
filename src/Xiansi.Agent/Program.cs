@@ -19,6 +19,7 @@ internal static class Program
 
     public static async Task<int> Main(string[] args)
     {
+        _ = Xiansi.Common.Processes.ProcessHardening.ApplyStartupBaseline(Xiansi.Common.Processes.ProcessHardeningProfile.BackgroundService);
         Console.OutputEncoding = new UTF8Encoding(false);
         if (OperatingSystem.IsWindowsVersionAtLeast(8))
         {

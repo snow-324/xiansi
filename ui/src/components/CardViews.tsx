@@ -25,6 +25,8 @@ import { useState, type ReactNode } from 'react';
 import type { Card, CardActionSummary, CardActionTarget } from '../bridge/contract';
 import {
   cardStateLabel,
+  commandCategoryLabel,
+  shellLabel,
   consequenceLabel,
   escalationReasonLabel,
   formatBytes,
@@ -205,6 +207,7 @@ export function EscalationCardView({ card, handlers, busy, error, fresh }: CardV
   const [confirmSevere, setConfirmSevere] = useState(false);
   const severe = a?.consequences.filter((c) => SEVERE_CONSEQUENCES.has(c)) ?? [];
   const codes = splitNote(card.note);
+  const isRunCommand = card.origin === 'escalation:run_command' || a?.tool === 'run_command';
   const canApprove = !!a && isPending(card);
 
   const approve = () => (severe.length > 0 ? setConfirmSevere(true) : handlers?.confirm(card));
@@ -213,7 +216,7 @@ export function EscalationCardView({ card, handlers, busy, error, fresh }: CardV
     <article className={mergeClasses(s.card, s.esc, fresh && s.fresh)} data-testid={`card-${card.card_id}`} aria-label={`越权请求卡片 ${card.card_id}`}>
       <div className={s.head}>
         <Badge appearance="filled" color="warning">
-          越权请求
+          {isRunCommand ? '关键权限命令' : '越权请求'}
         </Badge>
         <StateBadge card={card} />
         {fresh && (
@@ -305,6 +308,61 @@ export function EscalationCardView({ card, handlers, busy, error, fresh }: CardV
 }
 
 function ActionDetails({ a }: { a: CardActionSummary }) {
+  const st = useStyles();
+  const isRunCommand = a.tool === 'run_command';
+  if (isRunCommand) {
+    const categories = a.categories ?? [];
+    return (
+      <>
+        <Step title="动作">
+          <span className={st.action} data-testid="field-tool">
+            {toolLabel(a.tool)}
+          </span>{' '}
+          <span className={st.id}>（{a.tool}）</span>
+        </Step>
+
+        <Step title="命令详情">
+          <KeyValues
+            items={[
+              ['解释器', <span data-testid="field-shell">{shellLabel(a.shell)}</span>],
+              ['工作目录', <span data-testid="field-working-dir"><UntrustedText text={a.working_dir ?? '—'} path /></span>],
+              [
+                '命中风险分类',
+                <span data-testid="field-categories">
+                  {categories.length > 0 ? categories.map((c) => commandCategoryLabel(c)).join('；') : '—'}
+                </span>,
+              ],
+              a.rules_version && ['规则版本', <span className={st.id}>{a.rules_version}</span>],
+            ]}
+          />
+          <pre className={st.preview} data-testid="field-command" aria-label="命令原文">
+            <UntrustedText text={a.command ?? ''} multiline showWarnings={false} />
+          </pre>
+          <PreviewWarnings text={a.command ?? ''} />
+        </Step>
+
+        {a.review_summary && (
+          <Step title="语法树摘要">
+            <div data-testid="field-review-summary">
+              <UntrustedText text={a.review_summary} multiline />
+            </div>
+          </Step>
+        )}
+
+        <Step title="审查模型意见（仅作参考意见，最终由你决定）">
+          <div data-testid="field-reviewer-verdict">
+            {a.reviewer_verdict ? (
+              <UntrustedText text={a.reviewer_verdict} multiline />
+            ) : (
+              <Text size={200} className={st.hint}>
+                暂无审查模型意见（审查模型仅作参考意见，最终由你决定）。
+              </Text>
+            )}
+          </div>
+        </Step>
+      </>
+    );
+  }
   const s = useStyles();
   const isMove = a.tool === 'move' && a.destination !== undefined;
   const hasContent = a.content_sha256 !== undefined || a.content_preview !== undefined;

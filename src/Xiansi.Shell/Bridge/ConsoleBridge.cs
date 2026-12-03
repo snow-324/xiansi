@@ -76,6 +76,17 @@ public sealed class ShellBridgeBackend : IBridgeBackend
 public sealed class ConsoleBridge : IDisposable
 {
     private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan ElevatedConfirmTimeout = TimeSpan.FromSeconds(125);
+
+    private static readonly HashSet<string> ElevatedConfirmationMethods = new(StringComparer.Ordinal)
+    {
+        "mode.set",
+        "integrity.accept",
+        "reviewer.set",
+        "settings.set_pre_quarantine",
+        "witness.set",
+        "proxy.set",
+    };
     private static readonly TimeSpan DefaultPollInterval = TimeSpan.FromSeconds(5);
 
     private static readonly HashSet<string> CardMutationMethods = new(StringComparer.Ordinal)
@@ -101,12 +112,15 @@ public sealed class ConsoleBridge : IDisposable
         "batches.reject_all",
         "alerts.ack",
         "breakers.reset",
+        "witness.set",
+        "proxy.set",
         "integrity.accept",
         "settings.set_pre_quarantine",
         "reviewer.set",
     };
 
     private readonly IBridgeBackend _backend;
+    private readonly IElevatedConfirmLauncher _elevatedConfirmLauncher;
     private readonly TimeProvider _clock;
     private readonly TimeSpan _pollInterval;
     private readonly Action<string> _log;
@@ -120,9 +134,16 @@ public sealed class ConsoleBridge : IDisposable
     private HashSet<long>? _knownAlertIds;
     private bool _disposed;
 
-    public ConsoleBridge(IBridgeBackend backend, TimeProvider? clock = null, TimeSpan? pollInterval = null, Action<string>? log = null)
+    public ConsoleBridge(
+        IBridgeBackend backend,
+        TimeProvider? clock = null,
+        TimeSpan? pollInterval = null,
+        Action<string>? log = null,
+        IElevatedConfirmLauncher? elevatedConfirmLauncher = null)
+
     {
         _backend = backend;
+        _elevatedConfirmLauncher = elevatedConfirmLauncher ?? new ShellExecuteElevatedConfirmLauncher();
         _clock = clock ?? TimeProvider.System;
         _pollInterval = pollInterval ?? DefaultPollInterval;
         _log = log ?? (_ => { });
@@ -285,11 +306,56 @@ public sealed class ConsoleBridge : IDisposable
         {
             var code = body["code"]?.GetValue<string>() ?? "internal_error";
             var msg = body["message"]?.GetValue<string>();
-            return FormatError(req.Id, code, msg);
+            if (code == "requires_elevation"
+                && ElevatedConfirmationMethods.Contains(req.Method)
+                && !req.Params.ContainsKey("action_id")
+                && body["action_id"]?.GetValue<string>() is { } actionId
+                && BridgeValidator.IsValidActionId(actionId))
+            {
+                var confirmRes = await _elevatedConfirmLauncher.LaunchAndWaitAsync(actionId, ElevatedConfirmTimeout, ct).ConfigureAwait(false);
+                switch (confirmRes.Status)
+                {
+                    case ElevatedConfirmStatus.Completed:
+                    {
+                        var retryParams = (JsonObject)req.Params.DeepClone();
+                        retryParams["action_id"] = actionId;
+                        using var retryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        retryCts.CancelAfter(DefaultRequestTimeout);
+                        var retryCall = await _backend.CallGuardAsync(req.Method, retryParams, retryCts.Token).ConfigureAwait(false);
+                        if (!retryCall.Connected || retryCall.Body == null)
+                        {
+                            return FormatError(req.Id, retryCall.ErrorCode ?? "guard_unavailable", retryCall.ErrorMessage);
+                        }
+
+                        body = retryCall.Body;
+                        if (body["ok"]?.GetValue<bool>() != true)
+                        {
+                            var retryCode = body["code"]?.GetValue<string>() ?? "internal_error";
+                            var retryMsg = body["message"]?.GetValue<string>();
+                            return FormatError(req.Id, retryCode, retryMsg);
+                        }
+
+                        break;
+                    }
+
+                    case ElevatedConfirmStatus.Cancelled:
+                        return FormatError(req.Id, "elevation_cancelled", "你已取消 Windows 提权确认，操作未执行");
+
+                    case ElevatedConfirmStatus.TimedOut:
+                        return FormatError(req.Id, "elevation_timeout", "提权确认已超时，请重新发起操作");
+
+                    default:
+                        return FormatError(req.Id, "elevation_failed", "无法拉起提权确认窗口（Xiansi.Confirm），请检查安装完整性");
+                }
+            }
+            else
+            {
+                return FormatError(req.Id, code, msg);
+            }
         }
 
         // 原样返回 Guard 结果，不做任何卡片文字净化或改写
-        var resultNode = body.DeepClone();
+        var resultNode = SanitizeGuardResultIfNeeded(req.Method, body);
         if (CardMutationMethods.Contains(req.Method))
         {
             EmitCardsChangedAfterMutation(req.Method, req.Params, body);
@@ -373,6 +439,21 @@ public sealed class ConsoleBridge : IDisposable
         }
 
         return FormatOk(req.Id, result);
+    }
+
+    /// <summary>防御性二次剥离：确保机外见证接口返回中绝不出现完整推送 URL、路径或密钥字段。</summary>
+    private static JsonNode SanitizeGuardResultIfNeeded(string method, JsonObject body)
+    {
+        var copy = (JsonObject)body.DeepClone();
+        if (method is "witness.get" or "witness.set" or "witness.test")
+        {
+            copy.Remove("url");
+            copy.Remove("push_url");
+            copy.Remove("secret");
+            copy.Remove("encrypted_url");
+        }
+
+        return copy;
     }
 
     /// <summary>防御性二次剥离：确保任何模型接口返回里绝对不可能出现 Key 或密文字段。</summary>
@@ -522,6 +603,12 @@ public sealed class ConsoleBridge : IDisposable
             },
             ["reviewer_configured"] = guardStatus?["reviewer_configured"]?.GetValue<bool>() == true,
             ["pre_quarantine"] = guardStatus?["pre_quarantine"]?.GetValue<bool>() == true,
+            ["audit_head"] = guardStatus?["audit_head"]?.DeepClone(),
+            ["witness"] = guardStatus?["witness"]?.DeepClone(),
+            ["full_access_witness_gap"] = guardStatus?["full_access_witness_gap"]?.GetValue<bool>() == true,
+            ["uac_baseline"] = guardStatus?["uac_baseline"]?.DeepClone(),
+            ["outbound_proxy"] = guardStatus?["outbound_proxy"]?.DeepClone(),
+            ["guard_service_alert"] = view.GuardServiceAlert,
         };
     }
 
@@ -601,7 +688,12 @@ public sealed class ConsoleBridge : IDisposable
                 st["pre_quarantine"]?.GetValue<bool>(),
                 st["pending_cards"]?.GetValue<int>(),
                 st["open_alerts"]?.GetValue<int>(),
-                st["reviewer_configured"]?.GetValue<bool>());
+                st["reviewer_configured"]?.GetValue<bool>(),
+                st["audit_head"]?.ToJsonString(),
+                st["witness"]?.ToJsonString(),
+                st["full_access_witness_gap"]?.GetValue<bool>(),
+                st["uac_baseline"]?.ToJsonString(),
+                st["outbound_proxy"]?.ToJsonString());
 
             var statusChanged = _lastGuardStatusFingerprint != null && _lastGuardStatusFingerprint != fingerprint;
             var firstPoll = _lastGuardStatusFingerprint == null;

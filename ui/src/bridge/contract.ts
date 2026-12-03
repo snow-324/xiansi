@@ -66,6 +66,9 @@ export type ShellErrorCode =
   | 'guard_unavailable'
   | 'core_unavailable'
   | 'timeout'
+  | 'elevation_cancelled'
+  | 'elevation_timeout'
+  | 'elevation_failed'
   | 'internal_error';
 
 export type GuardErrorCode =
@@ -81,7 +84,11 @@ export type GuardErrorCode =
   /** `reviewer.set`：这个 Guard 的审查器不支持在线配置。 */
   | 'reviewer_not_configurable'
   /** `reviewer.set`：审计写不进去，配置不改。 */
-  | 'audit_unavailable';
+  | 'audit_unavailable'
+  /** 需要经独立提权确认窗口（Xiansi.Confirm）确认。 */
+  | 'requires_elevation'
+  | 'elevation_invalid'
+  | 'not_locked';
 
 export interface BridgeEvent<E extends EventName = EventName> {
   v: typeof CONTRACT_VERSION;
@@ -215,7 +222,22 @@ export interface CardActionSummary {
   /** `free_zone_purge_after_retention`（自由区：到期清除）、`non_free_recycled_after_retention`（其他分区：到期移进回收站）。 */
   snapshot_policy?: string;
   /** 后果代码：`into_free_zone`、`autostart_location`、`creates_executable`、`overwrites_existing`、`modifies_non_free_file`、`exceeds_snapshot_limit`、`reads_forbidden_zone`。 */
+  /** 后果代码：`into_free_zone`、`autostart_location`、`creates_executable`、`overwrites_existing`、`modifies_non_free_file`、`exceeds_snapshot_limit`、`reads_forbidden_zone`。 */
   consequences: string[];
+  /** `run_command` 关键权限卡片：解释器（PowerShell / Cmd / Bash）。 */
+  shell?: string;
+  /** `run_command` 关键权限卡片：命令原文（不可信文本）。 */
+  command?: string;
+  /** `run_command` 关键权限卡片：工作目录（不可信文本）。 */
+  working_dir?: string;
+  /** `run_command` 关键权限卡片：命中的风险分类代码。 */
+  categories?: string[];
+  /** `run_command` 关键权限卡片：语法树摘要（不可信文本）。 */
+  review_summary?: string;
+  /** `run_command` 关键权限卡片：审查模型意见（仅作参考，不可信文本）。 */
+  reviewer_verdict?: string | null;
+  /** `run_command` 关键权限卡片：分类器规则版本。 */
+  rules_version?: string;
 }
 
 export interface CardActionTarget {
@@ -303,7 +325,10 @@ export interface PermissionStatus {
   expires_at: IsoTime | null;
   emergency_stopped: boolean;
   integrity_locked: boolean;
+  integrity_locked: boolean;
   lock_reason: string | null;
+  /** `mode.set(full_access)` 在未配置机外见证时附带 `["remote_witness_not_configured"]`。 */
+  warnings?: string[];
 }
 
 /**
@@ -329,6 +354,95 @@ export interface Alert {
   message: string;
 }
 
+export interface AuditHead {
+  seq: number;
+  short_hash: string;
+}
+
+export interface WitnessStatusSummary {
+  event_log: 'ok' | 'failing' | (string & {});
+  forged_detected: boolean;
+  remote: 'not_configured' | 'ok' | 'failing' | (string & {});
+  remote_last_ok_at: IsoTime | null;
+  pending_count: number;
+}
+
+export interface UacBaseline {
+  compliant: boolean;
+  enable_lua: number | null;
+  consent_prompt_behavior_admin: number | null;
+  prompt_on_secure_desktop: number | null;
+  error: string | null;
+}
+
+export interface OutboundProxyConfig {
+  ok?: boolean;
+  configured: boolean;
+  proxy_url: string | null;
+}
+
+export interface WitnessConfig {
+  ok?: boolean;
+  configured: boolean;
+  method: 'GET' | 'POST' | null;
+  body: 'json' | 'text' | null;
+  host: string | null;
+  use_proxy: boolean;
+  proxy_url: string | null;
+  last_ok_at: IsoTime | null;
+  last_error: string | null;
+  pending_count: number;
+}
+
+export type WitnessSetParams =
+  | { mode: 'off'; action_id?: string }
+  | {
+      mode?: 'set';
+      url: string;
+      method?: 'GET' | 'POST';
+      body?: 'json' | 'text';
+      proxy_url?: string | null;
+      action_id?: string;
+    };
+
+export interface WitnessTestResult {
+  ok?: boolean;
+  sent: boolean;
+  status_code: number | null;
+  error: string | null;
+}
+
+export type ProxySetParams =
+  | { mode: 'off'; action_id?: string }
+  | { mode?: 'set'; proxy_url: string; action_id?: string };
+
+export interface IntegrityConfigSummary {
+  zones: {
+    forbidden: string[];
+    self_paths: string[];
+    read_only: string[];
+    managed: string[];
+    free: string[];
+    user_profile: string;
+  };
+  auto_rules_count: number;
+  reviewer_configured: boolean;
+  witness_configured: boolean;
+  witness_mode: string;
+  mode: PermissionMode;
+}
+
+export interface IntegrityVerifyResult {
+  ok?: boolean;
+  audit: string;
+  intents?: string;
+  config: string;
+  integrity_locked?: boolean;
+  lock_reason?: string | null;
+  config_hash?: string | null;
+  config_summary?: IntegrityConfigSummary | null;
+}
+
 export interface Overview {
   generated_at: IsoTime;
   life: {
@@ -348,6 +462,18 @@ export interface Overview {
   connections: { guard: boolean; core: boolean; security_alert: string | null };
   reviewer_configured: boolean;
   pre_quarantine: boolean;
+  /** M7-2：当前审计链头（序号 + 16 位短哈希）。 */
+  audit_head?: AuditHead | null;
+  /** M7-2：本机事件日志与机外见证摘要。 */
+  witness?: WitnessStatusSummary | null;
+  /** M7-2：全权限已开但未配置机外见证的缺口标记。 */
+  full_access_witness_gap?: boolean;
+  /** M7-3：只读 UAC 基线自检结果。 */
+  uac_baseline?: UacBaseline | null;
+  /** M7-3：Guard 显式出站代理摘要。 */
+  outbound_proxy?: OutboundProxyConfig | null;
+  /** M7-4：Supervisor 服务模式下的 Guard Windows 服务告警。 */
+  guard_service_alert?: string | null;
 }
 
 // ============================================================================ 思考日志
@@ -527,7 +653,7 @@ export interface MethodMap {
   /** [Guard] `mode.get`。 */
   'mode.get': { params: Record<string, never>; result: PermissionStatus };
   /** [Guard] `mode.set`：`hours` 省略 = 一直开着；1–168。切回沙箱不带 `hours`。结果同 `mode.get`。 */
-  'mode.set': { params: { mode: 'sandbox' | 'full_access'; hours?: number }; result: PermissionStatus };
+  'mode.set': { params: { mode: 'sandbox' | 'full_access'; hours?: number; action_id?: string }; result: PermissionStatus };
 
   // ---------------------------------------------------------------- 活动模式与指令 [Core]
   /** [Core] 切换活动模式（与权限模式独立）。 */
@@ -591,9 +717,9 @@ export interface MethodMap {
   /** [Guard] `breakers.reset`。 */
   'breakers.reset': { params: { name: BreakerName }; result: { name: BreakerName } };
   /** [Guard] `integrity.verify`：`audit`、`config` 为 `ok` 或问题代码。 */
-  'integrity.verify': { params: Record<string, never>; result: { audit: string; config: string } };
+  'integrity.verify': { params: Record<string, never>; result: IntegrityVerifyResult };
   /** [Guard] `integrity.accept`：以当前配置重新登记哈希并解锁（断链只标注不修复）。结果同 `mode.get`。 */
-  'integrity.accept': { params: Record<string, never>; result: PermissionStatus };
+  'integrity.accept': { params: { action_id?: string }; result: PermissionStatus };
   /** [Guard] `settings.set_pre_quarantine`。 */
   'settings.set_pre_quarantine': { params: { enabled: boolean }; result: { pre_quarantine: boolean } };
 
@@ -634,6 +760,18 @@ export interface MethodMap {
    * 失败时原有配置字节级不变。
    */
   'reviewer.set': { params: ReviewerSetParams; result: ReviewerConfig };
+
+  // ---------------------------------------------------------------- 机外见证与显式代理 [Guard · M7-5]
+  /** [Guard] `witness.get`：只返回主机名与状态，永不返回完整推送 URL/路径/密钥。 */
+  'witness.get': { params: Record<string, never>; result: WitnessConfig };
+  /** [Guard] `witness.set`：配置或关闭机外 HTTPS 见证；可能触发提权确认。 */
+  'witness.set': { params: WitnessSetParams; result: WitnessConfig };
+  /** [Guard] `witness.test`：发送一次测试推送；永不回显 URL。 */
+  'witness.test': { params: Record<string, never>; result: WitnessTestResult };
+  /** [Guard] `proxy.get`：读取 Guard 显式出站代理。 */
+  'proxy.get': { params: Record<string, never>; result: OutboundProxyConfig };
+  /** [Guard] `proxy.set`：设置或关闭 Guard 显式出站代理；可能触发提权确认。 */
+  'proxy.set': { params: ProxySetParams; result: OutboundProxyConfig };
 }
 
 export type MethodName = keyof MethodMap;
@@ -675,10 +813,15 @@ export const METHOD_NAMES = [
   'models.set',
   'reviewer.get',
   'reviewer.set',
+  'witness.get',
+  'witness.set',
+  'witness.test',
+  'proxy.get',
+  'proxy.set',
 ] as const satisfies readonly MethodName[];
 
 /** 方法总数（M4 收尾：去掉 `models.set_reviewer`，加上 `reviewer.get` / `reviewer.set`，32 → 33）。 */
-export const METHOD_COUNT = 33;
+export const METHOD_COUNT = 38;
 
 /** 编译期检查：`MethodMap` 里的每个方法都列进了 `METHOD_NAMES`（漏列一个，这一行就过不了类型检查）。 */
 export const METHOD_TABLE_COMPLETE: Exclude<MethodName, (typeof METHOD_NAMES)[number]> extends never ? true : false = true;
