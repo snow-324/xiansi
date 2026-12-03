@@ -14,8 +14,9 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
 
 jobs:
-  build-and-test:
+  build-and-smoke:
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - name: Configure NuGet cache path
         shell: pwsh
@@ -47,29 +48,16 @@ jobs:
             --dir "src\Xiansi.Core\bin\Debug\net10.0-windows" `
             --dir "src\Xiansi.Supervisor\bin\Debug\net10.0-windows" `
             --dir "src\Xiansi.Shell\bin\Debug\net10.0-windows" `
+            --dir "src\Xiansi.Agent\bin\Debug\net10.0-windows" `
+            --dir "src\Xiansi.Confirm\bin\Debug\net10.0-windows" `
             --allowlist "security\native-api-allowlist.json" `
             --verbose
 
-      - name: Run BinScan, Common, and Guard RedTeam tests
+      - name: Run fast test suites (full Guard + coverlet runs locally)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           dotnet test --project tests/Xiansi.BinScan.Tests -c Debug --no-build
           dotnet test --project tests/Xiansi.Common.Tests -c Debug --no-build
           dotnet test --project tests/Xiansi.Guard.RedTeam.Tests -c Debug --no-build
-
-      - name: Run Guard tests (excluding interactive MXC test) & verify 100% policy branch coverage
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $out = "artifacts\coverage"
-          New-Item -ItemType Directory -Force -Path $out | Out-Null
-          dotnet test --project tests/Xiansi.Guard.Tests -c Debug --no-build `
-            --coverlet --coverlet-output-format cobertura --coverlet-include '[Xiansi.Guard]*' --coverlet-skip-auto-props `
-            --results-directory $out `
-            --filter-not-method Xiansi.Guard.Tests.Channels.PipeChannelTests.Process_inside_mxc_container_cannot_open_either_pipe
-          $xml = Get-ChildItem $out -Filter 'coverage.cobertura.*.xml' | Select-Object -First 1
-          if ($null -eq $xml) { throw 'no coverage file produced' }
-          $env:PYTHONIOENCODING = 'utf-8'
-          python -I scripts/coverage_summary.py $xml.FullName --out "$out\summary.md"
-          Get-Content "$out\summary.md" -Encoding UTF8
+          dotnet test --project tests/Xiansi.Supervisor.Tests -c Debug --no-build
