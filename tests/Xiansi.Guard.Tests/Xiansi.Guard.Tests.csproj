@@ -17,6 +17,9 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\Xiansi.Guard\Xiansi.Guard.csproj" />
+    <ProjectReference Include="..\..\src\Xiansi.Agent\Xiansi.Agent.csproj" />
+    <ProjectReference Include="..\..\src\Xiansi.Confirm\Xiansi.Confirm.csproj" />
+    <ProjectReference Include="..\..\tools\Xiansi.BinScan\Xiansi.BinScan.csproj" />
     <ProjectReference Include="..\..\src\Xiansi.Analyzers\Xiansi.Analyzers.csproj" />
     <ProjectReference Include="..\Xiansi.Guard.TestHost\Xiansi.Guard.TestHost.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>

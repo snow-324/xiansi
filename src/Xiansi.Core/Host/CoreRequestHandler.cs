@@ -416,7 +416,7 @@ public sealed partial class CoreRequestHandler
                 ["main"] = mainEp != null ? BuildTierConfigJson(mainEp) : null,
                 ["deep"] = deepEp != null ? BuildTierConfigJson(deepEp) : null,
             },
-            ["reviewer"] = "off",
+
         };
     }
 

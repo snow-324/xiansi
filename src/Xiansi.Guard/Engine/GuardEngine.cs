@@ -44,6 +44,10 @@ public sealed class GuardServices
     public IEventLogWitness EventLogWitness { get; init; } = new NoOpEventLogWitness();
     public IRemoteWitnessTransport RemoteWitness { get; init; } = new HttpRemoteWitnessTransport();
     public IElevatedConfirmationVerifier ElevatedConfirmation { get; init; } = new AllowInConsoleTestElevatedVerifier();
+    public Policy.Commands.ICommandClassifier? CommandClassifier { get; init; }
+    public ICommandExecutor? CommandExecutor { get; init; }
+    public IUacBaselineProbe UacProbe { get; init; } = new WindowsUacBaselineProbe();
+    public ICrossIdentityQuarantine CrossIdentityQuarantine { get; init; } = new Win32CrossIdentityQuarantine();
 }
 
 /// <summary>调用方信息（由通道层填写，大脑无法伪造）。</summary>
@@ -382,7 +386,7 @@ public sealed partial class GuardEngine : IDisposable
         {
             var cur = Volatile.Read(ref _stopState);
             var next = (((cur >> 1) + 1) << 1) | 1L;
-            if (Interlocked.CompareExchange(ref _stopState, next, cur) == cur)
+            if (Interlocked.CompareExchange(ref _stopState, next, cur) == cur && SignalActiveCommandsCancelled())
             {
                 return;
             }

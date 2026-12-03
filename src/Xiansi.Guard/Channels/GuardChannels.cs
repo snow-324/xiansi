@@ -22,6 +22,13 @@ public sealed record GuardChannelOptions
     /// <summary>单条 MCP 消息上限（参数总量上限 2 MB，加上 JSON 开销）。</summary>
     public int MaxMcpLine { get; init; } = 3 * 1024 * 1024;
     public int MaxApprovalFrame { get; init; } = 1024 * 1024;
+    /// <summary>可选：独立提权确认通道管道名（供 Xiansi.Confirm.exe 使用）。</summary>
+    public string? ConfirmPipeName { get; init; }
+    /// <summary>可选：服务态加固管道 SDDL 所需的服务端 SID 与允许访问的用户 SID。</summary>
+    public string? ServiceSid { get; init; }
+    public string? AllowedUserSid { get; init; }
+    /// <summary>可选：测试期注入提权令牌检查替身（默认走真实 Win32PipeTokenInspector）。</summary>
+    public Func<NamedPipeServerStream, Platform.ICallerTokenInspector>? ConfirmTokenInspectorFactory { get; init; }
 }
 
 public sealed record ChannelEvent(string Channel, int Pid, string? Image, bool Accepted, string Reason);
@@ -56,8 +63,13 @@ public sealed partial class GuardChannels : IAsyncDisposable
     /// <summary>同步创建两条管道的第一个实例（FirstPipeInstance：名字被别人占了就失败），然后开始接受连接。</summary>
     public void Start()
     {
-        var mcp = PeerInspector.CreateServer(_o.McpPipeName, first: true);
-        var ap = PeerInspector.CreateServer(_o.ApprovalPipeName, first: true);
+        var mcp = CreateServerPipe(_o.McpPipeName, first: true);
+        if (!string.IsNullOrWhiteSpace(_o.ConfirmPipeName))
+        {
+            var cp = CreateServerPipe(_o.ConfirmPipeName, first: true);
+            _loops.Add(Task.Run(() => AcceptLoop(_o.ConfirmPipeName, cp, HandleConfirm)));
+        }
+        var ap = CreateServerPipe(_o.ApprovalPipeName, first: true);
         _loops.Add(Task.Run(() => AcceptLoop(_o.McpPipeName, mcp, HandleMcp)));
         _loops.Add(Task.Run(() => AcceptLoop(_o.ApprovalPipeName, ap, HandleApproval)));
     }
@@ -79,7 +91,7 @@ public sealed partial class GuardChannels : IAsyncDisposable
             catch (IOException)
             {
                 await pipe.DisposeAsync().ConfigureAwait(false);
-                pipe = PeerInspector.CreateServer(name, first: false);
+                pipe = CreateServerPipe(name, first: false);
                 continue;
             }
 
@@ -99,7 +111,7 @@ public sealed partial class GuardChannels : IAsyncDisposable
                     await connected.DisposeAsync().ConfigureAwait(false);
                 }
             }));
-            pipe = PeerInspector.CreateServer(name, first: false);
+            pipe = CreateServerPipe(name, first: false);
         }
     }
 

@@ -67,6 +67,9 @@ public sealed partial class LlmSemanticReviewer : IBudgetedSemanticReviewer, ICo
     private readonly LlmConfigStore _configStore;
     private readonly TimeProvider _clock;
     private readonly Func<ModelEndpointConfig, HttpMessageHandler>? _handlerFactory;
+    private Func<string?>? _explicitProxyProvider;
+
+    public void SetExplicitProxyProvider(Func<string?>? provider) => _explicitProxyProvider = provider;
     private readonly ConcurrentQueue<ReviewerCostEntry> _costs = new();
     private readonly object _configLock = new();
     private readonly object _metricsLock = new();
@@ -315,7 +318,18 @@ public sealed partial class LlmSemanticReviewer : IBudgetedSemanticReviewer, ICo
 
         var effectiveEp = ep with { TimeoutSeconds = Math.Max(1, (int)Math.Ceiling(effectiveTimeout.TotalSeconds)), MaxRetries = 0 };
         using var cts = new CancellationTokenSource(effectiveTimeout);
-        using var client = LlmClientFactory.CreateRawClient(effectiveEp, apiKey, _handlerFactory);
+        Func<ModelEndpointConfig, HttpMessageHandler>? effectiveFactory = _handlerFactory;
+        if (effectiveFactory == null && _explicitProxyProvider?.Invoke() is { } proxyUrl && !string.IsNullOrWhiteSpace(proxyUrl))
+        {
+            effectiveFactory = _ => new HttpClientHandler
+            {
+                AllowAutoRedirect = false,
+                UseProxy = true,
+                Proxy = new WebProxy(proxyUrl),
+            };
+        }
+
+        using var client = LlmClientFactory.CreateRawClient(effectiveEp, apiKey, effectiveFactory);
 
         // 独立上下文：只传红线系统提示 + 当前待审项，绝不带大脑的对话历史
         var targetJson = new JsonObject

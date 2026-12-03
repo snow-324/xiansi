@@ -105,7 +105,8 @@ public sealed class ToolProvenanceRegistry
         r.Register("move", MemoryProvenance.LocalObservation);
         r.Register("request_delete_file", MemoryProvenance.LocalObservation);
         r.Register("card_status", MemoryProvenance.LocalObservation);
-        r.Register("run_command", MemoryProvenance.LocalObservation);
+        // 第 54 条（M7-3）：run_command 输出一律按外部不可信来源处理，不设纯本机例外
+        r.Register("run_command", MemoryProvenance.ExternalWeb);
         // Core 自己的定闹钟工具
         r.Register("set_alarm", MemoryProvenance.LocalObservation);
         return r;

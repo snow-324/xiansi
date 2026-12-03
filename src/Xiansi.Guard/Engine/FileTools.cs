@@ -58,6 +58,8 @@ public sealed partial class GuardEngine
             ["audit_head"] = BuildAuditHeadJson(),
             ["witness"] = BuildWitnessStatusJson(),
             ["full_access_witness_gap"] = mode == PermissionMode.FullAccess && !IsRemoteWitnessConfigured(),
+            ["uac_baseline"] = BuildUacBaselineJson(),
+            ["outbound_proxy"] = BuildExplicitProxyViewJson(),
         };
         if (_svc.Reviewer is ISemanticReviewerMetrics rm)
         {
@@ -155,7 +157,25 @@ public sealed partial class GuardEngine
         body["text"] = Encoding.UTF8.GetString(bytes);
         body["truncated"] = truncated;
         // 外部内容一律是「数据」，带上来源，供 M3 的污点标记使用
-        body["provenance"] = new JsonObject { ["source"] = "file", ["zone"] = zone.Zone.ToString(), ["path"] = rp.FullPath };
+        // 外部内容一律是「数据」，带上来源，供 M3 的污点标记使用；第 57 条：带 MotW (ZoneId >= 3) 的下载文件标为外部不可信来源
+        var motw = TryReadMarkOfTheWebZoneId(rp.FullPath);
+        if (motw is >= 3)
+        {
+            body["tainted"] = true;
+            body["provenance"] = new JsonObject
+            {
+                ["source"] = "external_web",
+                ["zone"] = zone.Zone.ToString(),
+                ["path"] = rp.FullPath,
+                ["from_internet"] = true,
+                ["zone_id"] = motw.Value,
+                ["tainted"] = true,
+            };
+        }
+        else
+        {
+            body["provenance"] = new JsonObject { ["source"] = "file", ["zone"] = zone.Zone.ToString(), ["path"] = rp.FullPath };
+        }
         return ToolOutcome.Ok(body);
     }
 

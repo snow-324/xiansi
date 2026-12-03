@@ -22,3 +22,14 @@ GetPriorityClass
 GetNamedPipeServerProcessId
 GetNamedPipeServerSessionId
 WINDOW_STYLE
+CloseHandle
+ConvertSidToStringSid
+CreateFile
+FILE_CREATION_DISPOSITION
+FILE_FLAGS_AND_ATTRIBUTES
+FILE_SHARE_MODE
+GetSecurityInfo
+LocalFree
+OBJECT_SECURITY_INFORMATION
+SE_OBJECT_TYPE
+WIN32_ERROR

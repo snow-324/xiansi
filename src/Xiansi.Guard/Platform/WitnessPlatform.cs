@@ -16,10 +16,10 @@ using Xiansi.Guard.Policy;
 namespace Xiansi.Guard.Platform;
 
 /// <summary>高敏操作提权确认请求（ADR-036 第 5 节预留，M7-3 接入真实 Xiansi.Confirm High IL 校验）。</summary>
-public sealed record ElevatedConfirmationRequest(string Action, string Summary, string? ConfigHash = null);
+public sealed record ElevatedConfirmationRequest(string Action, string Summary, string? ConfigHash = null, string? ActionId = null);
 
 /// <summary>高敏操作提权确认结果。</summary>
-public sealed record ElevatedConfirmationResult(bool Allowed, string? Reason = null);
+public sealed record ElevatedConfirmationResult(bool Allowed, string? Reason = null, string? ActionId = null, DateTimeOffset? ExpiresAt = null);
 
 /// <summary>高敏操作提权确认验证接口（测试与开发期使用免 UAC 替身）。</summary>
 public interface IElevatedConfirmationVerifier

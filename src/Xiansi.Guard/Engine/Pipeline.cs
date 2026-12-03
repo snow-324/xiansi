@@ -69,6 +69,11 @@ public sealed partial class GuardEngine
         }
 
         // 4. 申请删除走两段式：第一段持锁检查并快照 → 锁外语义审查 → 第二段重新持锁核对并执行
+        if (def.Name == "run_command")
+        {
+            return CallRunCommandTwoPhase(def, args, ctx);
+        }
+
         if (def.Name == "request_delete_file")
         {
             return CallRequestDeleteTwoPhase(def, args, ctx);
@@ -260,7 +265,8 @@ public sealed partial class GuardEngine
         }
 
         var isReviewerSet = string.Equals(method, "reviewer.set", StringComparison.Ordinal);
-        var isWitnessSet = string.Equals(method, "witness.set", StringComparison.Ordinal);
+        var isWitnessSet = string.Equals(method, "witness.set", StringComparison.Ordinal)
+            || string.Equals(method, "proxy.set", StringComparison.Ordinal);
         foreach (var (k, v) in args.Take(16))
         {
             if (IsSensitiveArgName(k)

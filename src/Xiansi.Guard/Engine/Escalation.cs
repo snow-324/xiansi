@@ -401,7 +401,9 @@ public sealed partial class GuardEngine
         {
             ThrowIfEmergencyStopped();
             // 重新走一遍完整流水线：参数校验 → 规范化与链接检查 → 分区（换成「已获批准」）→ 目标核对 → 执行 → 核验 → 审计
-            outcome = def.Schema.Validate(args) is { } err ? ToolOutcome.Denied("invalid_args", err) : def.Handler(this, new ToolArgs(args), ctx);
+            outcome = def.Name == "run_command"
+                ? ExecuteApprovedRunCommand(p, args)
+                : def.Schema.Validate(args) is { } err ? ToolOutcome.Denied("invalid_args", err) : def.Handler(this, new ToolArgs(args), ctx);
         }
         catch (EscalationTargetChanged ex)
         {
