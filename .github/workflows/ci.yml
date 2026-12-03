@@ -67,7 +67,7 @@ jobs:
           dotnet test --project tests/Xiansi.Guard.Tests -c Debug --no-build `
             --coverlet --coverlet-output-format cobertura --coverlet-include '[Xiansi.Guard]*' --coverlet-skip-auto-props `
             --results-directory $out `
-            -- -nomethod Xiansi.Guard.Tests.Channels.PipeChannelTests.Process_inside_mxc_container_cannot_open_either_pipe
+            --filter-not-method Xiansi.Guard.Tests.Channels.PipeChannelTests.Process_inside_mxc_container_cannot_open_either_pipe
           $xml = Get-ChildItem $out -Filter 'coverage.cobertura.*.xml' | Select-Object -First 1
           if ($null -eq $xml) { throw 'no coverage file produced' }
           $env:PYTHONIOENCODING = 'utf-8'
