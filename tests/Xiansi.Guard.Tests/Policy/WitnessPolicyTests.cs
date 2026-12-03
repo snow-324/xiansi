@@ -147,6 +147,20 @@ public sealed class WitnessPolicyTests
         var rReanchored = WitnessPolicy.EvaluateWitnessLog([cp5, cp8Epoch2], TestKey, dirId, 2, 8, s => s == 8 ? h8 : new string('x', 64));
         Assert.True(rReanchored.Ok);
         Assert.False(rReanchored.ForgedDetected);
+
+        // 泛洪致盲防护（expectExistingWitness=true 且找不到任何合法 MAC 锚点）
+        var rFloodForged = WitnessPolicy.EvaluateWitnessLog([forged], TestKey, dirId, 1, 5, _ => h5, expectExistingWitness: true, scanTruncated: false);
+        Assert.False(rFloodForged.Ok);
+        Assert.Equal("witness_flood_or_missing", rFloodForged.Reason);
+        Assert.True(rFloodForged.ForgedDetected);
+
+        var rFloodTruncated = WitnessPolicy.EvaluateWitnessLog(["unrelated_noise"], TestKey, dirId, 1, 5, _ => h5, expectExistingWitness: true, scanTruncated: true);
+        Assert.False(rFloodTruncated.Ok);
+        Assert.Equal("witness_flood_or_missing", rFloodTruncated.Reason);
+        Assert.False(rFloodTruncated.ForgedDetected);
+
+        var rEmptyWithExpect = WitnessPolicy.EvaluateWitnessLog([], TestKey, dirId, 1, 5, _ => h5, expectExistingWitness: true, scanTruncated: false);
+        Assert.True(rEmptyWithExpect.Ok);
     }
 
     [Fact]

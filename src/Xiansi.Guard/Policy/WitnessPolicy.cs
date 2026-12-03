@@ -169,6 +169,8 @@ public static class WitnessPolicy
     /// 启动核验：对本数据目录对应的全部事件日志条目先验 MAC 再对账。
     /// - MAC 无效的同源伪造条目计入 ForgedCount 但不污染合法链头；
     /// - 仅核对最新有效代际（epoch）的检查点，避免重新锚定后旧代际自锁；
+    /// - 若已有历史见证记录（expectExistingWitness=true）却在扫描窗口内找不到任何合法 MAC 锚点且存在同源伪造或扫描截断，
+    ///   按失败即关闭判定 witness_flood_or_missing，防止同用户泛洪致盲；
     /// - 若有效代际高于当前库代际、数据库 seq 回退、数据库缺失或对应 seq 哈希不一致，判定 witness_mismatch。
     /// </summary>
     public static WitnessVerificationResult EvaluateWitnessLog(
@@ -177,7 +179,9 @@ public static class WitnessPolicy
         string dataDirId,
         long currentEpoch,
         long dbLastSeq,
-        Func<long, string?> lookupHashBySeq)
+        Func<long, string?> lookupHashBySeq,
+        bool expectExistingWitness = false,
+        bool scanTruncated = false)
     {
         var valid = new List<WitnessCheckpoint>();
         var forgedCount = 0;
@@ -196,6 +200,17 @@ public static class WitnessPolicy
 
         if (valid.Count == 0)
         {
+            if (expectExistingWitness && (forgedCount > 0 || scanTruncated))
+            {
+                return new WitnessVerificationResult(
+                    Ok: false,
+                    Reason: "witness_flood_or_missing",
+                    ForgedDetected: forgedCount > 0,
+                    ForgedCount: forgedCount,
+                    HighestValidEpoch: 0,
+                    HighestValidSeq: 0);
+            }
+
             return new WitnessVerificationResult(
                 Ok: true,
                 Reason: null,

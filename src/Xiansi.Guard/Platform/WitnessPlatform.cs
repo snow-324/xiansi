@@ -200,7 +200,7 @@ public sealed unsafe class WindowsEventLogWitness(string sourceName = WindowsEve
     public IReadOnlyList<string> ReadRecent(int maxCount, out string? error)
     {
         error = null;
-        var count = Math.Clamp(maxCount, 1, 500);
+        var count = Math.Clamp(maxCount, 1, 4000);
         var escapedSource = sourceName.Replace("'", "&apos;", StringComparison.Ordinal);
         var psi = new ProcessStartInfo("wevtutil.exe")
         {

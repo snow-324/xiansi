@@ -487,6 +487,14 @@ public sealed class AuditLog
                     }
                     else
                     {
+                        if (kind == "reconciled"
+                            && ((root.TryGetProperty("emergency_stopped", out var esEl) && esEl.ValueKind == JsonValueKind.True)
+                                || (root.TryGetProperty("integrity_locked", out var ilEl) && ilEl.ValueKind == JsonValueKind.True)))
+                        {
+                            // 急停或完整性锁定期间对账跳过了破坏性清理，意图仍合法处于 begun 状态，不视为已终结
+                            continue;
+                        }
+
                         var keyName = kind == "intent_ended" ? "intent_id" : "intent";
                         if (root.TryGetProperty(keyName, out var idEl) && idEl.ValueKind == JsonValueKind.String)
                         {

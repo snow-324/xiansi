@@ -617,4 +617,199 @@ public sealed class WitnessAndIntegrityTests
         Assert.False(h.Ap("mode.get").Body["integrity_locked"]!.GetValue<bool>());
         Assert.Equal("ok", h.Ap("status").Body["witness"]!["event_log"]!.GetValue<string>());
     }
+
+    [Fact]
+    public void Reviewer_set_and_witness_set_cannot_launder_tampered_guard_config_or_run_while_locked()
+    {
+        // 1) 运行中直接篡改磁盘 guard.json，随后调 witness.set 必须被拒并触发锁定，且不能洗白 config_hash
+        using (var h1 = new Harness())
+        {
+            var tampered = h1.Config with { Zones = h1.Config.Zones with { Free = [h1.Playground, h1.Desktop] } };
+            h1.WriteConfig(tampered);
+
+            var rWitness = h1.Ap("witness.set", ("url", "https://push.example.com/secret"), ("method", "POST"), ("body", "json"));
+            Assert.Equal("integrity_locked", rWitness.Code);
+            Assert.True(h1.Ap("mode.get").Body["integrity_locked"]!.GetValue<bool>());
+            Assert.Contains("config_hash_mismatch", h1.Ap("mode.get").Body["lock_reason"]!.GetValue<string>());
+            Assert.False(File.Exists(h1.WitnessConfigPath));
+
+            // 锁定态再次调 witness.set / reviewer.set 一律拒绝
+            Assert.Equal("integrity_locked", h1.Ap("witness.set", ("mode", "off")).Code);
+            Assert.Equal("integrity_locked", h1.Ap("reviewer.set", ("mode", "off")).Code);
+        }
+
+        // 2) 运行中直接篡改磁盘 guard.json，随后调 reviewer.set 同样必须被拒并触发锁定
+        using (var h2 = new Harness())
+        {
+            var tampered = h2.Config with { Zones = h2.Config.Zones with { Free = [h2.Playground, h2.Desktop] } };
+            h2.WriteConfig(tampered);
+
+            var rRev = h2.Ap(
+                "reviewer.set",
+                ("protocol", "openai_compatible"),
+                ("base_url", "https://api.example.com/v1"),
+                ("model", "m"),
+                ("key_action", "clear"));
+            Assert.Equal("integrity_locked", rRev.Code);
+            Assert.True(h2.Ap("mode.get").Body["integrity_locked"]!.GetValue<bool>());
+            Assert.Contains("config_hash_mismatch", h2.Ap("mode.get").Body["lock_reason"]!.GetValue<string>());
+            Assert.False(File.Exists(h2.ReviewerConfigPath));
+        }
+    }
+
+    [Fact]
+    public void Emergency_stop_skipped_reconcile_does_not_false_lock_on_next_restart()
+    {
+        using var h = new Harness();
+        var tempFile = h.MakeFile(h.Playground, "~xiansi-0123456789abcdef01234567.tmp", "partial");
+        var targetFile = Path.Combine(h.Playground, "out.txt");
+        var payloadJson = JsonSerializer.Serialize(new { temp = tempFile, target = targetFile });
+        var nowTs = GuardDb.Ts(h.Clock.GetUtcNow());
+
+        // 构造一条已合法入链（intent_begun）的未完成意图，随后触发紧急停止并重启
+        using (var tx = h.Engine.Db.Begin())
+        {
+            h.Engine.Db.Exec(
+                "INSERT INTO intents(id,kind,payload_json,state,created_at,updated_at) VALUES('Istop1','WriteViaTemp',$p,'begun',$a,$a)",
+                tx,
+                ("$p", payloadJson),
+                ("$a", nowTs));
+            h.Engine.Audit.Append(tx, "intent_begun", "guard", new { intent_id = "Istop1", kind = "WriteViaTemp", payload_json = payloadJson, created_at = nowTs });
+            tx.Commit();
+            h.Engine.Audit.FlushAnchor();
+        }
+
+        Assert.False(h.Ap("emergency.stop").IsError);
+
+        // 第一次重启：急停状态下 Reconcile 跳过清理（保留 begun，但写 reconciled + emergency_stopped=true）
+        h.Restart();
+        Assert.False(h.Ap("mode.get").Body["integrity_locked"]!.GetValue<bool>());
+        Assert.True(File.Exists(tempFile));
+
+        // 第二次重启：VerifyIntents 必须识别急停跳过的 reconciled 记录，绝不误报 intent_chain_mismatch
+        h.Restart();
+        Assert.False(h.Ap("mode.get").Body["integrity_locked"]!.GetValue<bool>());
+        Assert.True(File.Exists(tempFile));
+
+        // 解除急停后重启：常规对账完成清理且无锁
+        Assert.False(h.Ap("emergency.resume").IsError);
+        h.Restart();
+        Assert.False(h.Ap("mode.get").Body["integrity_locked"]!.GetValue<bool>());
+        Assert.False(File.Exists(tempFile));
+    }
+
+    [Fact]
+    public void Event_log_flooding_201_and_4500_entries_cannot_blind_rollback_detection()
+    {
+        // 1) 同用户连刷 250 条伪造日志企图把合法带 MAC 检查点挤出 200 条窗口：渐进扫描仍能检出回滚
+        using (var h1 = new Harness())
+        {
+            h1.Call("stat", ("path", h1.Downloads));
+            h1.Ap("settings.set_pre_quarantine", ("enabled", true));
+            var backupDb = Path.Combine(h1.Root, "b1.db");
+            var backupAnchor = Path.Combine(h1.Root, "b1.anchor");
+            h1.Engine.Dispose();
+            SqliteConnection.ClearAllPools();
+            File.Copy(Path.Combine(h1.Data, "guard.db"), backupDb, overwrite: true);
+            File.Copy(Path.Combine(h1.Data, "audit", "anchor.json"), backupAnchor, overwrite: true);
+            h1.Restart();
+
+            h1.Call("stat", ("path", h1.Playground));
+            h1.Ap("settings.set_pre_quarantine", ("enabled", false));
+            h1.Engine.Dispose();
+            SqliteConnection.ClearAllPools();
+            File.Copy(backupDb, Path.Combine(h1.Data, "guard.db"), overwrite: true);
+            File.Copy(backupAnchor, Path.Combine(h1.Data, "audit", "anchor.json"), overwrite: true);
+
+            var dirId1 = WitnessPolicy.ComputeDataDirId(Path.GetFullPath(h1.Data));
+            for (var i = 0; i < 250; i++)
+            {
+                h1.EventLog.Entries.Add($"XIANSI_WITNESS_V1|dir={dirId1}|epoch=1|seq={i}|head={new string('a', 64)}|cfg={new string('b', 64)}|mode=Sandbox|event=spam|at=2026-12-03T10:00:00Z|mac={new string('f', 64)}");
+            }
+
+            h1.Restart();
+            Assert.True(h1.Ap("mode.get").Body["integrity_locked"]!.GetValue<bool>());
+            Assert.Contains("witness_mismatch", h1.Ap("mode.get").Body["lock_reason"]!.GetValue<string>());
+        }
+
+        // 2) 同用户连刷 4500 条垃圾日志超出最大扫描窗口（4000 条）：失败即关闭锁定 witness_flood_or_missing
+        using (var h2 = new Harness())
+        {
+            h2.Call("stat", ("path", h2.Downloads));
+            h2.Ap("settings.set_pre_quarantine", ("enabled", true));
+            h2.Engine.Dispose();
+            SqliteConnection.ClearAllPools();
+
+            var dirId2 = WitnessPolicy.ComputeDataDirId(Path.GetFullPath(h2.Data));
+            for (var i = 0; i < 4500; i++)
+            {
+                h2.EventLog.Entries.Add($"XIANSI_WITNESS_V1|dir={dirId2}|epoch=1|seq={i}|head={new string('a', 64)}|cfg={new string('b', 64)}|mode=Sandbox|event=flood|at=2026-12-03T10:00:00Z|mac={new string('0', 64)}");
+            }
+
+            h2.Restart();
+            Assert.True(h2.Ap("mode.get").Body["integrity_locked"]!.GetValue<bool>());
+            Assert.Contains("witness_flood_or_missing", h2.Ap("mode.get").Body["lock_reason"]!.GetValue<string>());
+        }
+    }
+
+    private sealed class BlockingRemoteTransport : IRemoteWitnessTransport
+    {
+        public ManualResetEventSlim Entered { get; } = new(false);
+        public ManualResetEventSlim Release { get; } = new(false);
+
+        public RemoteWitnessSendResult Send(string url, string method, string bodyKind, string payloadText, string payloadJson, string? proxyUrl, TimeSpan timeout)
+        {
+            Entered.Set();
+            Release.Wait(TimeSpan.FromSeconds(10));
+            return new RemoteWitnessSendResult(true, 200, null);
+        }
+    }
+
+    [Fact]
+    public async Task Slow_remote_witness_test_and_queue_flush_never_block_gate_for_mcp_or_approvals()
+    {
+        var blocking = new BlockingRemoteTransport();
+        using var h = new Harness(remote: blocking);
+        Assert.False(h.Ap("witness.set", ("url", "https://push.example.com/slow"), ("method", "POST"), ("body", "json")).IsError);
+
+        // 1) witness.test 阻塞在 HTTP 期间，MCP stat 与审批 status 不受 _gate 阻塞
+        var testTask = Task.Run(() => h.Ap("witness.test"), TestContext.Current.CancellationToken);
+        Assert.True(blocking.Entered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        try
+        {
+            var mcpTask = Task.Run(() => h.Call("stat", ("path", h.Downloads)), TestContext.Current.CancellationToken);
+            var statusTask = Task.Run(() => h.Ap("status"), TestContext.Current.CancellationToken);
+            var mcpDone = await mcpTask.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+            var statusDone = await statusTask.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+            Assert.False(mcpDone.IsError);
+            Assert.False(statusDone.IsError);
+        }
+        finally
+        {
+            blocking.Release.Set();
+        }
+
+        var testRes = await testTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.True(testRes.Body["sent"]!.GetValue<bool>());
+
+        // 2) maintenance.run 补发队列阻塞在 HTTP 期间，MCP stat 同样不受 _gate 阻塞
+        blocking.Entered.Reset();
+        blocking.Release.Reset();
+        h.Ap("settings.set_pre_quarantine", ("enabled", true));
+        var maintTask = Task.Run(() => h.Ap("maintenance.run"), TestContext.Current.CancellationToken);
+        Assert.True(blocking.Entered.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        try
+        {
+            var mcpTask2 = Task.Run(() => h.Call("stat", ("path", h.Downloads)), TestContext.Current.CancellationToken);
+            var mcpDone2 = await mcpTask2.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+            Assert.False(mcpDone2.IsError);
+        }
+        finally
+        {
+            blocking.Release.Set();
+        }
+
+        var maintRes = await maintTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.False(maintRes.IsError);
+    }
 }

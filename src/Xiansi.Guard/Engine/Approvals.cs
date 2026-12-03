@@ -99,12 +99,19 @@ public sealed partial class GuardEngine
             return FinalizeApprovalAudit(method, args, ToolOutcome.Denied("invalid_args", err));
         }
 
+        // ADR-032：witness.test 的 HTTP 发送在 _gate 锁外执行，避免慢网络阻塞审批与 MCP 管道
+        if (method == "witness.test")
+        {
+            return ApproveWitnessTestOutsideGate(args);
+        }
+
         // 要求 2：emergency.stop 进来后，先不拿 _gate、用原子操作设停止标记，再拿锁持久化并写审计
         if (method == "emergency.stop")
         {
             SignalEmergencyStopAtomic();
         }
 
+        ToolOutcome finalized;
         lock (_gate)
         {
             ToolOutcome outcome;
@@ -122,8 +129,15 @@ public sealed partial class GuardEngine
                 outcome = ToolOutcome.Denied("internal_error", ex.GetType().Name + ": " + ex.Message);
             }
 
-            return FinalizeApprovalAudit(method, args, outcome);
+            finalized = FinalizeApprovalAudit(method, args, outcome);
         }
+
+        if (method == "maintenance.run" && !finalized.IsError)
+        {
+            FlushRemoteWitnessQueue();
+        }
+
+        return finalized;
     }
 
     private ToolOutcome FinalizeApprovalAudit(string method, IReadOnlyDictionary<string, JsonElement>? args, ToolOutcome outcome)
@@ -486,7 +500,7 @@ public sealed partial class GuardEngine
         var newEpoch = Math.Max(CurrentWitnessEpoch(), _highestObservedValidEpoch) + 1;
         using (var tx = _db.Begin())
         {
-            _db.SetMeta("config_hash", compositeHash, tx);
+            UpdateCompositeConfigBaseline(tx, guardHash);
             _db.SetMeta("baseline_confirmed", "1", tx);
             _db.SetMeta("witness_epoch", newEpoch.ToString(CultureInfo.InvariantCulture), tx);
             SaveMode(t.State, tx);
@@ -573,7 +587,6 @@ public sealed partial class GuardEngine
         }
 
         MaybeEmitFullAccessHourlyCheckpoint();
-        FlushRemoteWitnessQueue();
         return ToolOutcome.Ok(new JsonObject { ["reminded"] = reminded, ["snapshots_purged"] = purged });
     }
 
@@ -754,6 +767,11 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApReviewerSet(ToolArgs a)
     {
+        if (EnsureBaselineIntactBeforeConfigWrite("reviewer") is { } integrityDeny)
+        {
+            return integrityDeny;
+        }
+
         if (CheckElevatedConfirmation("reviewer.set", "修改审查模型配置") is { } elevDeny)
         {
             return elevDeny;

@@ -216,6 +216,9 @@ public sealed partial class GuardEngine : IDisposable
             PrepareStores();
             Reconcile(integrityLocked: initialMode.IntegrityLocked);
         }
+
+        // 启动完成后在 _gate 锁外补发待发送的机外见证队列（含高优先伪造/锁定告警）
+        FlushRemoteWitnessQueue(maxItems: 5);
     }
 
     private void LockIntegrity(string reason)
@@ -465,12 +468,19 @@ public sealed partial class GuardEngine : IDisposable
             return denied;
         }
 
+        ToolOutcome outcome;
         lock (_gate)
         {
-            var outcome = ApMaintenance();
+            outcome = ApMaintenance();
             AuditNow("maintenance", "guard:maintenance", new { ok = !outcome.IsError, code = outcome.Code });
-            return outcome;
         }
+
+        if (!outcome.IsError)
+        {
+            FlushRemoteWitnessQueue();
+        }
+
+        return outcome;
     }
 
     internal static string NewId(string prefix) => prefix + Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12));

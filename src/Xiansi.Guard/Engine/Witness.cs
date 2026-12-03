@@ -56,8 +56,13 @@ public sealed partial class GuardEngine
 
     private void UpdateCompositeConfigBaseline(SqliteTransaction? tx, string guardConfigHash)
     {
-        var composite = ComputeCompositeConfigHash(guardConfigHash);
+        var reviewerHash = ComputeOptionalFileHash(ReviewerConfigFilePath());
+        var witnessHash = _witnessConfigStore.ComputeFileHash();
+        var composite = WitnessPolicy.ComputeCompositeConfigHash(guardConfigHash, reviewerHash, witnessHash);
         _db.SetMeta("config_hash", composite, tx);
+        _db.SetMeta("guard_config_hash", guardConfigHash.ToLowerInvariant(), tx);
+        _db.SetMeta("reviewer_config_hash", reviewerHash ?? "<missing>", tx);
+        _db.SetMeta("witness_config_hash", witnessHash ?? "<missing>", tx);
         _configHash = composite;
     }
 
@@ -70,24 +75,101 @@ public sealed partial class GuardEngine
         return res.Allowed ? null : ToolOutcome.Denied(res.Reason ?? "elevation_required");
     }
 
-    private string? VerifyEventLogWitnessAtStartup()
+    /// <summary>
+    /// 修改安全配置（reviewer.set / witness.set）前的前置完整性检查：
+    /// 1) 若当前已处于完整性锁定态，直接拒绝；
+    /// 2) 校验除本次待覆写目标文件之外的其余磁盘配置文件（必含 guard.json）哈希是否与已确认基线一致，
+    ///    不一致则立即锁定并拒绝写入，防止借 reviewer.set / witness.set 洗白被篡改的 guard.json 或其他配置文件。
+    /// </summary>
+    private ToolOutcome? EnsureBaselineIntactBeforeConfigWrite(string targetConfig)
     {
-        var entries = _svc.EventLogWitness.ReadRecent(200, out var readErr);
-        if (readErr != null)
+        var mode = LoadMode(null);
+        if (mode.IntegrityLocked || IsIntegrityLockedFast())
         {
-            _eventLogFailing = true;
-            return null;
+            return ToolOutcome.Denied(ModeMachine.Locked);
         }
 
-        _eventLogFailing = false;
+        var (_, guardHash) = GuardConfigFile.Load(_settings.ConfigPath);
+        var known = _db.GetMeta("config_hash");
+        var confirmed = _db.GetMeta("baseline_confirmed") == "1";
+        if (!confirmed || known == null)
+        {
+            LockIntegrity("baseline_unconfirmed");
+            return ToolOutcome.Denied(ModeMachine.Locked);
+        }
+
+        var knownGuard = _db.GetMeta("guard_config_hash");
+        if (knownGuard != null && !string.Equals(guardHash, knownGuard, StringComparison.OrdinalIgnoreCase))
+        {
+            LockIntegrity("config_hash_mismatch");
+            return ToolOutcome.Denied(ModeMachine.Locked);
+        }
+
+        if (targetConfig != "reviewer")
+        {
+            var currentReviewer = ComputeOptionalFileHash(ReviewerConfigFilePath()) ?? "<missing>";
+            var knownReviewer = _db.GetMeta("reviewer_config_hash");
+            if (knownReviewer != null && !string.Equals(currentReviewer, knownReviewer, StringComparison.OrdinalIgnoreCase))
+            {
+                LockIntegrity("config_hash_mismatch");
+                return ToolOutcome.Denied(ModeMachine.Locked);
+            }
+        }
+
+        if (targetConfig != "witness")
+        {
+            var currentWitness = _witnessConfigStore.ComputeFileHash() ?? "<missing>";
+            var knownWitness = _db.GetMeta("witness_config_hash");
+            if (knownWitness != null && !string.Equals(currentWitness, knownWitness, StringComparison.OrdinalIgnoreCase))
+            {
+                LockIntegrity("config_hash_mismatch");
+                return ToolOutcome.Denied(ModeMachine.Locked);
+            }
+        }
+
+        return null;
+    }
+
+    private string? VerifyEventLogWitnessAtStartup()
+    {
+        // 渐进扩大扫描窗口（200 → 1000 → 4000），防止同用户刷 201+ 条垃圾日志把合法带 MAC 检查点挤出窗口
+        int[] windows = [200, 1000, 4000];
+        var expectExistingWitness = CurrentWitnessEpoch() > 0 || _db.GetMeta("witness_ever_written") == "1";
         var (dbSeq, _) = _audit.Head();
-        var eval = WitnessPolicy.EvaluateWitnessLog(
-            entries,
-            _witnessHmacKey,
-            _dataDirId,
-            CurrentWitnessEpoch(),
-            dbSeq,
-            seq => _audit.HashAt(seq));
+        WitnessVerificationResult? eval = null;
+
+        for (var i = 0; i < windows.Length; i++)
+        {
+            var limit = windows[i];
+            var entries = _svc.EventLogWitness.ReadRecent(limit, out var readErr);
+            if (readErr != null)
+            {
+                _eventLogFailing = true;
+                return null;
+            }
+
+            _eventLogFailing = false;
+            var hitWindowCap = entries.Count >= limit;
+            var isLastWindow = i == windows.Length - 1;
+            var scanTruncated = hitWindowCap && isLastWindow;
+            eval = WitnessPolicy.EvaluateWitnessLog(
+                entries,
+                _witnessHmacKey,
+                _dataDirId,
+                CurrentWitnessEpoch(),
+                dbSeq,
+                seq => _audit.HashAt(seq),
+                expectExistingWitness: expectExistingWitness,
+                scanTruncated: scanTruncated);
+
+            // 找到合法 MAC 锚点，或已读完该来源全部日志，或已达最大扫描窗口时结束扫描
+            if (eval.HighestValidEpoch > 0 || eval.HighestValidSeq > 0 || !hitWindowCap || isLastWindow)
+            {
+                break;
+            }
+        }
+
+        eval ??= new WitnessVerificationResult(true, null, false, 0, 0, 0);
         if (eval.HighestValidEpoch > _highestObservedValidEpoch)
         {
             _highestObservedValidEpoch = eval.HighestValidEpoch;
@@ -104,7 +186,7 @@ public sealed partial class GuardEngine
                 _audit.FlushAnchor();
             }
 
-            EmitCheckpoint("forged_witness_detected", flushRemoteImmediately: true);
+            EmitCheckpoint("forged_witness_detected", flushRemoteImmediately: false);
         }
 
         return eval.Ok ? null : (eval.Reason ?? "witness_mismatch");
@@ -126,7 +208,12 @@ public sealed partial class GuardEngine
             mode.ExpiresAt);
 
         var eventMsg = WitnessPolicy.FormatEventMessage(cp, _witnessHmacKey);
-        _eventLogFailing = !_svc.EventLogWitness.TryWrite(eventMsg, out _);
+        var writeOk = _svc.EventLogWitness.TryWrite(eventMsg, out _);
+        _eventLogFailing = !writeOk;
+        if (writeOk)
+        {
+            _db.SetMeta("witness_ever_written", "1");
+        }
 
         if (mode.Mode == PermissionMode.FullAccess && eventName is "mode_changed" or "full_access_hourly")
         {
@@ -135,11 +222,9 @@ public sealed partial class GuardEngine
 
         if (_witnessConfigStore.GetView().Configured)
         {
+            // 网络 I/O 绝不在 _gate 锁内执行：此处仅持久化入队，由锁外路径统一补发
             EnqueueRemoteWitness(cp);
-            if (flushRemoteImmediately)
-            {
-                FlushRemoteWitnessQueue(maxItems: 5);
-            }
+            _ = flushRemoteImmediately;
         }
     }
 
@@ -307,6 +392,11 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApWitnessSet(ToolArgs a)
     {
+        if (EnsureBaselineIntactBeforeConfigWrite("witness") is { } integrityDeny)
+        {
+            return integrityDeny;
+        }
+
         if (CheckElevatedConfirmation("witness.set", "修改机外见证配置") is { } elevDeny)
         {
             return elevDeny;
@@ -374,37 +464,52 @@ public sealed partial class GuardEngine
         return ApWitnessGet();
     }
 
-    private ToolOutcome ApWitnessTest()
+    /// <summary>在 _gate 锁外执行 witness.test 的 HTTP 发送（ADR-032：网络 I/O 不占大锁）。</summary>
+    private ToolOutcome ApproveWitnessTestOutsideGate(IReadOnlyDictionary<string, System.Text.Json.JsonElement>? args)
     {
-        var cfg = _witnessConfigStore.TryResolve();
-        if (cfg == null)
+        ResolvedRemoteWitnessConfig? cfg;
+        string text;
+        string json;
+        lock (_gate)
         {
-            return ToolOutcome.Denied("witness_not_configured");
+            cfg = _witnessConfigStore.TryResolve();
+            if (cfg == null)
+            {
+                return FinalizeApprovalAudit("witness.test", args, ToolOutcome.Denied("witness_not_configured"));
+            }
+
+            var (seq, headHash) = _audit.Head();
+            var m = TickMode();
+            var cp = new WitnessCheckpoint(seq, headHash, _configHash, m.Mode.ToString(), "witness_test", Now, _dataDirId, CurrentWitnessEpoch(), m.ExpiresAt);
+            text = WitnessPolicy.FormatRemotePayloadText(cp);
+            json = WitnessPolicy.FormatRemotePayloadJson(cp);
         }
 
-        var (seq, headHash) = _audit.Head();
-        var m = TickMode();
-        var cp = new WitnessCheckpoint(seq, headHash, _configHash, m.Mode.ToString(), "witness_test", Now, _dataDirId, CurrentWitnessEpoch(), m.ExpiresAt);
-        var text = WitnessPolicy.FormatRemotePayloadText(cp);
-        var json = WitnessPolicy.FormatRemotePayloadJson(cp);
         var res = _svc.RemoteWitness.Send(cfg.Url, cfg.Method, cfg.Body, text, json, cfg.ProxyUrl, TimeSpan.FromSeconds(10));
-        if (res.Ok)
-        {
-            _db.SetMeta("witness_remote_last_ok_at", GuardDb.Ts(Now));
-            _db.SetMeta("witness_remote_last_error", string.Empty);
-        }
-        else
-        {
-            _db.SetMeta("witness_remote_last_error", res.Error ?? "send_failed");
-        }
 
-        return ToolOutcome.Ok(new JsonObject
+        lock (_gate)
         {
-            ["sent"] = res.Ok,
-            ["status_code"] = res.StatusCode,
-            ["error"] = res.Error,
-        });
+            if (res.Ok)
+            {
+                _db.SetMeta("witness_remote_last_ok_at", GuardDb.Ts(Now));
+                _db.SetMeta("witness_remote_last_error", string.Empty);
+            }
+            else
+            {
+                _db.SetMeta("witness_remote_last_error", res.Error ?? "send_failed");
+            }
+
+            var outcome = ToolOutcome.Ok(new JsonObject
+            {
+                ["sent"] = res.Ok,
+                ["status_code"] = res.StatusCode,
+                ["error"] = res.Error,
+            });
+            return FinalizeApprovalAudit("witness.test", args, outcome);
+        }
     }
+
+    private ToolOutcome ApWitnessTest() => ToolOutcome.Denied("internal_error", "witness.test must run outside gate");
 
     // ------------------------------------------------------------------ 状态与配置摘要视图
 
