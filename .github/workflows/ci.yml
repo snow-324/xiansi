@@ -16,9 +16,12 @@ env:
 jobs:
   build-and-test:
     runs-on: windows-latest
-    env:
-      NUGET_PACKAGES: ${{ runner.temp }}\nuget
     steps:
+      - name: Configure NuGet cache path
+        shell: pwsh
+        run: |
+          "NUGET_PACKAGES=$env:RUNNER_TEMP\nuget" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
