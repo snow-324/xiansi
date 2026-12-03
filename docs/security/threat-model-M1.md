@@ -1,8 +1,8 @@
 # 闲思 M1 威胁模型：Guard 服务
 
-- 日期：2026-12-01（按总方案 v0.9.2 修订：越权动作出卡片）；2026-12-02（M1 修复轮按红队报告 `redteam-M1.md` 修订；同日按 ADR-032 修订：语义审查出锁、原子紧急停止与独立审计锁；同日按 ADR-034 修订：审查模型配置走审批管道独立保存与状态熔断列表）
+- 日期：2026-12-01（按总方案 v0.9.2 修订：越权动作出卡片）；2026-12-02（M1 修复轮按红队报告 `redteam-M1.md` 修订；同日按 ADR-032 修订：语义审查出锁、原子紧急停止与独立审计锁；同日按 ADR-034 修订：审查模型配置走审批管道独立保存与状态熔断列表）；2026-12-03（M7-2 按 ADR-036/ADR-037 修订：意图入链、TOFU 作废、全配置哈希、带 MAC 本机事件日志见证与可选机外 HTTPS 见证）
 - 范围：`src/Xiansi.Guard`（Guard 进程）与 `src/Xiansi.Analyzers`。不含大模型、沙箱执行、浏览器、出站代理、Supervisor、Shell（这些在后续阶段）。
-- 相关：ADR-004（Guard 作为 MCP 服务）、ADR-009（M1 的解释与偏离）、ADR-010（管道协议）、ADR-012（M1 修复轮安全收紧与回收站子进程方案）、ADR-032（Guard 语义审查出锁、两段式核对与原子紧急停止）、ADR-034（Guard 审查模型配置走审批管道与熔断列表）
+- 相关：ADR-004（Guard 作为 MCP 服务）、ADR-009（M1 的解释与偏离）、ADR-010（管道协议）、ADR-012（M1 修复轮安全收紧与回收站子进程方案）、ADR-032（Guard 语义审查出锁、两段式核对与原子紧急停止）、ADR-034（Guard 审查模型配置走审批管道与熔断列表）、ADR-036（Guard 服务化与提权确认方案）、ADR-037（审计链完整性、TOFU 作废与带 MAC 双层见证）
 
 ## 1. 要保护的东西
 
@@ -68,8 +68,11 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 
 ### TB4 Guard 自身数据
 - `guard.db`：WAL + `synchronous=FULL` + `locking_mode=EXCLUSIVE`（Guard 运行时别的进程写不进去，已实测）；内部以独立叶锁（`GuardDb._sync` + `GuardTransaction`，严格锁序 `_gate → _sync`）串行化单连接读写与审计哈希链，使控制通道 `RecordChannelEvent` 与快速紧急停止审计无需等待 `_gate`（ADR-032）。
-- 配置文件：启动时 SHA-256 与库里登记的比对；支持外部传入 `ExpectedConfigHash`（供 M2 Supervisor 消除首次启动 TOFU）；未传时首次启动登记（TOFU）；运行期 `integrity.verify` 检出配置或审计异常时立即触发完整性锁定。
-- 审计：哈希链 + 锚点文件（最后一条的序号和哈希），发现改行、删尾、删锚点；重锚定 `audit_rebase_seq` 必须指向 `kind=integrity_accepted` 且 `actor=shell` 的合法记录（RT-12a）；事务回滚时清理未提交锚点，锚点刷新在数据库叶锁内完成，写不进去时维持失败即关闭语义。
+- **全配置文件综合哈希与 TOFU 作废（RT-12b、ADR-037）**：综合哈希同时覆盖 `guard.json`、`reviewer.json`、`witness.json`；数据库缺失、锚点缺失或未确认基线（`baseline_confirmed != 1`）时启动即锁定（`baseline_unconfirmed`），须经 `integrity.verify` 核对摘要并由 `integrity.accept` 解锁（已预留 `IElevatedConfirmationVerifier` 提权确认钩子）；`ExpectedConfigHash` 保留作额外核对，不替代人工确认；运行期 `integrity.verify` 检出任一配置、审计或意图异常时立即锁定。
+- **审计链、意图入链与带 MAC 双层见证（RT-11、RT-12a、ADR-036、ADR-037）**：
+  - 哈希链 + 锚点文件 + 意图日志入链（`BeginIntent`/`EndIntent` 同事务写 `intent_begun`/`intent_ended` 审计，启动 `VerifyIntents` 核验防伪造与重放）；重锚定 `audit_rebase_seq` 必须指向 `kind=integrity_accepted` 且 `actor=shell` 的合法记录（RT-12a）；
+  - 本机事件日志见证使用 32 字节 CurrentUser DPAPI 保护的独占密钥（`state\witness.key.dpapi`，属 `SelfPaths`）对每个检查点签 HMAC-SHA256，写入 Windows「应用程序」日志；启动核验先验 MAC 再对账，精准鉴别同用户伪造（触发 `forged_witness_detected` 告警且不污染合法链头），并在 `integrity.accept` 时推进代际 `epoch` 写入 `reanchor` 检查点；
+  - 可选机外 HTTPS 见证（`witness.get`/`set`/`test`，仅审批管道暴露，支持显式代理、DPAPI 加密 URL、`witness_queue` 持久化退避重试与 24 小时断连告警，脱敏载荷不含路径/用户名/主机名）；未配置时不阻断全权限但通过 `mode.set` 警告与 `status.full_access_witness_gap` 显式标出。
 - 任一不符 → 回到沙箱 + 告警 + 锁定（ADR-009 D3）；**完整性锁定或紧急停止时对账跳过一切破坏性恢复动作**，且常规对账仅删除 `~xiansi-<24hex>.tmp` 同目录临时文件（RT-11、ADR-032）。
 
 ### TB5 引导
@@ -148,6 +151,7 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 | **紧急停止持久化失败导致刹车失效 / 并发写审计破坏哈希链** | 持久化失败报错但保留原子停止位；独立数据库叶锁保证哈希链顺序、回滚清理与失败即关闭语义不变 | `ReviewLockAdversarialTests.Emergency_stop_stays_active_*`、`Concurrent_channel_and_engine_audit_*` |
 | **大脑经 MCP 或文件系统篡改审查模型配置 / 窃取审查 Key（ADR-034）** | `reviewer.get`/`reviewer.set` 仅登记在审批管道；`reviewer.json` 属 `SelfPaths` 永远拒绝且不出卡片；DPAPI 加密原子落盘；返回值/错误/审计/磁盘文件零明文 Key；配置损坏或密文篡改时返回 `Unsure` 失败即关闭 | `ReviewerConfigAdversarialTests.*`、`ReviewerConfigRedTeamTests.*`、`ArgSchemaNumberTests.*` |
 | **熔断原因注入双向控制符/换行欺骗控制台展示（ADR-034）** | `status.breakers[].reason` 经 `DisplaySanitizer.SanitizeReason` 转义为 `⟦U+XXXX⟧` 并折叠换行 | `ReviewerConfigAdversarialTests.Status_includes_breakers_*`、`ReviewerConfigRedTeamTests.Bidi_and_control_chars_*` |
+| **停机伪造意图、删库重置 TOFU、重算整链/回滚备份、同用户伪造事件日志、绕过审批篡改配置或窃取机外推送 URL（RT-11、RT-12b、ADR-037）** | 意图同事务入链与 `VerifyIntents` 核验；首次/删库/删锚点启动即 `baseline_unconfirmed` 锁定并预留 `IElevatedConfirmationVerifier`；综合配置哈希覆盖 `guard.json`/`reviewer.json`/`witness.json`；本机事件日志带 DPAPI HMAC-SHA256 先验 MAC 再对账（区分伪造告警与 `witness_mismatch`、代际 `reanchor`）；机外推送 URL DPAPI 加密零明文泄露、持久化退避队列与 24h 告警 | `WitnessPolicyTests.*`、`WitnessAndIntegrityTests.*`、`RedTeam.IntegrityTests.RT11_*`/`RT12a_*`/`RT12b_*` |
 
 属性测试（FsCheck，每条 1000 例）：含毒段的路径一律拒绝；设备/UNC 前缀一律拒绝；禁区与自身路径不论大小写都是 Z0；任何一层有重解析点必被拒；Z0 永不放行、全权限永不比沙箱宽、自身文件永远拒绝且不出卡片；卡片只有经过确认事件才能被删；非 Shell 永远开不了全权限；语义审查只能拦不能放。
 
@@ -156,7 +160,7 @@ Supervisor ─(TB5 标准输入引导)─▶ Guard ──(TB6 Shell 回收站)�
 
 ## 6. 没有覆盖的威胁与残余风险（留待后续阶段）
 
-1. **同用户进程篡改 Guard 数据（A3，RT-12）**：审计链重锚定指针绕过（RT-12a）已堵住，并已预留 `ExpectedConfigHash` 供 M2 Supervisor 消除首次启动 TOFU；但哈希链本身仍无外部密钥，且未传 `ExpectedConfigHash` 时删库重置 TOFU（RT-12b）仍存在。按总方案决策 #35，沙箱模式下 A3 不在威胁范围，**M7 开启全权限模式前必须解决**（外部见证 / 受限令牌 / Supervisor 注入预期配置哈希）。意图日志纳入哈希链或独立 MAC 也留至 M7 前完成（RT-11 剩余部分）。
+1. **同用户进程篡改 Guard 数据（A3，RT-11 / RT-12，M7-2 已闭合逻辑缺口，M7-3 闭合账户隔离）**：M7-2（ADR-037）已完成意图日志入链（RT-11）、TOFU 作废（RT-12b，`RT12b_*` 已去 Skip 全绿）、全配置综合哈希、Guard 独占 DPAPI HMAC-SHA256 本机事件日志见证（鉴别同用户伪造、防重算整链与回滚）、可选机外 HTTPS 见证及 `IElevatedConfirmationVerifier` 提权确认预留。**残余缺口**：在 M7-3 将 Guard 正式切入独立 Windows 服务账户（`NT SERVICE\XiansiGuard` + High IL + 独立目录 ACL，ADR-036）与真实 `Xiansi.Confirm` UAC 确认前，开发/测试期以当前用户普通进程运行时仍与同用户进程共享 DPAPI 账户上下文；M7-3 接入服务化后该缺口闭合。已获管理员权限的攻击者不在防线内。
 2. **管道「后续实例」可被同用户进程抢建**：ACL 必须给当前用户「建新实例」权限，Guard 自己才能建后续实例。同用户的恶意进程因此可以再建一个同名实例，截获后来的连接、冒充 Guard。第一个实例有保护；彻底解决要靠 M2/M3 客户端（大脑、Shell）用 `GetNamedPipeServerProcessId` 核对对面是 Supervisor 拉起的 Guard（见红队报告第 5 节方案）。
 3. **移入回收站前有一个很小的时间窗口**：指纹核对在持有独占句柄时完成，子进程预检亦持有共享删除句柄核对文件 ID，但 `IFileOperation` 执行前需释放冲突句柄。窗口内只有同用户进程（A3）能动托管区里的文件。
 4. **真实回收站集成测试已编写但待用户同意后运行**（`RealRecycleBinIntegrationTests`，默认跳过，设置 `XIANSI_REAL_RECYCLE=1` 运行）：覆盖正常回收、关闭回收站、超长路径、超容量与缺失 `MaxCapacity` 五步验证（红队报告 4.4 节）。

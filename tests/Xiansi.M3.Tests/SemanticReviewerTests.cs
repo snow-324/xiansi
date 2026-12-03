@@ -53,7 +53,7 @@ public sealed class SemanticReviewerTests : IDisposable
             SnapshotRoot = Path.Combine(data, "snap"),
         };
         File.WriteAllText(cfgPath, cfg.ToJson());
-        return GuardEngine.Start(
+        var engine = GuardEngine.Start(
             new GuardSettings { DataDir = data, ConfigPath = cfgPath },
             new GuardServices
             {
@@ -61,6 +61,8 @@ public sealed class SemanticReviewerTests : IDisposable
                 RecycleBin = new FakeRecycleBin(),
                 Reviewer = reviewer,
             });
+        engine.Approve("integrity.accept", null);
+        return engine;
     }
 
     [Fact]

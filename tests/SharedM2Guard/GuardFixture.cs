@@ -81,7 +81,7 @@ public sealed class GuardFixture : IDisposable
             RedirectStandardError = true,
             StandardInputEncoding = new UTF8Encoding(false),
         };
-        foreach (var a in new[] { "run", "--data", data, "--config", cfg, "--mcp-pipe", mcp, "--approval-pipe", ap, "--game-probe", gamePlayProbe })
+        foreach (var a in new[] { "run", "--data", data, "--config", cfg, "--mcp-pipe", mcp, "--approval-pipe", ap, "--game-probe", gamePlayProbe, "--event-log", "off" })
         {
             psi.ArgumentList.Add(a);
         }

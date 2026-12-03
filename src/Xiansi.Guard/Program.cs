@@ -65,6 +65,9 @@ internal static class Program
             RecycleBin = new ShellRecycleBin(),
             Reviewer = LlmSemanticReviewer.FromConfigDir(Path.GetDirectoryName(Path.GetFullPath(settings.ConfigPath))!),
             Game = o.GetValueOrDefault("game-probe", "on") == "off" ? new NoGameProbe() : new RealGameProbe(),
+            EventLogWitness = o.GetValueOrDefault("event-log", "on") == "off"
+                ? new NoOpEventLogWitness()
+                : new WindowsEventLogWitness(o.GetValueOrDefault("event-log-source", WindowsEventLogWitness.ProductionSourceName)),
         };
         using var engine = GuardEngine.Start(settings, services);
         using var peers = new PeerRegistry();

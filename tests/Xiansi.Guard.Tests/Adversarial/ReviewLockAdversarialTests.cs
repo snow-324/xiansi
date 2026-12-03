@@ -51,6 +51,7 @@ public sealed class ReviewLockAdversarialTests
             _tweakSettings = tweakSettings;
             Fs = new Win32FileSystem();
             Engine = StartEngine();
+            Engine.Approve("integrity.accept", null);
         }
 
         private readonly Func<GuardSettings, GuardSettings>? _tweakSettings;

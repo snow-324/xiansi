@@ -6,6 +6,10 @@ CoUninitialize
 CreateDirectory
 CreateFile
 CreateJobObject
+CRYPTPROTECT_UI_FORBIDDEN
+CryptProtectData
+CryptUnprotectData
+DeregisterEventSource
 DeviceIoControl
 EqualSid
 FILE_ACCESS_RIGHTS
@@ -33,10 +37,13 @@ IFileOperationProgressSink
 IShellItem
 JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 JOBOBJECTINFOCLASS
+LocalFree
 OpenProcess
 OpenProcessToken
 ProcessIdToSessionId
 QueryFullProcessImageName
+RegisterEventSource
+ReportEvent
 SHCreateItemFromParsingName
 SHQueryRecycleBin
 SetFileInformationByHandle

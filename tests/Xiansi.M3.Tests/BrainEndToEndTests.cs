@@ -146,6 +146,7 @@ internal sealed class BrainTestRig : IDisposable
                 Reviewer = reviewer ?? new UnconfiguredReviewer(),
                 Clock = Clock,
             });
+        Guard.Approve("integrity.accept", null);
         Tools = new DirectGuardInvoker(Guard);
 
         var coreDir = Temp.Dir("core_data");

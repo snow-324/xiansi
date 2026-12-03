@@ -41,7 +41,7 @@ public sealed class GuardProcessTests : IDisposable
             RedirectStandardError = true,
             CreateNoWindow = true,
         };
-        foreach (var a in new[] { "run", "--data", g.Data, "--config", g.ConfigPath, "--mcp-pipe", mcp, "--approval-pipe", ap, "--game-probe", "off" })
+        foreach (var a in new[] { "run", "--data", g.Data, "--config", g.ConfigPath, "--mcp-pipe", mcp, "--approval-pipe", ap, "--game-probe", "off", "--event-log", "off" })
         {
             psi.ArgumentList.Add(a);
         }
