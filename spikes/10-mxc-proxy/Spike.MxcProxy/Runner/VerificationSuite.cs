@@ -24,6 +24,8 @@ public sealed class VerificationSuite
 {
     private readonly Uri? _upstreamProxy;
     private readonly bool _selftestOnly;
+    private readonly MxcProxyLoopbackMode _loopbackMode;
+    private readonly string? _allowedProxyPeer;
     private readonly List<TestCaseResult> _results = [];
     private readonly List<string> _uacSeen;
     private bool _mxcCanReachGuardProxy;
@@ -35,11 +37,18 @@ public sealed class VerificationSuite
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
-    public VerificationSuite(Uri? upstreamProxy, bool selftestOnly, List<string> uacSeen)
+    public VerificationSuite(
+        Uri? upstreamProxy,
+        bool selftestOnly,
+        List<string> uacSeen,
+        MxcProxyLoopbackMode loopbackMode = MxcProxyLoopbackMode.HostLoopbackAllow,
+        string? allowedProxyPeer = null)
     {
         _upstreamProxy = upstreamProxy;
         _selftestOnly = selftestOnly;
         _uacSeen = uacSeen;
+        _loopbackMode = loopbackMode;
+        _allowedProxyPeer = allowedProxyPeer;
     }
 
     public async Task<int> RunAllAsync(bool probeMxcOnly = false)
@@ -135,13 +144,22 @@ public sealed class VerificationSuite
         var reflection = MxcProxyConfigurator.InspectSdkAssembly();
         var env = MxcProxyConfigurator.BuildContainerEnv(47800);
         var (_, binding) = MxcProxyConfigurator.BuildProxyContainerRequest(
-            $"\"{SpikePaths.ProbeExePath}\" --probe env-audit 47800", 47800, env, 15_000);
+            $"\"{SpikePaths.ProbeExePath}\" --probe env-audit 47800",
+            47800,
+            env,
+            15_000,
+            _loopbackMode,
+            _allowedProxyPeer);
 
         var details = new JsonObject
         {
             ["reflection"] = reflection,
             ["proxyBinding"] = new JsonObject
             {
+                ["loopbackMode"] = _loopbackMode.ToString(),
+                ["allowedProxyPeer"] = _loopbackMode == MxcProxyLoopbackMode.AllowedProxyPeer
+                    ? (string.IsNullOrWhiteSpace(_allowedProxyPeer) ? MxcProxyConfigurator.DefaultAllowedProxyPeer : _allowedProxyPeer.Trim())
+                    : null,
                 ["configured"] = binding.Configured,
                 ["strategy"] = binding.Strategy,
                 ["detail"] = binding.Detail,
@@ -822,11 +840,11 @@ public sealed class VerificationSuite
         return RunProbeOnHostAsync(probeArgs, (int)timeoutMs);
     }
 
-    private static async Task<ProbeRunResult> RunProbeInMxcAsync(int guardPort, string? proxyUrlWithAuth, string probeArgs, uint timeoutMs = 25_000)
+    private async Task<ProbeRunResult> RunProbeInMxcAsync(int guardPort, string? proxyUrlWithAuth, string probeArgs, uint timeoutMs = 25_000)
     {
         var cmd = $"\"{SpikePaths.ProbeExePath}\" --probe {probeArgs}";
         var env = MxcProxyConfigurator.BuildContainerEnv(guardPort, proxyUrlWithAuth);
-        var (req, binding) = MxcProxyConfigurator.BuildProxyContainerRequest(cmd, guardPort, env, timeoutMs);
+        var (req, binding) = MxcProxyConfigurator.BuildProxyContainerRequest(cmd, guardPort, env, timeoutMs, _loopbackMode, _allowedProxyPeer);
 
         try
         {
@@ -918,12 +936,17 @@ public sealed class VerificationSuite
     {
         Directory.CreateDirectory(SpikePaths.Root);
 
+        var effectivePeer = _loopbackMode == MxcProxyLoopbackMode.AllowedProxyPeer
+            ? (string.IsNullOrWhiteSpace(_allowedProxyPeer) ? MxcProxyConfigurator.DefaultAllowedProxyPeer : _allowedProxyPeer.Trim())
+            : null;
         var goDecision = ComputeGoNoGo();
         var root = new JsonObject
         {
             ["generatedAtUtc"] = DateTimeOffset.UtcNow,
             ["upstreamProxy"] = _upstreamProxy?.ToString(),
             ["selftestOnly"] = _selftestOnly,
+            ["loopbackMode"] = _loopbackMode.ToString(),
+            ["allowedProxyPeer"] = effectivePeer,
             ["mxcCanReachGuardProxy"] = _mxcCanReachGuardProxy,
             ["decision"] = goDecision,
             ["results"] = JsonSerializer.SerializeToNode(_results, JsonOpts),
@@ -935,6 +958,7 @@ public sealed class VerificationSuite
         sb.AppendLine();
         sb.AppendLine($"- **生成时间（UTC）**：{DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm:ss}Z");
         sb.AppendLine($"- **上游代理**：{(_upstreamProxy?.ToString() ?? "直连模式（无上游）")}");
+        sb.AppendLine($"- **MXC 代理回环模式**：{(_loopbackMode == MxcProxyLoopbackMode.AllowedProxyPeer ? $"模式 2（AllowedProxyPeer=`{effectivePeer}`, HostLoopback=Deny）" : "模式 1（默认，RuntimeConfig.NetworkProxy + Ingress.Default=Allow + HostLoopback=Allow）")}");
         sb.AppendLine($"- **MXC 容器直连 Guard 代理（P2）**：{(_mxcCanReachGuardProxy ? "可通" : "未通 / 未运行")}");
         sb.AppendLine($"- **Go / No-Go 自动判定**：**{goDecision}**");
         sb.AppendLine();
@@ -963,7 +987,10 @@ public sealed class VerificationSuite
         bool allCorePass = new[] { "P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10", "P12" }
             .All(id => byId.GetValueOrDefault(id) is "PASS" or "SKIP");
 
-        if (allCorePass && p1Pass && p2Pass) return "GO (路径 A 通过：自由区可经 Guard 代理联网)";
+        if (allCorePass && p1Pass && p2Pass)
+            return _loopbackMode == MxcProxyLoopbackMode.AllowedProxyPeer
+                ? "GO (路径 B 通过：AllowedProxyPeer 模式下自由区可经 Guard 代理联网且无回环泄漏)"
+                : "GO (路径 A 通过：HostLoopback=Allow 模式下自由区可经 Guard 代理联网且无回环泄漏)";
         if (p1Pass && !p2Pass) return "CONDITIONAL_OR_NO_GO (P2 未通过：需验证路径 B allowedProxyPeer 或启用路径 C 自由区断网)";
         return "NO_GO (触发路径 C 退路或需排查失败项)";
     }

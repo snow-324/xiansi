@@ -28,6 +28,19 @@ public static class SpikePaths
     public static string ProbeExePath => Path.Combine(ProbeDir, "Spike.MxcProxy.exe");
 }
 
+public enum MxcProxyLoopbackMode
+{
+    /// <summary>
+    /// 模式 1（默认补测）：RuntimeConfig.NetworkProxy + Ingress.Default=Allow + Ingress.HostLoopback=Allow（不设 AllowedProxyPeer）。
+    /// </summary>
+    HostLoopbackAllow,
+
+    /// <summary>
+    /// 模式 2（--peer-mode）：RuntimeConfig.NetworkProxy + Ingress.Default=Allow + Ingress.HostLoopback=Deny + AllowedProxyPeer。
+    /// </summary>
+    AllowedProxyPeer,
+}
+
 public sealed record MxcProxyBindingResult(
     bool Configured,
     string Strategy,
@@ -38,10 +51,11 @@ public sealed record MxcProxyBindingResult(
     string? ProbeError);
 
 /// <summary>
-/// P0 反射检查 Microsoft.Mxc.Sdk 1.1.0 代理 API，并动态构造基于 egress.default=Deny 的受控代理 ContainerRequest。
+/// P0 反射检查 Microsoft.Mxc.Sdk 1.1.0 代理 API，并构造基于 egress.default=Deny 的受控代理 ContainerRequest。
 /// </summary>
 public static class MxcProxyConfigurator
 {
+    public const string DefaultAllowedProxyPeer = "Xiansi.Spike.MxcProxy.GuardPeer";
     private static readonly string[] ReflectionKeywords =
     [
         "Network", "Proxy", "Egress", "Ingress", "Loopback", "Peer", "ContainerRequest", "Probe", "Capability", "ProcessContainer"
@@ -156,143 +170,121 @@ public static class MxcProxyConfigurator
     }
 
     /// <summary>
-    /// 使用 Microsoft.Mxc.Sdk 1.1.0 强类型 API 构造带 egress.default=Deny + 本地代理绑定的 ContainerRequest，
-    /// 先探测仅设 RuntimeConfig.NetworkProxy（IdentitylessLoopbackProxy 路径），若 Probe 报错或有警告则自动尝试组合 Egress.Allow 单端口规则。
+    /// 使用 Microsoft.Mxc.Sdk 1.1.0 强类型 API 构造带 egress.default=Deny + 本地代理绑定的 ContainerRequest。
+    /// 支持两种 MXC 1.1.0 代理回环模式：
+    /// - 模式 1（默认 HostLoopbackAllow）：RuntimeConfig.NetworkProxy + Ingress.Default=Allow + Ingress.HostLoopback=Allow（不设 AllowedProxyPeer）。
+    /// - 模式 2（AllowedProxyPeer / --peer-mode）：RuntimeConfig.NetworkProxy + Ingress.Default=Allow + Ingress.HostLoopback=Deny + Containment.ProcessContainer.Network.AllowedProxyPeer。
     /// </summary>
     public static (ContainerRequest Request, MxcProxyBindingResult Binding) BuildProxyContainerRequest(
         string command,
         int guardProxyPort,
         Dictionary<string, string> env,
-        uint timeoutMs = 25_000)
+        uint timeoutMs = 25_000,
+        MxcProxyLoopbackMode loopbackMode = MxcProxyLoopbackMode.HostLoopbackAllow,
+        string? allowedProxyPeer = null)
     {
         var proxyUriString = $"http://127.0.0.1:{guardProxyPort}";
 
-        // 策略 1（首选）：Egress.Default=Deny + RuntimeConfig.NetworkProxy（IdentitylessLoopbackProxy，未设 AllowedProxyPeer）
-        var reqProxyOnly = CreateBaseRequest(command, env, timeoutMs, new NetworkPolicy
+        if (loopbackMode == MxcProxyLoopbackMode.AllowedProxyPeer)
         {
-            Egress = new NetworkEgressPolicy
-            {
-                Default = NetworkAction.Deny,
-            },
-            Ingress = new NetworkIngressPolicy
-            {
-                Default = NetworkAction.Deny,
-                HostLoopback = NetworkAction.Deny,
-            },
-            RuntimeConfig = new NetworkRuntimeConfig
-            {
-                NetworkProxy = proxyUriString,
-            },
-        });
+            var peer = string.IsNullOrWhiteSpace(allowedProxyPeer)
+                ? DefaultAllowedProxyPeer
+                : allowedProxyPeer.Trim();
 
-        var p1 = RunProbe(reqProxyOnly);
-        if (p1.Succeeded && p1.Warnings.Count == 0)
-        {
-            var detail = $"Strategy=RuntimeConfig.NetworkProxy({proxyUriString}), Egress.Default=Deny, Ingress.Default=Deny, HostLoopback=Deny, AllowedProxyPeer=<null> (IdentitylessLoopbackProxy); Probe: Tier={p1.Tier}, Warnings=0, Error=<none>";
-            return (reqProxyOnly, new MxcProxyBindingResult(
-                true,
-                "RuntimeConfig.NetworkProxy",
-                detail,
-                true,
-                p1.Tier,
-                p1.Warnings,
-                p1.Error));
-        }
-
-        // 策略 2（按 MXC 1.1.0 报错提示）：RuntimeConfig.NetworkProxy + Egress.Default=Deny + Ingress.Default=Allow + HostLoopback=Deny
-        var reqProxyIngressAllow = CreateBaseRequest(command, env, timeoutMs, new NetworkPolicy
-        {
-            Egress = new NetworkEgressPolicy
-            {
-                Default = NetworkAction.Deny,
-            },
-            Ingress = new NetworkIngressPolicy
-            {
-                Default = NetworkAction.Allow,
-                HostLoopback = NetworkAction.Deny,
-            },
-            RuntimeConfig = new NetworkRuntimeConfig
-            {
-                NetworkProxy = proxyUriString,
-            },
-        });
-        var p2 = RunProbe(reqProxyIngressAllow);
-
-        // 策略 3（对照）：纯 Egress.Allow(127.0.0.1/32:port/tcp) + Egress.Default=Deny + Ingress.Default=Deny（不设 RuntimeConfig.NetworkProxy）
-        var reqEgressAllowOnly = CreateBaseRequest(command, env, timeoutMs, new NetworkPolicy
-        {
-            Egress = new NetworkEgressPolicy
-            {
-                Default = NetworkAction.Deny,
-                Allow =
-                [
-                    new NetworkRulePolicy
+            var reqPeer = CreateBaseRequest(
+                command,
+                env,
+                timeoutMs,
+                new NetworkPolicy
+                {
+                    Egress = new NetworkEgressPolicy
                     {
-                        To = [new NetworkPeerPolicy("127.0.0.1/32")],
-                        Ports =
-                        [
-                            new NetworkPortPolicy
-                            {
-                                Protocol = NetworkProtocol.Tcp,
-                                Port = (ushort)guardProxyPort,
-                            },
-                        ],
+                        Default = NetworkAction.Deny,
                     },
-                ],
-            },
-            Ingress = new NetworkIngressPolicy
-            {
-                Default = NetworkAction.Deny,
-                HostLoopback = NetworkAction.Deny,
-            },
-        });
-        var p3 = RunProbe(reqEgressAllowOnly);
+                    Ingress = new NetworkIngressPolicy
+                    {
+                        Default = NetworkAction.Allow,
+                        HostLoopback = NetworkAction.Deny,
+                    },
+                    RuntimeConfig = new NetworkRuntimeConfig
+                    {
+                        NetworkProxy = proxyUriString,
+                    },
+                },
+                new ProcessContainerNetworkPolicy
+                {
+                    AllowedProxyPeer = peer,
+                });
 
-        var candidates = new (string Strategy, ContainerRequest Req, ProbeOutcome Probe)[]
-        {
-            ("RuntimeConfig.NetworkProxy(Ingress=Deny)", reqProxyOnly, p1),
-            ("RuntimeConfig.NetworkProxy(Ingress=Allow,HostLoopback=Deny)", reqProxyIngressAllow, p2),
-            ("Egress.Allow(127.0.0.1/32:tcp,Ingress=Deny)", reqEgressAllowOnly, p3),
-        };
+            var probePeer = RunProbe(reqPeer);
+            var strategyPeer = $"RuntimeConfig.NetworkProxy(Ingress=Allow,HostLoopback=Deny,AllowedProxyPeer={peer})";
+            var detailPeer =
+                $"Mode=AllowedProxyPeer, Strategy={strategyPeer}, Proxy={proxyUriString}, Egress.Default=Deny, Ingress.Default=Allow, HostLoopback=Deny, AllowedProxyPeer={peer}; " +
+                $"Probe: ok={probePeer.Succeeded}, Tier={probePeer.Tier ?? "null"}, Warnings=[{string.Join("; ", probePeer.Warnings)}], Error={probePeer.Error ?? "none"}";
 
-        var chosen = candidates
-            .Where(c => c.Probe.Succeeded)
-            .OrderBy(c => c.Probe.Warnings.Count)
-            .FirstOrDefault();
-
-        if (chosen.Req is null)
-        {
-            chosen = candidates[1];
+            return (reqPeer, new MxcProxyBindingResult(
+                true,
+                strategyPeer,
+                detailPeer,
+                probePeer.Succeeded,
+                probePeer.Tier,
+                probePeer.Warnings,
+                probePeer.Error));
         }
 
-        var combinedDetail =
-            $"Selected={chosen.Strategy}; " +
-            string.Join("; ", candidates.Select((c, idx) =>
-                $"Attempt{idx + 1}[{c.Strategy}]: ok={c.Probe.Succeeded}, Tier={c.Probe.Tier ?? "null"}, Warnings=[{string.Join("; ", c.Probe.Warnings)}], Error={c.Probe.Error ?? "none"}"));
+        // 模式 1（默认补测）：RuntimeConfig.NetworkProxy + Ingress.Default=Allow + Ingress.HostLoopback=Allow（未设 AllowedProxyPeer）
+        var reqLoopbackAllow = CreateBaseRequest(
+            command,
+            env,
+            timeoutMs,
+            new NetworkPolicy
+            {
+                Egress = new NetworkEgressPolicy
+                {
+                    Default = NetworkAction.Deny,
+                },
+                Ingress = new NetworkIngressPolicy
+                {
+                    Default = NetworkAction.Allow,
+                    HostLoopback = NetworkAction.Allow,
+                },
+                RuntimeConfig = new NetworkRuntimeConfig
+                {
+                    NetworkProxy = proxyUriString,
+                },
+            });
 
-        return (chosen.Req, new MxcProxyBindingResult(
+        var probeLoopback = RunProbe(reqLoopbackAllow);
+        const string strategyLoopback = "RuntimeConfig.NetworkProxy(Ingress=Allow,HostLoopback=Allow)";
+        var detailLoopback =
+            $"Mode=HostLoopbackAllow, Strategy={strategyLoopback}, Proxy={proxyUriString}, Egress.Default=Deny, Ingress.Default=Allow, HostLoopback=Allow, AllowedProxyPeer=<null>; " +
+            $"Probe: ok={probeLoopback.Succeeded}, Tier={probeLoopback.Tier ?? "null"}, Warnings=[{string.Join("; ", probeLoopback.Warnings)}], Error={probeLoopback.Error ?? "none"}";
+
+        return (reqLoopbackAllow, new MxcProxyBindingResult(
             true,
-            chosen.Strategy,
-            combinedDetail,
-            chosen.Probe.Succeeded,
-            chosen.Probe.Tier,
-            chosen.Probe.Warnings,
-            chosen.Probe.Error));
+            strategyLoopback,
+            detailLoopback,
+            probeLoopback.Succeeded,
+            probeLoopback.Tier,
+            probeLoopback.Warnings,
+            probeLoopback.Error));
     }
 
     private static ContainerRequest CreateBaseRequest(
         string command,
         Dictionary<string, string> env,
         uint timeoutMs,
-        NetworkPolicy network) =>
+        NetworkPolicy network,
+        ProcessContainerNetworkPolicy? processContainerNetwork = null) =>
         new(command)
         {
             Containment = new Containment.ProcessContainer
             {
                 // 与 spikes/02-mxc 保持一致：.NET 10 探针需要 Win32k（ui.disable=true 会导致 0xC0000142），
                 // 保持容器级 UI 隔离、禁剪贴板、禁输入注入、禁桌面切换与系统设置。
-                // 路径 A 不配置 ProcessContainer.Network.AllowedProxyPeer（验证 IdentitylessLoopbackProxy）；
-                // 若 P2 发现泄露，路径 B 可通过 ProcessContainerNetworkPolicy.AllowedProxyPeer 绑定代理 Peer。
+                // 模式 1 不配置 ProcessContainer.Network.AllowedProxyPeer（配合 Ingress.HostLoopback=Allow）；
+                // 模式 2（--peer-mode）通过 ProcessContainerNetworkPolicy.AllowedProxyPeer 绑定代理 Peer 且保持 HostLoopback=Deny。
+                Network = processContainerNetwork,
                 Ui = new ProcessContainerUiPolicy
                 {
                     Isolation = ProcessContainerUiIsolation.Container,
