@@ -1,6 +1,6 @@
 # 07 调研提示词：把 Guard 装成 Windows 服务
 
-> 用法：整份复制进 Gemini AI Studio，建议打开联网搜索。产出保存为 `docs/research/07-Guard服务化调研.md`，交给总负责评审。
+> 用法：原打算在 Gemini AI Studio 做，AI Studio 用不了，改由 agy 执行，可联网查资料。产出保存为 `docs/research/07-Guard服务化调研.md`，交给总负责评审。
 > 写于 2026-12-03 · 对应总方案第 5、12.10 节，第 21 节第 35、55 条；前置调研 05（审计链防篡改）。
 
 ---
