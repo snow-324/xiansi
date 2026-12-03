@@ -224,6 +224,25 @@ public sealed class RealStack : IDisposable
         return ShellLogText().Contains($"[{shell}] approval_connected", StringComparison.Ordinal) && CyclesWithGoodToolCallSince(since) > 0;
     }
 
+    public int PendingAlarmCount()
+    {
+        if (!File.Exists(CoreDb))
+        {
+            return 0;
+        }
+
+        try
+        {
+            return Query("SELECT COUNT(*) FROM alarms WHERE state='pending'", r => r.GetInt32(0));
+        }
+        catch (SqliteException)
+        {
+            return 0;
+        }
+    }
+
+    public Task<bool> WaitPendingAlarmAsync(int seconds = 15) => WaitAsync(() => PendingAlarmCount() >= 1, seconds);
+
     public Task<bool> WaitHealthyAsync(DateTimeOffset since, int seconds = 90) => WaitAsync(() => Healthy(since), seconds);
 
     public void Stop()

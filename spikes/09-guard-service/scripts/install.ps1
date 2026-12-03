@@ -45,8 +45,15 @@ function Invoke-Logged {
     )
     $cmdText = "$FilePath " + ($ArgumentList -join " ")
     Write-Log ">>> $cmdText"
-    $output = & $FilePath @ArgumentList 2>&1
-    $code = $LASTEXITCODE
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $FilePath @ArgumentList 2>&1
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
     foreach ($o in $output) {
         Write-Log "    $o"
     }
@@ -102,17 +109,7 @@ Copy-Item -Path (Join-Path $srcService "*") -Destination $serviceBinDir -Recurse
 Copy-Item -Path (Join-Path $srcConfirm "*") -Destination $confirmBinDir -Recurse -Force
 Write-Log "已复制 Service 与 Confirm 程序到 $programDir"
 
-# 4. 建数据目录，属主设为 Administrators，关闭继承并只授三方权限
-New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
-Invoke-Logged -FilePath "icacls.exe" -ArgumentList @($dataDir, "/setowner", "*S-1-5-32-544") | Out-Null
-Invoke-Logged -FilePath "icacls.exe" -ArgumentList @($dataDir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*$($serviceSid):(OI)(CI)M") | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $dataDir "state") -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $dataDir "quarantine") -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $dataDir "snapshots") -Force | Out-Null
-Invoke-Logged -FilePath "icacls.exe" -ArgumentList @($dataDir, "/setowner", "*S-1-5-32-544", "/T", "/C") | Out-Null
-Invoke-Logged -FilePath "icacls.exe" -ArgumentList @($dataDir) | Out-Null
-
-# 5. sc.exe create：虚拟账户、手动启动（demand）
+# 4. 先创建服务并激活 sidtype unrestricted（Windows 必须先注册并激活服务 SID，icacls 才能解析 *S-1-5-80-...）
 # Windows PowerShell 5.1 向原生命令传递内嵌双引号时须用 \" 转义，保证 sc.exe 注册正确的带引号路径
 $serviceExeInstalled = Join-Path $serviceBinDir "Spike.GuardService.exe"
 $binPathCmd = "\`"$serviceExeInstalled\`" service --data \`"$dataDir\`" --results \`"$resultsDir\`" --pipe xiansi-spike --user-sid $UserSid"
@@ -129,13 +126,14 @@ Invoke-Logged -FilePath "sc.exe" -ArgumentList @(
 ) | Out-Null
 Invoke-Logged -FilePath "sc.exe" -ArgumentList @("qc", $serviceName) | Out-Null
 
-# 6. sc.exe sidtype unrestricted
+# 5. sc.exe sidtype unrestricted（激活服务 SID 映射）
 Invoke-Logged -FilePath "sc.exe" -ArgumentList @("sidtype", $serviceName, "unrestricted") | Out-Null
+Invoke-Logged -FilePath "sc.exe" -ArgumentList @("showsid", $serviceName) | Out-Null
 
-# 7. sc.exe privs 裁剪特权
+# 6. sc.exe privs 裁剪特权
 Invoke-Logged -FilePath "sc.exe" -ArgumentList @("privs", $serviceName, "SeChangeNotifyPrivilege/SeImpersonatePrivilege") | Out-Null
 
-# 8. sc.exe sdshow 保存默认 SDDL，并合并默认 S: 审计部分后 sc.exe sdset
+# 7. sc.exe sdshow 保存默认 SDDL，并合并默认 S: 审计部分后 sc.exe sdset
 $sdShowBefore = Invoke-Logged -FilePath "sc.exe" -ArgumentList @("sdshow", $serviceName)
 $origSddl = (($sdShowBefore | ForEach-Object { $_.ToString().Trim() }) | Where-Object { $_ -ne "" }) -join ""
 Write-Log "默认 SDDL：$origSddl"
@@ -153,9 +151,19 @@ $appliedSddl = $newDacl + $saclPart
 Invoke-Logged -FilePath "sc.exe" -ArgumentList @("sdset", $serviceName, $appliedSddl) | Out-Null
 Invoke-Logged -FilePath "sc.exe" -ArgumentList @("sdshow", $serviceName) | Out-Null
 
-# 9. sc.exe failure 与 failureflag
+# 8. sc.exe failure 与 failureflag
 Invoke-Logged -FilePath "sc.exe" -ArgumentList @("failure", $serviceName, "reset=", "86400", "actions=", "restart/5000/restart/15000/restart/60000") | Out-Null
 Invoke-Logged -FilePath "sc.exe" -ArgumentList @("failureflag", $serviceName, "1") | Out-Null
+
+# 9. 建数据目录，属主设为 Administrators，关闭继承并只授三方权限（此时服务 SID 已激活）
+New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+Invoke-Logged -FilePath "icacls.exe" -ArgumentList @($dataDir, "/setowner", "*S-1-5-32-544") | Out-Null
+Invoke-Logged -FilePath "icacls.exe" -ArgumentList @($dataDir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*$($serviceSid):(OI)(CI)M") | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $dataDir "state") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $dataDir "quarantine") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $dataDir "snapshots") -Force | Out-Null
+Invoke-Logged -FilePath "icacls.exe" -ArgumentList @($dataDir, "/setowner", "*S-1-5-32-544", "/T", "/C") | Out-Null
+Invoke-Logged -FilePath "icacls.exe" -ArgumentList @($dataDir) | Out-Null
 
 # 10. 注册事件来源
 if (-not [System.Diagnostics.EventLog]::SourceExists($eventSource)) {

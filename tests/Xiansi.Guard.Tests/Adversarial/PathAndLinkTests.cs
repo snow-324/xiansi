@@ -264,15 +264,14 @@ public sealed class RaceAndVolumeTests : IDisposable
     [Fact]
     public void Source_swapped_between_check_and_move_is_detected()
     {
-        var a = g.MakeFile(g.Downloads, "a.txt", "original");
         var hits = 0;
+        string? a = null;
         g.Dispose();
         g = new TempGuard(faults: new ActAtFault("move.before_open", () =>
         {
             hits++;
-            var p = Directory.GetFiles(Path.Combine(TempGuard.BaseRoot), "a.txt", SearchOption.AllDirectories).Single(x => x.Contains("Downloads"));
-            File.Delete(p);
-            File.WriteAllText(p, "impostor");
+            File.Delete(a!);
+            File.WriteAllText(a!, "impostor");
         }));
         a = g.MakeFile(g.Downloads, "a.txt", "original");
         var r = g.Call("move", ("source", a), ("destination", Path.Combine(g.Downloads, "b.txt")));

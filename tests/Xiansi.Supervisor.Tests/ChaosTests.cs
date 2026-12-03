@@ -84,8 +84,7 @@ public sealed class EndToEndTests
         var core = s.Latest("core")!.Value;
         var shell = s.Latest("shell")!.Value;
         var sup = s.Latest("supervisor")!.Value;
-        var pendingBefore = s.Query("SELECT COUNT(*) FROM alarms WHERE state='pending'", r => r.GetInt32(0));
-        Assert.True(pendingBefore >= 1);
+        Assert.True(await s.WaitPendingAlarmAsync(), "初始待触发闹钟缺失");
 
         var t1 = DateTimeOffset.UtcNow;
         s.Kill(sup);
@@ -100,7 +99,7 @@ public sealed class EndToEndTests
         Assert.False(RealStack.IsAlive(shell), "旧的 Shell 应当已经退出");
 
         // 闹钟没丢：之前待触发的闹钟要么还在，要么已经触发过并被新周期重新定下
-        Assert.True(s.Query("SELECT COUNT(*) FROM alarms WHERE state='pending'", r => r.GetInt32(0)) >= 1);
+        Assert.True(await s.WaitPendingAlarmAsync(), "恢复后闹钟丢了");
         // 没有孤儿：旧的进程全都死了，当前只有一套
         var current = new[] { "supervisor", "guard", "core", "shell" }.Select(k => s.Latest(k)!.Value).ToHashSet();
         Assert.All(s.AllPids().Where(p => !current.Contains(p)), p => Assert.False(RealStack.IsAlive(p), "孤儿进程 " + p));
@@ -132,7 +131,7 @@ public sealed class EndToEndTests
         }
 
         Assert.False(RealStack.IsAlive(victim));
-        Assert.True(s.Query("SELECT COUNT(*) FROM alarms WHERE state='pending'", r => r.GetInt32(0)) >= 1, "闹钟丢了");
+        Assert.True(await s.WaitPendingAlarmAsync(), "闹钟丢了");
         if (kind == "core")
         {
             // Core 被强杀在周期中间时，周期被标为「中断」，不是悬空的 running（正在跑的新周期最多一个）
@@ -216,7 +215,7 @@ public sealed class EndToEndTests
             history.Add($"{i}:{kind}:{pid}");
             s.Kill(pid);
             Assert.True(await s.WaitHealthyAsync(t, 120), $"seed={seed} 第 {i} 轮杀 {kind} 后没有恢复。历史：{string.Join(", ", history)}\n{string.Join("\n", s.LogLines().TakeLast(40))}\n{s.ShellLogText()}");
-            Assert.True(s.Query("SELECT COUNT(*) FROM alarms WHERE state='pending'", r => r.GetInt32(0)) >= 1, $"seed={seed} 第 {i} 轮后闹钟丢了");
+            Assert.True(await s.WaitPendingAlarmAsync(), $"seed={seed} 第 {i} 轮后闹钟丢了");
         }
 
         // 没有孤儿：除了当前这一套，历史上出现过的进程都已经死了

@@ -241,9 +241,18 @@ public sealed class PipeChannelTests : IAsyncDisposable
         Start(shellIsMe: false);
         using var pipe = new NamedPipeClientStream(".", apName, PipeDirection.InOut, PipeOptions.Asynchronous);
         await pipe.ConnectAsync(5000, TestContext.Current.CancellationToken);
-        await pipe.WriteAsync(Handshake.Line(apToken), TestContext.Current.CancellationToken);
-        await ApprovalFraming.WriteAsync(pipe, new JsonObject { ["id"] = 1, ["method"] = "mode.set", ["params"] = new JsonObject { ["mode"] = "full_access" } }, TestContext.Current.CancellationToken);
-        var frame = await ApprovalFraming.ReadAsync(pipe, 1 << 20, new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token);
+        byte[]? frame = null;
+        try
+        {
+            await pipe.WriteAsync(Handshake.Line(apToken), TestContext.Current.CancellationToken);
+            await ApprovalFraming.WriteAsync(pipe, new JsonObject { ["id"] = 1, ["method"] = "mode.set", ["params"] = new JsonObject { ["mode"] = "full_access" } }, TestContext.Current.CancellationToken);
+            frame = await ApprovalFraming.ReadAsync(pipe, 1 << 20, new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token);
+        }
+        catch (IOException)
+        {
+            // 服务端在 PID 核验失败后立即断开管道，高负载下可能在客户端写入或读取完成前触发 Pipe is broken，属预期拒绝
+        }
+
         Assert.Null(frame);
         Assert.True(await WaitEvent(e => e.Channel == "approval" && e.Reason == "peer_pid_mismatch"));
         Assert.Equal("Sandbox", g.Engine.CurrentMode().Mode.ToString());
