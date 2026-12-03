@@ -53,11 +53,10 @@ jobs:
             --allowlist "security\native-api-allowlist.json" `
             --verbose
 
-      - name: Run fast test suites (full Guard + coverlet runs locally)
+      - name: Run fast headless test suites (Guard coverage & Supervisor/Shell E2E run locally)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           dotnet test --project tests/Xiansi.BinScan.Tests -c Debug --no-build
           dotnet test --project tests/Xiansi.Common.Tests -c Debug --no-build
           dotnet test --project tests/Xiansi.Guard.RedTeam.Tests -c Debug --no-build
-          dotnet test --project tests/Xiansi.Supervisor.Tests -c Debug --no-build
