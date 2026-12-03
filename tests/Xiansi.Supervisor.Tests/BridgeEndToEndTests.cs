@@ -184,7 +184,7 @@ public sealed class BridgeEndToEndTests : IDisposable
             GuardConfig = guardCfg,
             PipeSuffix = suffix,
             StartReason = "restart",
-            GuardArgs = ["--game-probe", "off"],
+            GuardArgs = ["--game-probe", "off", "--event-log", "off"],
             CoreArgs = ["--game-probe", "off", "--test-short-alarm", "2", "--stub-alarm-minutes", "0.5"],
         };
 

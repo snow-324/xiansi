@@ -1,5 +1,7 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -81,7 +83,7 @@ public sealed class GuardFixture : IDisposable
             RedirectStandardError = true,
             StandardInputEncoding = new UTF8Encoding(false),
         };
-        foreach (var a in new[] { "run", "--data", data, "--config", cfg, "--mcp-pipe", mcp, "--approval-pipe", ap, "--game-probe", gamePlayProbe })
+        foreach (var a in new[] { "run", "--data", data, "--config", cfg, "--mcp-pipe", mcp, "--approval-pipe", ap, "--game-probe", gamePlayProbe, "--event-log", "off" })
         {
             psi.ArgumentList.Add(a);
         }
@@ -96,7 +98,53 @@ public sealed class GuardFixture : IDisposable
             throw new InvalidOperationException("guard did not become ready");
         }
 
+        if (shellPid == Environment.ProcessId)
+        {
+            g.AcceptBaseline();
+        }
+
         return g;
+    }
+
+    /// <summary>TOFU 作废后首次启动须经审批管道确认配置基线以解除 baseline_unconfirmed 锁定。</summary>
+    private void AcceptBaseline()
+    {
+        using var pipe = new NamedPipeClientStream(".", ApprovalPipe, PipeDirection.InOut, PipeOptions.Asynchronous);
+        pipe.Connect(5000);
+        var hs = Encoding.UTF8.GetBytes("XIANSI/1 " + ApprovalToken + "\n");
+        pipe.Write(hs, 0, hs.Length);
+        var reqBytes = Encoding.UTF8.GetBytes("{\"id\":1,\"method\":\"integrity.accept\"}");
+        var lenBuf = new byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, reqBytes.Length);
+        pipe.Write(lenBuf, 0, 4);
+        pipe.Write(reqBytes, 0, reqBytes.Length);
+        pipe.Flush();
+
+        ReadExact(pipe, lenBuf);
+        var replyLen = BinaryPrimitives.ReadInt32LittleEndian(lenBuf);
+        var replyBuf = new byte[replyLen];
+        ReadExact(pipe, replyBuf);
+        var reply = JsonNode.Parse(replyBuf)!.AsObject();
+        if (reply["result"]?["ok"]?.GetValue<bool>() != true)
+        {
+            Dispose();
+            throw new InvalidOperationException("integrity.accept failed: " + reply.ToJsonString());
+        }
+    }
+
+    private static void ReadExact(Stream s, byte[] buf)
+    {
+        var off = 0;
+        while (off < buf.Length)
+        {
+            var n = s.Read(buf, off, buf.Length - off);
+            if (n <= 0)
+            {
+                throw new EndOfStreamException("approval pipe closed during integrity.accept");
+            }
+
+            off += n;
+        }
     }
 
     public bool WaitForLine(Func<string, bool> pred, TimeSpan timeout)

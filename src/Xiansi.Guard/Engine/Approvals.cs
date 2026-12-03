@@ -74,6 +74,15 @@ public sealed partial class GuardEngine
                 new ArgSpec("timeout_seconds", ArgType.Integer, false) { Min = 1, Max = Platform.LlmSemanticReviewer.MaxTimeoutSeconds },
                 new ArgSpec("use_system_proxy", ArgType.Boolean, false)),
             (e, a) => e.ApReviewerSet(a)),
+        new("witness.get", new ArgSchema(), (e, a) => e.ApWitnessGet()),
+        new("witness.set", new ArgSchema(
+                new ArgSpec("mode", ArgType.String, false) { Enum = ["set", "off"] },
+                new ArgSpec("url", ArgType.String, false) { MinLength = 1, MaxLength = WitnessPolicy.MaxUrlLength },
+                new ArgSpec("method", ArgType.String, false) { Enum = ["GET", "POST"] },
+                new ArgSpec("body", ArgType.String, false) { Enum = ["json", "text"] },
+                new ArgSpec("proxy_url", ArgType.String, false) { MinLength = 1, MaxLength = WitnessPolicy.MaxUrlLength }),
+            (e, a) => e.ApWitnessSet(a)),
+        new("witness.test", new ArgSchema(), (e, a) => e.ApWitnessTest()),
     ];
 
     /// <summary>审批管道的唯一入口。调用方身份（Shell）由通道层核验。</summary>
@@ -90,12 +99,19 @@ public sealed partial class GuardEngine
             return FinalizeApprovalAudit(method, args, ToolOutcome.Denied("invalid_args", err));
         }
 
+        // ADR-032：witness.test 的 HTTP 发送在 _gate 锁外执行，避免慢网络阻塞审批与 MCP 管道
+        if (method == "witness.test")
+        {
+            return ApproveWitnessTestOutsideGate(args);
+        }
+
         // 要求 2：emergency.stop 进来后，先不拿 _gate、用原子操作设停止标记，再拿锁持久化并写审计
         if (method == "emergency.stop")
         {
             SignalEmergencyStopAtomic();
         }
 
+        ToolOutcome finalized;
         lock (_gate)
         {
             ToolOutcome outcome;
@@ -113,8 +129,15 @@ public sealed partial class GuardEngine
                 outcome = ToolOutcome.Denied("internal_error", ex.GetType().Name + ": " + ex.Message);
             }
 
-            return FinalizeApprovalAudit(method, args, outcome);
+            finalized = FinalizeApprovalAudit(method, args, outcome);
         }
+
+        if (method == "maintenance.run" && !finalized.IsError)
+        {
+            FlushRemoteWitnessQueue();
+        }
+
+        return finalized;
     }
 
     private ToolOutcome FinalizeApprovalAudit(string method, IReadOnlyDictionary<string, JsonElement>? args, ToolOutcome outcome)
@@ -283,6 +306,11 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApCreateRule(ToolArgs a)
     {
+        if (CheckElevatedConfirmation("rules.create", "新增自动确认规则") is { } elevDeny)
+        {
+            return elevDeny;
+        }
+
         var rule = new AutoRule
         {
             Id = NewId("R"),
@@ -298,6 +326,7 @@ public sealed partial class GuardEngine
         _db.Exec("INSERT INTO auto_rules(id,json,created_at,enabled) VALUES($i,$j,$t,1)", null,
             ("$i", rule.Id), ("$j", JsonSerializer.Serialize(rule)), ("$t", GuardDb.Ts(Now)));
         AuditNow("rule_created", ShellActor, rule);
+        EmitCheckpoint("rules.create", flushRemoteImmediately: false);
         return ToolOutcome.Ok(new JsonObject { ["rule_id"] = rule.Id, ["result"] = "recycle_bin" });
     }
 
@@ -309,7 +338,14 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApDisableRule(string id)
     {
+        if (CheckElevatedConfirmation("rules.disable", "停用自动确认规则 " + id) is { } elevDeny)
+        {
+            return elevDeny;
+        }
+
         _db.Exec("UPDATE auto_rules SET enabled=0 WHERE id=$i", null, ("$i", id));
+        AuditNow("rule_disabled", ShellActor, new { rule_id = id });
+        EmitCheckpoint("rules.disable", flushRemoteImmediately: false);
         return ToolOutcome.Ok(new JsonObject { ["rule_id"] = id });
     }
 
@@ -331,10 +367,21 @@ public sealed partial class GuardEngine
     {
         var full = a.Str("mode") == "full_access";
         var hours = a.OptInt("hours");
+        if (full && CheckElevatedConfirmation("mode.set", hours is { } h0 ? $"打开全权限模式（{h0} 小时）" : "打开全权限模式") is { } elevDeny)
+        {
+            return elevDeny;
+        }
+
         var cmd = full
             ? new ModeCommand(ModeCommandKind.SetFullAccess, ShellActor, hours is { } h ? TimeSpan.FromHours(h) : null)
             : new ModeCommand(ModeCommandKind.SetSandbox, ShellActor);
-        return ApMode(cmd);
+        var outcome = ApMode(cmd);
+        if (!outcome.IsError && full && !IsRemoteWitnessConfigured())
+        {
+            outcome.Body["warnings"] = new JsonArray("remote_witness_not_configured");
+        }
+
+        return outcome;
     }
 
     private ToolOutcome ApMode(ModeCommand cmd)
@@ -366,6 +413,7 @@ public sealed partial class GuardEngine
             ClearEmergencyStopIfUnchanged(observedStop);
         }
 
+        EmitCheckpoint("mode_changed", t.State, flushRemoteImmediately: false);
         return ApModeGet();
     }
 
@@ -383,48 +431,81 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApPreQuarantine(bool enabled)
     {
+        if (CheckElevatedConfirmation("settings.set_pre_quarantine", enabled ? "开启预隔离" : "关闭预隔离") is { } elevDeny)
+        {
+            return elevDeny;
+        }
+
         _db.SetMeta("pre_quarantine", enabled ? "1" : "0");
+        AuditNow("pre_quarantine_changed", ShellActor, new { enabled });
+        EmitCheckpoint("settings.set_pre_quarantine", flushRemoteImmediately: false);
         return ToolOutcome.Ok(new JsonObject { ["pre_quarantine"] = enabled });
     }
 
     private ToolOutcome ApIntegrityVerify()
     {
-        var (_, hash) = GuardConfigFile.Load(_settings.ConfigPath);
-        var auditErr = _audit.Verify(AuditFrom());
-        var configErr = hash == _db.GetMeta("config_hash") ? null : "config_hash_mismatch";
-        if (auditErr != null || configErr != null)
+        var (cfg, guardHash) = GuardConfigFile.Load(_settings.ConfigPath);
+        var compositeHash = ComputeCompositeConfigHash(guardHash);
+        var fromSeq = AuditFrom();
+        var auditErr = _audit.Verify(fromSeq);
+        var intentErr = _audit.VerifyIntents(fromSeq);
+        var known = _db.GetMeta("config_hash");
+        var confirmed = _db.GetMeta("baseline_confirmed") == "1";
+        string? configErr = !confirmed || known == null
+            ? "baseline_unconfirmed"
+            : string.Equals(compositeHash, known, StringComparison.OrdinalIgnoreCase)
+                ? null
+                : "config_hash_mismatch";
+        if (auditErr != null || intentErr != null || configErr != null)
         {
-            var reason = string.Join("; ", new[] { auditErr, configErr }.Where(x => x != null));
+            var reason = string.Join("; ", new[] { auditErr, intentErr, configErr }.Where(x => x != null));
             LockIntegrity(reason);
         }
 
+        var mode = LoadMode(null);
         return ToolOutcome.Ok(new JsonObject
         {
             ["audit"] = auditErr ?? "ok",
+            ["intents"] = intentErr ?? "ok",
             ["config"] = configErr ?? "ok",
+            ["integrity_locked"] = mode.IntegrityLocked,
+            ["lock_reason"] = mode.LockReason,
+            ["config_hash"] = compositeHash,
+            ["config_summary"] = BuildConfigSummaryJson(cfg),
         });
     }
 
     /// <summary>
-    /// 你在控制台确认完整性问题后：以当前配置文件重新登记哈希，链断处写一条「重新锚定」记录后解锁。
+    /// 你在控制台确认完整性问题后：以当前综合配置文件重新登记哈希，推进见证代际并写「重新锚定」记录后解锁。
     /// 断链不会被修复，只会被标注，事后仍可取证。
     /// </summary>
     private ToolOutcome ApIntegrityAccept()
     {
-        var (cfg, hash) = GuardConfigFile.Load(_settings.ConfigPath);
+        var (cfg, guardHash) = GuardConfigFile.Load(_settings.ConfigPath);
+        var compositeHash = ComputeCompositeConfigHash(guardHash);
+        if (CheckElevatedConfirmation("integrity.accept", "确认配置基线并解除完整性锁定", compositeHash) is { } elevDeny)
+        {
+            return elevDeny;
+        }
+
         var t = ModeMachine.Apply(LoadMode(null), new ModeCommand(ModeCommandKind.IntegrityAccepted, ShellActor), Now);
         if (!t.Ok)
         {
             return ToolOutcome.Denied(t.Code);
         }
 
-        var auditState = _audit.Verify(AuditFrom());
+        var fromSeq = AuditFrom();
+        var auditState = _audit.Verify(fromSeq);
+        var intentState = _audit.VerifyIntents(fromSeq);
+        var newEpoch = Math.Max(CurrentWitnessEpoch(), _highestObservedValidEpoch) + 1;
         using (var tx = _db.Begin())
         {
-            _db.SetMeta("config_hash", hash, tx);
+            UpdateCompositeConfigBaseline(tx, guardHash);
+            _db.SetMeta("baseline_confirmed", "1", tx);
+            _db.SetMeta("witness_epoch", newEpoch.ToString(CultureInfo.InvariantCulture), tx);
             SaveMode(t.State, tx);
-            var seq = _audit.Append(tx, "integrity_accepted", ShellActor, new { config_hash = hash, audit = auditState ?? "ok" });
-            if (auditState != null)
+            var seq = _audit.Append(tx, "integrity_accepted", ShellActor, new { config_hash = compositeHash, audit = auditState ?? "ok", intents = intentState ?? "ok", epoch = newEpoch });
+            if (auditState != null || intentState != null)
             {
                 // 断链被你确认过：之后从这一条开始校验（旧的断链仍留在库里供取证）
                 _db.SetMeta("audit_rebase_seq", seq.ToString(CultureInfo.InvariantCulture), tx);
@@ -436,8 +517,9 @@ public sealed partial class GuardEngine
 
         Volatile.Write(ref _integrityLockedFast, 0);
         _config = cfg;
-        _configHash = hash;
+        _configHash = compositeHash;
         _zones = new ZoneMap(RuntimeZones(cfg, _settings, _svc.Fs, _svc.Reviewer));
+        EmitCheckpoint("reanchor", t.State, flushRemoteImmediately: false);
         return ApModeGet();
     }
 
@@ -504,6 +586,7 @@ public sealed partial class GuardEngine
             return ToolOutcome.Denied(ModeMachine.Stopped);
         }
 
+        MaybeEmitFullAccessHourlyCheckpoint();
         return ToolOutcome.Ok(new JsonObject { ["reminded"] = reminded, ["snapshots_purged"] = purged });
     }
 
@@ -684,6 +767,16 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApReviewerSet(ToolArgs a)
     {
+        if (EnsureBaselineIntactBeforeConfigWrite("reviewer") is { } integrityDeny)
+        {
+            return integrityDeny;
+        }
+
+        if (CheckElevatedConfirmation("reviewer.set", "修改审查模型配置") is { } elevDeny)
+        {
+            return elevDeny;
+        }
+
         if (_svc.Reviewer is not Platform.IConfigurableSemanticReviewer configurable)
         {
             return ToolOutcome.Denied("reviewer_not_configurable");
@@ -706,7 +799,10 @@ public sealed partial class GuardEngine
                 return ToolOutcome.Denied(offRes.ErrorCode ?? "internal_error", offRes.ErrorMessage);
             }
 
+            var (_, guardHashOff) = GuardConfigFile.Load(_settings.ConfigPath);
+            UpdateCompositeConfigBaseline(null, guardHashOff);
             AuditNow("reviewer_config_changed", ShellActor, new { action = "off", configured = false, key_status = "none" });
+            EmitCheckpoint("reviewer.set", flushRemoteImmediately: false);
             return BuildReviewerConfigOutcome(offRes.View!);
         }
 
@@ -783,6 +879,8 @@ public sealed partial class GuardEngine
         }
 
         var view = res.View!;
+        var (_, guardHashSet) = GuardConfigFile.Load(_settings.ConfigPath);
+        UpdateCompositeConfigBaseline(null, guardHashSet);
         AuditNow("reviewer_config_changed", ShellActor, new
         {
             action = "set",
@@ -798,6 +896,7 @@ public sealed partial class GuardEngine
             key_status = view.KeyStatus,
             key_env_var = view.KeyEnvVar,
         });
+        EmitCheckpoint("reviewer.set", flushRemoteImmediately: false);
         return BuildReviewerConfigOutcome(view);
     }
 

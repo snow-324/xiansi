@@ -93,6 +93,7 @@ public sealed class ReviewLockRedTeamTests
                     Reviewer = reviewer,
                     Clock = Clock,
                 });
+            Engine.Approve("integrity.accept", null);
         }
 
         public string Root { get; }

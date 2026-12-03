@@ -51,6 +51,7 @@ public sealed class ReviewLockAdversarialTests
             _tweakSettings = tweakSettings;
             Fs = new Win32FileSystem();
             Engine = StartEngine();
+            Engine.Approve("integrity.accept", null);
         }
 
         private readonly Func<GuardSettings, GuardSettings>? _tweakSettings;
@@ -843,8 +844,15 @@ public sealed class ReviewLockAdversarialTests
         var ownTemp = Path.Combine(f.Playground, "~xiansi-0123456789abcdef01234567.tmp");
         File.WriteAllText(ownTemp, "temp-content");
         var payload = JsonSerializer.Serialize(new { temp = ownTemp, target = Path.Combine(f.Playground, "final.txt") });
-        f.Engine.Db.Exec("INSERT INTO intents(id,kind,payload_json,state,created_at,updated_at) VALUES('Istop1','WriteViaTemp',$p,'begun',$t,$t)",
-            null, ("$p", payload), ("$t", GuardDb.Ts(f.Clock.GetUtcNow())));
+        var ts = GuardDb.Ts(f.Clock.GetUtcNow());
+        using (var tx = f.Engine.Db.Begin())
+        {
+            f.Engine.Db.Exec("INSERT INTO intents(id,kind,payload_json,state,created_at,updated_at) VALUES('Istop1','WriteViaTemp',$p,'begun',$t,$t)",
+                tx, ("$p", payload), ("$t", ts));
+            f.Engine.Audit.Append(tx, "intent_begun", "guard", new { intent_id = "Istop1", kind = "WriteViaTemp", payload_json = payload, created_at = ts });
+            tx.Commit();
+            f.Engine.Audit.FlushAnchor();
+        }
 
         f.Restart();
         Assert.True(File.Exists(ownTemp), "紧急停止状态下重启对账不应执行破坏性临时文件删除");

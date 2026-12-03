@@ -242,6 +242,7 @@ public sealed class MemoryAndTaintTests
             new Guard.Engine.GuardSettings { DataDir = guardData, ConfigPath = guardCfgPath },
             new Guard.Engine.GuardServices { Fs = new Guard.Platform.Win32FileSystem(), RecycleBin = new FakeRecycleBin() }))
         {
+            guard.Approve("integrity.accept", null);
             guardDbPath = guard.Db.Path;
             var f = Path.Combine(z2Dir, "sample.tmp");
             File.WriteAllText(f, "old");

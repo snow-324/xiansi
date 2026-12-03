@@ -55,6 +55,9 @@ public sealed partial class GuardEngine
             ["breaker"] = breaker,
             ["breakers"] = breakerArr,
             ["reviewer_configured"] = _svc.Reviewer.IsConfigured,
+            ["audit_head"] = BuildAuditHeadJson(),
+            ["witness"] = BuildWitnessStatusJson(),
+            ["full_access_witness_gap"] = mode == PermissionMode.FullAccess && !IsRemoteWitnessConfigured(),
         };
         if (_svc.Reviewer is ISemanticReviewerMetrics rm)
         {

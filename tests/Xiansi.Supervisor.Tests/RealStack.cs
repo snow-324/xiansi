@@ -35,6 +35,7 @@ public sealed class RealStack : IDisposable
             "run", "--data-root", Root, "--guard-exe", guardExe, "--core-exe", M2Paths.Exe("Xiansi.Core"), "--shell-exe", M2Paths.Exe("Xiansi.Shell"),
             "--guard-config", GuardConfig, "--pipe-suffix", PipeSuffix, "--start-reason", "boot", "--shell-headless",
             "--guard-arg", "--game-probe", "--guard-arg", "off",
+            "--guard-arg", "--event-log", "--guard-arg", "off",
             "--core-arg", "--game-probe", "--core-arg", "off",
             "--core-arg", "--test-short-alarm", "--core-arg", "2",
             "--core-arg", "--stub-alarm-minutes", "--core-arg", "0.05",

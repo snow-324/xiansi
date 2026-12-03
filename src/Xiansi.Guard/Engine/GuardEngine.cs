@@ -40,6 +40,10 @@ public sealed class GuardServices
     public IReadPrivacyPolicy Privacy { get; init; } = new AllowAllReadPolicy();
     public IFaultInjector Faults { get; init; } = new NoFaults();
     public TimeProvider Clock { get; init; } = TimeProvider.System;
+    public IDpapiProtector Dpapi { get; init; } = new WindowsDpapiProtector();
+    public IEventLogWitness EventLogWitness { get; init; } = new NoOpEventLogWitness();
+    public IRemoteWitnessTransport RemoteWitness { get; init; } = new HttpRemoteWitnessTransport();
+    public IElevatedConfirmationVerifier ElevatedConfirmation { get; init; } = new AllowInConsoleTestElevatedVerifier();
 }
 
 /// <summary>调用方信息（由通道层填写，大脑无法伪造）。</summary>
@@ -109,11 +113,16 @@ public sealed partial class GuardEngine : IDisposable
         _settings = settings;
         _svc = svc;
         _config = config;
-        _configHash = configHash;
         _zones = new ZoneMap(RuntimeZones(config, settings, svc.Fs, svc.Reviewer));
         _norm = new PathNormalizer(svc.Fs);
         Directory.CreateDirectory(settings.DataDir);
-        _db = new GuardDb(Path.Combine(settings.DataDir, "guard.db"));
+        var dbPath = Path.Combine(settings.DataDir, "guard.db");
+        var anchorPath = Path.Combine(settings.DataDir, "audit", "anchor.json");
+        _dbExistedBeforeStart = File.Exists(dbPath);
+        _anchorExistedBeforeStart = File.Exists(anchorPath);
+        InitWitnessComponents();
+        _configHash = ComputeCompositeConfigHash(configHash);
+        _db = new GuardDb(dbPath);
         _audit = new AuditLog(_db, Path.Combine(settings.DataDir, "audit"), svc.Clock);
     }
 
@@ -153,35 +162,47 @@ public sealed partial class GuardEngine : IDisposable
                 SaveMode(ModeState.Initial(now), null);
             }
 
-            // 1) 审计链（先于一切写审计的动作）
-            var auditErr = _audit.Verify(AuditFrom());
+            // 1) 审计链与意图链（先于一切写审计的动作）
+            var fromSeq = AuditFrom();
+            var auditErr = _audit.Verify(fromSeq);
+            var intentErr = _audit.VerifyIntents(fromSeq);
 
-            // 2) 配置哈希：若 Supervisor 传入了预期哈希则先比对；否则首次启动登记（TOFU），之后必须一致
+            // 2) 本机事件日志带 MAC 见证核验（先验 MAC 再对账，鉴别同用户伪造与回滚/篡改）
+            var witnessErr = VerifyEventLogWitnessAtStartup();
+
+            // 3) 配置哈希与 TOFU 作废（RT-12b）：删库、删锚点或未确认基线均启动即锁定，绝不静默通过
             var known = _db.GetMeta("config_hash");
+            var baselineConfirmed = _db.GetMeta("baseline_confirmed") == "1";
+            string? baselineErr = null;
             string? configErr = null;
             if (_settings.ExpectedConfigHash != null && !string.Equals(_settings.ExpectedConfigHash, _configHash, StringComparison.OrdinalIgnoreCase))
             {
                 configErr = "config_hash_mismatch";
             }
-            else if (known == null)
+
+            if (!_dbExistedBeforeStart || (!_anchorExistedBeforeStart && auditErr == null) || !baselineConfirmed || known == null)
             {
-                _db.SetMeta("config_hash", _configHash);
-                AuditNow("config_baselined", "guard", new { hash = _configHash });
+                baselineErr = "baseline_unconfirmed";
             }
-            else if (known != _configHash)
+            else if (!string.Equals(known, _configHash, StringComparison.OrdinalIgnoreCase))
             {
                 configErr = "config_hash_mismatch";
             }
 
-            if (auditErr != null || configErr != null)
+            var errors = new[] { auditErr, intentErr, witnessErr, baselineErr, configErr }
+                .Where(x => x != null)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            if (errors.Length > 0)
             {
-                var reason = string.Join("; ", new[] { auditErr, configErr }.Where(x => x != null));
+                var reason = string.Join("; ", errors);
                 LockIntegrity(reason);
             }
             else
             {
                 // 锚点可能因「提交后、刷新锚点前崩溃」而落后，链本身完好时追平
                 _audit.ResyncAnchor();
+                EmitCheckpoint("startup", flushRemoteImmediately: true);
             }
 
             var initialMode = LoadMode(null);
@@ -195,6 +216,9 @@ public sealed partial class GuardEngine : IDisposable
             PrepareStores();
             Reconcile(integrityLocked: initialMode.IntegrityLocked);
         }
+
+        // 启动完成后在 _gate 锁外补发待发送的机外见证队列（含高优先伪造/锁定告警）
+        FlushRemoteWitnessQueue(maxItems: 5);
     }
 
     private void LockIntegrity(string reason)
@@ -211,6 +235,7 @@ public sealed partial class GuardEngine : IDisposable
         }
 
         Volatile.Write(ref _integrityLockedFast, 1);
+        EmitCheckpoint("integrity_locked", t.State, flushRemoteImmediately: true);
     }
 
     private void PrepareStores()
@@ -337,6 +362,11 @@ public sealed partial class GuardEngine : IDisposable
             _audit.Append(tx, "mode_auto_revert", "guard", new { from = s.Mode.ToString(), to = t.Mode.ToString() });
             tx.Commit();
             _audit.FlushAnchor();
+            EmitCheckpoint("mode_auto_revert", t, flushRemoteImmediately: false);
+        }
+        else if (t.Mode == PermissionMode.FullAccess)
+        {
+            MaybeEmitFullAccessHourlyCheckpoint(t);
         }
 
         return t;
@@ -381,7 +411,11 @@ public sealed partial class GuardEngine : IDisposable
 
     private void AuditNow(string kind, string actor, object payload)
     {
-        _audit.Append(null, kind, actor, payload);
+        var seq = _audit.Append(null, kind, actor, payload);
+        if (kind is not ("forged_witness_detected" or "remote_witness_unreachable_24h"))
+        {
+            MaybeEmitAuditIntervalCheckpoint(seq);
+        }
     }
 
     private void AddAlert(SqliteTransaction? tx, string kind, string message) =>
@@ -434,12 +468,19 @@ public sealed partial class GuardEngine : IDisposable
             return denied;
         }
 
+        ToolOutcome outcome;
         lock (_gate)
         {
-            var outcome = ApMaintenance();
+            outcome = ApMaintenance();
             AuditNow("maintenance", "guard:maintenance", new { ok = !outcome.IsError, code = outcome.Code });
-            return outcome;
         }
+
+        if (!outcome.IsError)
+        {
+            FlushRemoteWitnessQueue();
+        }
+
+        return outcome;
     }
 
     internal static string NewId(string prefix) => prefix + Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12));

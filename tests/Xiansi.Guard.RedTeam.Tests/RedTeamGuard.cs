@@ -45,6 +45,7 @@ public sealed class RedTeamGuard : IDisposable
         Faults = faults ?? new NoFaults();
         _tweak = tweak ?? (s => s);
         Engine = StartEngine();
+        Engine.Approve("integrity.accept", null);
     }
 
     private readonly Func<GuardSettings, GuardSettings> _tweak;

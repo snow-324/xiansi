@@ -105,6 +105,7 @@ public sealed class ReviewerConfigRedTeamTests
                     Reviewer = Reviewer,
                     Clock = Clock,
                 });
+            Engine.Approve("integrity.accept", null);
         }
 
         public string Root { get; }

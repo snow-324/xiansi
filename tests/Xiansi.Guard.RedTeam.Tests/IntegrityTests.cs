@@ -83,7 +83,7 @@ public sealed class IntegrityTests : IDisposable
     /// RT-12（信息，M7 前必须解决）：配置首次登记（TOFU）。删掉 guard.db 和锚点文件、改配置（例如把桌面登记成自由区），
     /// 下次启动就当成「第一次」，新配置被直接登记，不告警、不锁定。
     /// </summary>
-    [Fact(Skip = "RT-12b（TOFU）：总方案决策 #35 及红队报告列为 M7 开启全权限前解决；Guard 已预留 ExpectedConfigHash 接口供 M2 Supervisor 注入，保留原断言不放宽")]
+    [Fact]
     public void RT12b_deleting_the_database_and_anchor_re_baselines_a_tampered_config()
     {
         g.Engine.Dispose();

@@ -134,6 +134,12 @@ public sealed class GuardDb : IDisposable
             CREATE INDEX IF NOT EXISTS ix_guard_moves_fid ON guard_moves(volume_serial, file_id);
             CREATE INDEX IF NOT EXISTS ix_guard_moves_at ON guard_moves(moved_at);
             CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS witness_queue(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL, event TEXT NOT NULL,
+                payload_text TEXT NOT NULL, payload_json TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT NOT NULL,
+                last_error TEXT, state TEXT NOT NULL DEFAULT 'pending');
+            CREATE INDEX IF NOT EXISTS ix_witness_queue_state ON witness_queue(state, priority DESC, next_retry_at);
             """);
         // 旧库补列（M1 第一次提交时还没有越权卡片；M1 修复轮补快照原分区）
         var cols = Query("PRAGMA table_info(cards)", r => r.GetString(1));
@@ -415,6 +421,103 @@ public sealed class AuditLog
                 _pendingAnchor = last[0];
                 FlushAnchor();
             }
+        }
+    }
+
+    /// <summary>返回当前审计链头（序号与完整哈希；空链返回 (0, Genesis)）。</summary>
+    public (long Seq, string Hash) Head()
+    {
+        lock (_db.SyncRoot)
+        {
+            var last = _db.Query("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1", r => (r.GetInt64(0), r.GetString(1)));
+            return last.Count == 0 ? (0, Genesis) : last[0];
+        }
+    }
+
+    /// <summary>按序号查询链上记录的哈希，不存在返回 null。</summary>
+    public string? HashAt(long seq)
+    {
+        lock (_db.SyncRoot)
+        {
+            return _db.Scalar("SELECT hash FROM audit WHERE seq=$s", null, ("$s", seq)) as string;
+        }
+    }
+
+    /// <summary>
+    /// RT-11 意图入链核验：检查 intents 表中全部未完成意图（state='begun'）是否与审计链中的
+    /// intent_begun / intent_ended / reconciled 记录逐项一致；发现伪造、篡改或重放旧意图时返回 intent_chain_mismatch。
+    /// </summary>
+    public string? VerifyIntents(long fromSeq = 1)
+    {
+        lock (_db.SyncRoot)
+        {
+            var openIntents = _db.Query(
+                "SELECT id, kind, payload_json FROM intents WHERE state='begun'",
+                r => (Id: r.GetString(0), Kind: r.GetString(1), PayloadJson: r.GetString(2)));
+            if (openIntents.Count == 0)
+            {
+                return null;
+            }
+
+            var begun = new Dictionary<string, (string Kind, string PayloadJson)>(StringComparer.Ordinal);
+            var ended = new HashSet<string>(StringComparer.Ordinal);
+            using (var cmd = _db.Cmd("SELECT kind, actor, payload FROM audit WHERE seq >= $f AND kind IN ('intent_begun','intent_ended','reconciled') ORDER BY seq", null, ("$f", fromSeq)))
+            using (var r = cmd.ExecuteReader())
+            {
+                while (r.Read())
+                {
+                    var kind = r.GetString(0);
+                    var actor = r.GetString(1);
+                    if (actor != "guard")
+                    {
+                        continue;
+                    }
+
+                    using var doc = JsonDocument.Parse(r.GetString(2));
+                    var root = doc.RootElement;
+                    if (kind == "intent_begun")
+                    {
+                        if (root.TryGetProperty("intent_id", out var idEl) && idEl.ValueKind == JsonValueKind.String
+                            && root.TryGetProperty("kind", out var kEl) && kEl.ValueKind == JsonValueKind.String
+                            && root.TryGetProperty("payload_json", out var pEl) && pEl.ValueKind == JsonValueKind.String)
+                        {
+                            var iid = idEl.GetString()!;
+                            begun[iid] = (kEl.GetString()!, pEl.GetString()!);
+                        }
+                    }
+                    else
+                    {
+                        if (kind == "reconciled"
+                            && ((root.TryGetProperty("emergency_stopped", out var esEl) && esEl.ValueKind == JsonValueKind.True)
+                                || (root.TryGetProperty("integrity_locked", out var ilEl) && ilEl.ValueKind == JsonValueKind.True)))
+                        {
+                            // 急停或完整性锁定期间对账跳过了破坏性清理，意图仍合法处于 begun 状态，不视为已终结
+                            continue;
+                        }
+
+                        var keyName = kind == "intent_ended" ? "intent_id" : "intent";
+                        if (root.TryGetProperty(keyName, out var idEl) && idEl.ValueKind == JsonValueKind.String)
+                        {
+                            var iid = idEl.GetString()!;
+                            begun.Remove(iid);
+                            ended.Add(iid);
+                        }
+                    }
+                }
+            }
+
+            foreach (var (id, kind, payloadJson) in openIntents)
+            {
+                if (ended.Contains(id)
+                    || !begun.TryGetValue(id, out var expected)
+                    || expected.Kind != kind
+                    || expected.PayloadJson != payloadJson)
+                {
+                    return "intent_chain_mismatch";
+                }
+            }
+
+            return null;
         }
     }
 }

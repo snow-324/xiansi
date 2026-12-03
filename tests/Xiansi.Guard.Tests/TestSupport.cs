@@ -64,6 +64,7 @@ public sealed class TempGuard : IDisposable
         Fs = fs ?? new Win32FileSystem();
         Faults = faults ?? new NoFaults();
         Engine = StartEngine();
+        Engine.Approve("integrity.accept", null);
     }
 
     public string Root { get; }

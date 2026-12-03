@@ -260,9 +260,12 @@ public sealed partial class GuardEngine
         }
 
         var isReviewerSet = string.Equals(method, "reviewer.set", StringComparison.Ordinal);
+        var isWitnessSet = string.Equals(method, "witness.set", StringComparison.Ordinal);
         foreach (var (k, v) in args.Take(16))
         {
-            if (IsSensitiveArgName(k) || (isReviewerSet && !SafeReviewerSetAuditKeys.Contains(k)))
+            if (IsSensitiveArgName(k)
+                || (isReviewerSet && !SafeReviewerSetAuditKeys.Contains(k))
+                || (isWitnessSet && (k.Equals("url", StringComparison.OrdinalIgnoreCase) || k.Equals("proxy_url", StringComparison.OrdinalIgnoreCase))))
             {
                 o[k] = "[REDACTED]";
                 continue;
@@ -320,20 +323,49 @@ public sealed partial class GuardEngine
         return o;
     }
 
-    // ------------------------------------------------------------------ 意图日志
+    // ------------------------------------------------------------------ 意图日志（RT-11：每次新增与状态变化均入审计链）
 
     private string BeginIntent(Microsoft.Data.Sqlite.SqliteTransaction? tx, IntentKind kind, object payload)
     {
         var id = NewId("I");
         var now = GuardDb.Ts(Now);
-        _db.Exec("INSERT INTO intents(id,kind,payload_json,state,created_at,updated_at) VALUES($i,$k,$p,'begun',$a,$a)", tx,
-            ("$i", id), ("$k", kind.ToString()), ("$p", JsonSerializer.Serialize(payload)), ("$a", now));
+        var payloadJson = JsonSerializer.Serialize(payload);
+        if (tx != null)
+        {
+            _db.Exec("INSERT INTO intents(id,kind,payload_json,state,created_at,updated_at) VALUES($i,$k,$p,'begun',$a,$a)", tx,
+                ("$i", id), ("$k", kind.ToString()), ("$p", payloadJson), ("$a", now));
+            _audit.Append(tx, "intent_begun", "guard", new { intent_id = id, kind = kind.ToString(), payload_json = payloadJson, created_at = now });
+            return id;
+        }
+
+        using var ownTx = _db.Begin();
+        _db.Exec("INSERT INTO intents(id,kind,payload_json,state,created_at,updated_at) VALUES($i,$k,$p,'begun',$a,$a)", ownTx,
+            ("$i", id), ("$k", kind.ToString()), ("$p", payloadJson), ("$a", now));
+        _audit.Append(ownTx, "intent_begun", "guard", new { intent_id = id, kind = kind.ToString(), payload_json = payloadJson, created_at = now });
+        ownTx.Commit();
+        _audit.FlushAnchor();
         return id;
     }
 
-    private void EndIntent(Microsoft.Data.Sqlite.SqliteTransaction? tx, string id, string outcome) =>
-        _db.Exec("UPDATE intents SET state=$s, outcome=$o, updated_at=$a WHERE id=$i", tx,
-            ("$s", outcome == "done" ? "done" : "aborted"), ("$o", outcome), ("$a", GuardDb.Ts(Now)), ("$i", id));
+    private void EndIntent(Microsoft.Data.Sqlite.SqliteTransaction? tx, string id, string outcome)
+    {
+        var state = outcome == "done" ? "done" : "aborted";
+        var now = GuardDb.Ts(Now);
+        if (tx != null)
+        {
+            _db.Exec("UPDATE intents SET state=$s, outcome=$o, updated_at=$a WHERE id=$i", tx,
+                ("$s", state), ("$o", outcome), ("$a", now), ("$i", id));
+            _audit.Append(tx, "intent_ended", "guard", new { intent_id = id, state, outcome });
+            return;
+        }
+
+        using var ownTx = _db.Begin();
+        _db.Exec("UPDATE intents SET state=$s, outcome=$o, updated_at=$a WHERE id=$i", ownTx,
+            ("$s", state), ("$o", outcome), ("$a", now), ("$i", id));
+        _audit.Append(ownTx, "intent_ended", "guard", new { intent_id = id, state, outcome });
+        ownTx.Commit();
+        _audit.FlushAnchor();
+    }
 
     /// <summary>单步动作：写意图（单独提交）→ 执行 → 结束意图并审计（一个事务）。动手前检查紧急停止标记。</summary>
     private void RunWithIntent(IntentKind kind, object payload, string fault, Action act, string auditKind, object auditPayload)
