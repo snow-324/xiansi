@@ -10,13 +10,14 @@ on:
       - master
 
 env:
-  NUGET_PACKAGES: ${{ runner.temp }}\nuget
   DOTNET_NOLOGO: "true"
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
 
 jobs:
   build-and-test:
     runs-on: windows-latest
+    env:
+      NUGET_PACKAGES: ${{ runner.temp }}\nuget
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
