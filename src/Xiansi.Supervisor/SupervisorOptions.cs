@@ -2,6 +2,13 @@ using System.Text.Json;
 
 namespace Xiansi.Supervisor;
 
+/// <summary>Guard 的运行模式：Console（默认，开发/测试期由 Supervisor 自行拉起并守护）或 Service（生产期由 Windows 服务 XiansiGuard 独立运行）。</summary>
+public enum GuardRunMode
+{
+    Console,
+    Service,
+}
+
 /// <summary>Supervisor 的运行参数。生产默认值指向 D:\Xiansi\data；测试一律指向 D:\Xiansi\_spike\m2-*\ 下的临时目录。</summary>
 public sealed record SupervisorOptions
 {
@@ -10,6 +17,12 @@ public sealed record SupervisorOptions
     public required string CoreExe { get; init; }
     public required string ShellExe { get; init; }
     public string GuardConfig { get; init; } = string.Empty;
+    /// <summary>Guard 运行模式：默认 Console（零破坏既有开发与测试），生产传 Service。</summary>
+    public GuardRunMode GuardMode { get; init; } = GuardRunMode.Console;
+    /// <summary>Service 模式下只读探查的 Windows 服务名（默认 XiansiGuard）。</summary>
+    public string GuardServiceName { get; init; } = "XiansiGuard";
+    /// <summary>Service 模式下只读轮询 Guard 服务状态的间隔。</summary>
+    public TimeSpan ServicePollInterval { get; init; } = TimeSpan.FromSeconds(5);
     /// <summary>管道名后缀（测试用，避免和真实 Guard 的管道重名）。空则用默认名。</summary>
     public string PipeSuffix { get; init; } = string.Empty;
     /// <summary>boot（登录后第一次）、recover（Shell 在 Supervisor 消失后重新拉起）、manual。</summary>

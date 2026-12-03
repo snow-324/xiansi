@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text.Json.Nodes;
 using System.Windows;
+using Xiansi.Common.Processes;
 using Xiansi.Shell.Bridge;
 using Xiansi.Shell.Host;
 using Xiansi.Shell.Ui;
@@ -104,6 +105,7 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        var hardening = ProcessHardening.ApplyStartupBaseline(ProcessHardeningProfile.DesktopUi);
         var o = ShellOptions.Parse(args);
         Directory.CreateDirectory(o.DataDir);
         var logPath = Path.Combine(o.DataDir, "shell.log");
@@ -116,7 +118,7 @@ public static class Program
             }
         }
 
-        Log($"start headless={o.Headless} selftest={o.SelfTest}");
+        Log($"start headless={o.Headless} selftest={o.SelfTest} hardening={hardening.Summary}");
         if (o.Headless)
         {
             return RunHostAsync(Log).GetAwaiter().GetResult();
