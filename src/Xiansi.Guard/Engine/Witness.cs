@@ -19,6 +19,7 @@ public sealed partial class GuardEngine
     ];
 
     private WitnessKeyStore _witnessKeyStore = null!;
+    private ExplicitProxyStore _explicitProxyStore = null!;
     private WitnessConfigStore _witnessConfigStore = null!;
     private string _dataDirId = string.Empty;
     private byte[] _witnessHmacKey = [];
@@ -35,6 +36,11 @@ public sealed partial class GuardEngine
         var witnessConfigPath = Path.Combine(configDir, WitnessConfigStore.DefaultFileName);
         _witnessKeyStore = new WitnessKeyStore(_settings.DataDir, _svc.Dpapi);
         _witnessConfigStore = new WitnessConfigStore(witnessConfigPath, _svc.Dpapi);
+        _explicitProxyStore = new ExplicitProxyStore(Path.Combine(configDir, ExplicitProxyStore.DefaultFileName), _svc.Dpapi);
+        if (_svc.Reviewer is LlmSemanticReviewer llmReviewer)
+        {
+            llmReviewer.SetExplicitProxyProvider(ResolveOutboundProxyUrl);
+        }
         _dataDirId = WitnessPolicy.ComputeDataDirId(Path.GetFullPath(_settings.DataDir));
         _witnessHmacKey = _witnessKeyStore.LoadOrCreate();
     }
@@ -48,17 +54,31 @@ public sealed partial class GuardEngine
         File.Exists(path) ? Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path))) : null;
 
     /// <summary>计算覆盖 guard.json、reviewer.json、witness.json 的综合配置哈希。</summary>
-    internal string ComputeCompositeConfigHash(string guardConfigHash) =>
+    internal string? ResolveOutboundProxyUrl() =>
+        _explicitProxyStore.TryResolveProxyUrl() ?? _witnessConfigStore.TryResolve()?.ProxyUrl;
+
+    /// <summary>计算覆盖 guard.json、reviewer.json、witness.json 与可选 proxy.json 的综合配置哈希。</summary>
+    private string AppendProxyToCompositeHash(string baseComposite)
+    {
+        var proxyHash = _explicitProxyStore.ComputeFileHash();
+        return proxyHash == null
+            ? baseComposite
+            : Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(baseComposite + "|proxy=" + proxyHash)));
+    }
+
+    internal string ComputeCompositeConfigHash(string guardConfigHash) => AppendProxyToCompositeHash(
         WitnessPolicy.ComputeCompositeConfigHash(
             guardConfigHash,
             ComputeOptionalFileHash(ReviewerConfigFilePath()),
-            _witnessConfigStore.ComputeFileHash());
+            _witnessConfigStore.ComputeFileHash()));
 
     private void UpdateCompositeConfigBaseline(SqliteTransaction? tx, string guardConfigHash)
     {
         var reviewerHash = ComputeOptionalFileHash(ReviewerConfigFilePath());
         var witnessHash = _witnessConfigStore.ComputeFileHash();
-        var composite = WitnessPolicy.ComputeCompositeConfigHash(guardConfigHash, reviewerHash, witnessHash);
+        var proxyHash = _explicitProxyStore.ComputeFileHash();
+        _db.SetMeta("proxy_config_hash", proxyHash ?? "<missing>", tx);
+        var composite = AppendProxyToCompositeHash(WitnessPolicy.ComputeCompositeConfigHash(guardConfigHash, reviewerHash, witnessHash));
         _db.SetMeta("config_hash", composite, tx);
         _db.SetMeta("guard_config_hash", guardConfigHash.ToLowerInvariant(), tx);
         _db.SetMeta("reviewer_config_hash", reviewerHash ?? "<missing>", tx);
@@ -69,10 +89,29 @@ public sealed partial class GuardEngine
     internal long CurrentWitnessEpoch() =>
         long.TryParse(_db.GetMeta("witness_epoch"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var ep) ? ep : 0;
 
-    private ToolOutcome? CheckElevatedConfirmation(string action, string summary, string? configHash = null)
+    private ToolOutcome? CheckElevatedConfirmation(string action, string summary, string? configHash = null, string? actionId = null)
     {
-        var res = _svc.ElevatedConfirmation.Verify(new ElevatedConfirmationRequest(action, summary, configHash));
-        return res.Allowed ? null : ToolOutcome.Denied(res.Reason ?? "elevation_required");
+        var res = _svc.ElevatedConfirmation.Verify(new ElevatedConfirmationRequest(action, summary, configHash, actionId));
+        if (res.Allowed)
+        {
+            return null;
+        }
+
+        var body = new JsonObject
+        {
+            ["ok"] = false,
+            ["code"] = res.Reason ?? "elevation_required",
+        };
+        if (res.ActionId != null)
+        {
+            body["action_id"] = res.ActionId;
+        }
+
+        if (res.ExpiresAt != null)
+        {
+            body["expires_at"] = res.ExpiresAt.Value.ToString("O");
+        }
+        return new ToolOutcome(true, body);
     }
 
     /// <summary>
@@ -302,7 +341,7 @@ public sealed partial class GuardEngine
                 cfg.Body,
                 item.PayloadText,
                 item.PayloadJson,
-                cfg.ProxyUrl,
+                cfg.ProxyUrl ?? _explicitProxyStore.TryResolveProxyUrl(),
                 TimeSpan.FromSeconds(10));
 
             if (res.Ok)
@@ -397,7 +436,7 @@ public sealed partial class GuardEngine
             return integrityDeny;
         }
 
-        if (CheckElevatedConfirmation("witness.set", "修改机外见证配置") is { } elevDeny)
+        if (CheckElevatedConfirmation("witness.set", "修改机外见证配置", actionId: a.OptStr("action_id")) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -485,7 +524,7 @@ public sealed partial class GuardEngine
             json = WitnessPolicy.FormatRemotePayloadJson(cp);
         }
 
-        var res = _svc.RemoteWitness.Send(cfg.Url, cfg.Method, cfg.Body, text, json, cfg.ProxyUrl, TimeSpan.FromSeconds(10));
+        var res = _svc.RemoteWitness.Send(cfg.Url, cfg.Method, cfg.Body, text, json, cfg.ProxyUrl ?? _explicitProxyStore.TryResolveProxyUrl(), TimeSpan.FromSeconds(10));
 
         lock (_gate)
         {

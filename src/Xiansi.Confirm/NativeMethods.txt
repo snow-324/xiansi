@@ -1,0 +1,15 @@
+CloseHandle
+ConvertSidToStringSid
+GetCurrentProcess
+GetSidSubAuthority
+GetSidSubAuthorityCount
+GetTokenInformation
+LOAD_LIBRARY_FLAGS
+LocalFree
+OpenProcessToken
+SetDefaultDllDirectories
+TOKEN_ACCESS_MASK
+TOKEN_ELEVATION
+TOKEN_INFORMATION_CLASS
+TOKEN_MANDATORY_LABEL
+TOKEN_USER

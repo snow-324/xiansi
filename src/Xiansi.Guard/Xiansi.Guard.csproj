@@ -12,6 +12,7 @@
     <PackageReference Include="Microsoft.Windows.CsWin32" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\Xiansi.Agent\Xiansi.Agent.csproj" />
     <ProjectReference Include="..\Xiansi.Common\Xiansi.Common.csproj" />
     <ProjectReference Include="..\Xiansi.Llm\Xiansi.Llm.csproj" />
   </ItemGroup>

@@ -42,20 +42,21 @@ public sealed partial class GuardEngine
         new("rules.create", new ArgSchema(
                 new ArgSpec("extensions", ArgType.StringArray, false) { MaxItems = 32, MaxLength = 16 },
                 new ArgSpec("min_age_days", ArgType.Integer, false) { Min = 0, Max = 3650 },
-                new ArgSpec("max_size_bytes", ArgType.Integer, false) { Min = 0, Max = long.MaxValue }),
+                new ArgSpec("max_size_bytes", ArgType.Integer, false) { Min = 0, Max = long.MaxValue },
+                new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
             (e, a) => e.ApCreateRule(a)),
         new("rules.list", new ArgSchema(), (e, a) => e.ApListRules()),
-        new("rules.disable", new ArgSchema(Id("rule_id")), (e, a) => e.ApDisableRule(a.Str("rule_id"))),
+        new("rules.disable", new ArgSchema(Id("rule_id"), new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), (e, a) => e.ApDisableRule(a.Str("rule_id"), a.OptStr("action_id"))),
         new("mode.get", new ArgSchema(), (e, a) => e.ApModeGet()),
-        new("mode.set", new ArgSchema(new ArgSpec("mode", ArgType.String) { Enum = ["sandbox", "full_access"] }, new ArgSpec("hours", ArgType.Integer, false) { Min = 1, Max = 168 }),
+        new("mode.set", new ArgSchema(new ArgSpec("mode", ArgType.String) { Enum = ["sandbox", "full_access"] }, new ArgSpec("hours", ArgType.Integer, false) { Min = 1, Max = 168 }, new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
             (e, a) => e.ApModeSet(a)),
         new("emergency.stop", new ArgSchema(), (e, a) => e.ApMode(new ModeCommand(ModeCommandKind.EmergencyStop, ShellActor))),
         new("emergency.resume", new ArgSchema(), (e, a) => e.ApMode(new ModeCommand(ModeCommandKind.Resume, ShellActor))),
         new("breakers.reset", new ArgSchema(new ArgSpec("name", ArgType.String) { Enum = [BreakerDeleteFlood, BreakerRepeatedError] }),
             (e, a) => e.ApResetBreaker(a.Str("name"))),
-        new("settings.set_pre_quarantine", new ArgSchema(new ArgSpec("enabled", ArgType.Boolean)), (e, a) => e.ApPreQuarantine(a.OptBool("enabled") == true)),
+        new("settings.set_pre_quarantine", new ArgSchema(new ArgSpec("enabled", ArgType.Boolean), new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), (e, a) => e.ApPreQuarantine(a.OptBool("enabled") == true, a.OptStr("action_id"))),
         new("integrity.verify", new ArgSchema(), (e, a) => e.ApIntegrityVerify()),
-        new("integrity.accept", new ArgSchema(), (e, a) => e.ApIntegrityAccept()),
+        new("integrity.accept", new ArgSchema(new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), (e, a) => e.ApIntegrityAccept(a.OptStr("action_id"))),
         new("decisions.list", new ArgSchema(new ArgSpec("limit", ArgType.Integer, false) { Min = 1, Max = 1000 }), (e, a) => e.ApDecisions(a)),
         new("alerts.list", new ArgSchema(), (e, a) => e.ApAlerts()),
         new("alerts.ack", new ArgSchema(new ArgSpec("alert_id", ArgType.Integer) { Min = 1 }), (e, a) => e.ApAckAlert(a.OptInt("alert_id")!.Value)),
@@ -72,7 +73,8 @@ public sealed partial class GuardEngine
                 new ArgSpec("input_price_per_million_cny", ArgType.Number, false) { MinDecimal = 0m, MaxDecimal = Platform.LlmSemanticReviewer.MaxPricePerMillionCny },
                 new ArgSpec("output_price_per_million_cny", ArgType.Number, false) { MinDecimal = 0m, MaxDecimal = Platform.LlmSemanticReviewer.MaxPricePerMillionCny },
                 new ArgSpec("timeout_seconds", ArgType.Integer, false) { Min = 1, Max = Platform.LlmSemanticReviewer.MaxTimeoutSeconds },
-                new ArgSpec("use_system_proxy", ArgType.Boolean, false)),
+                new ArgSpec("use_system_proxy", ArgType.Boolean, false),
+                new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
             (e, a) => e.ApReviewerSet(a)),
         new("witness.get", new ArgSchema(), (e, a) => e.ApWitnessGet()),
         new("witness.set", new ArgSchema(
@@ -80,9 +82,17 @@ public sealed partial class GuardEngine
                 new ArgSpec("url", ArgType.String, false) { MinLength = 1, MaxLength = WitnessPolicy.MaxUrlLength },
                 new ArgSpec("method", ArgType.String, false) { Enum = ["GET", "POST"] },
                 new ArgSpec("body", ArgType.String, false) { Enum = ["json", "text"] },
-                new ArgSpec("proxy_url", ArgType.String, false) { MinLength = 1, MaxLength = WitnessPolicy.MaxUrlLength }),
+                new ArgSpec("proxy_url", ArgType.String, false) { MinLength = 1, MaxLength = WitnessPolicy.MaxUrlLength },
+                new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
             (e, a) => e.ApWitnessSet(a)),
         new("witness.test", new ArgSchema(), (e, a) => e.ApWitnessTest()),
+        new("proxy.get", new ArgSchema(), (e, a) => e.ApProxyGet()),
+        new("proxy.set", new ArgSchema(
+                new ArgSpec("mode", ArgType.String, false) { Enum = ["set", "off"] },
+                new ArgSpec("proxy_url", ArgType.String, false) { MinLength = 1, MaxLength = WitnessPolicy.MaxUrlLength },
+                new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
+            (e, a) => e.ApProxySet(a)),
+        new("confirm.get_action", new ArgSchema(Id("action_id")), (e, a) => e.ApConfirmGetAction(a)),
     ];
 
     /// <summary>审批管道的唯一入口。调用方身份（Shell）由通道层核验。</summary>
@@ -306,7 +316,7 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApCreateRule(ToolArgs a)
     {
-        if (CheckElevatedConfirmation("rules.create", "新增自动确认规则") is { } elevDeny)
+        if (CheckElevatedConfirmation("rules.create", "新增自动确认规则", actionId: a.OptStr("action_id")) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -336,9 +346,9 @@ public sealed partial class GuardEngine
     private ToolOutcome ApListRules() =>
         ToolOutcome.Ok(new JsonObject { ["rules"] = JsonSerializer.SerializeToNode(LoadRules()) });
 
-    private ToolOutcome ApDisableRule(string id)
+    private ToolOutcome ApDisableRule(string id, string? actionId = null)
     {
-        if (CheckElevatedConfirmation("rules.disable", "停用自动确认规则 " + id) is { } elevDeny)
+        if (CheckElevatedConfirmation("rules.disable", "停用自动确认规则 " + id, actionId: actionId) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -367,7 +377,7 @@ public sealed partial class GuardEngine
     {
         var full = a.Str("mode") == "full_access";
         var hours = a.OptInt("hours");
-        if (full && CheckElevatedConfirmation("mode.set", hours is { } h0 ? $"打开全权限模式（{h0} 小时）" : "打开全权限模式") is { } elevDeny)
+        if (full && CheckElevatedConfirmation("mode.set", hours is { } h0 ? $"打开全权限模式（{h0} 小时）" : "打开全权限模式", actionId: a.OptStr("action_id")) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -429,9 +439,9 @@ public sealed partial class GuardEngine
         return ToolOutcome.Ok(new JsonObject { ["name"] = name });
     }
 
-    private ToolOutcome ApPreQuarantine(bool enabled)
+    private ToolOutcome ApPreQuarantine(bool enabled, string? actionId = null)
     {
-        if (CheckElevatedConfirmation("settings.set_pre_quarantine", enabled ? "开启预隔离" : "关闭预隔离") is { } elevDeny)
+        if (CheckElevatedConfirmation("settings.set_pre_quarantine", enabled ? "开启预隔离" : "关闭预隔离", actionId: actionId) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -479,11 +489,11 @@ public sealed partial class GuardEngine
     /// 你在控制台确认完整性问题后：以当前综合配置文件重新登记哈希，推进见证代际并写「重新锚定」记录后解锁。
     /// 断链不会被修复，只会被标注，事后仍可取证。
     /// </summary>
-    private ToolOutcome ApIntegrityAccept()
+    private ToolOutcome ApIntegrityAccept(string? actionId = null)
     {
         var (cfg, guardHash) = GuardConfigFile.Load(_settings.ConfigPath);
         var compositeHash = ComputeCompositeConfigHash(guardHash);
-        if (CheckElevatedConfirmation("integrity.accept", "确认配置基线并解除完整性锁定", compositeHash) is { } elevDeny)
+        if (CheckElevatedConfirmation("integrity.accept", "确认配置基线并解除完整性锁定", compositeHash, actionId) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -772,7 +782,7 @@ public sealed partial class GuardEngine
             return integrityDeny;
         }
 
-        if (CheckElevatedConfirmation("reviewer.set", "修改审查模型配置") is { } elevDeny)
+        if (CheckElevatedConfirmation("reviewer.set", "修改审查模型配置", actionId: a.OptStr("action_id")) is { } elevDeny)
         {
             return elevDeny;
         }

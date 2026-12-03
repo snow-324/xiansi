@@ -66,7 +66,13 @@ public static class GuardTools
         new("card_status", "查看卡片状态（删除卡片或越权请求卡片）；越权卡片获批执行后，结果在 result 里。只读。",
             new ArgSchema(new ArgSpec("card_id", ArgType.String) { MinLength = 1, MaxLength = 64 }), false,
             (e, a, c) => e.ToolCardStatus(a)),
-        new("run_command", "在你的账户下运行命令（仅全权限模式；M1 未实现，一律拒绝）。", new ArgSchema(new ArgSpec("command", ArgType.String) { MinLength = 1, MaxLength = 8000 }, new ArgSpec("working_dir", ArgType.String, false) { MaxLength = PathMax }), true,
+        new("run_command", "在你的账户下运行命令（仅全权限模式；经静态分类器分流，输出一律标污）。",
+            new ArgSchema(
+                new ArgSpec("command", ArgType.String) { MinLength = 1, MaxLength = 8000 },
+                new ArgSpec("working_dir", ArgType.String, false) { MaxLength = PathMax },
+                new ArgSpec("shell", ArgType.String, false) { Enum = ["powershell", "cmd", "bash"] },
+                new ArgSpec("timeout_seconds", ArgType.Integer, false) { Min = 1, Max = 300 },
+                Reason), true,
             (e, a, c) => e.ToolRunCommand()),
     ];
 
