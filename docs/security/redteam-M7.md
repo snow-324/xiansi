@@ -84,3 +84,33 @@ M7 的整体安全主干与服务化设计非常扎实：
   1. **`RT-M7-10`（Medium）**：`uninstall-service.ps1:181-185` 增加父子目录包含判断（`$normData.StartsWith("$normProgram\", StringComparison.OrdinalIgnoreCase)`）。
   2. **`RT-M7-11`（Medium）**：`install-service.ps1:172-176, 187, 236` 为 `$ProgramDir` 补齐 `Test-IsReparsePoint` 防抢注检查；`$binPathCmd` 显式传入 `--config "$DataDir\config\guard.json"` 并建 `config/` 目录。
   3. **`RT-M7-12`（Low）**：随 M7-5 将 `Xiansi.Agent`、`Xiansi.Confirm` 纳入 `scripts/build.ps1` BinScan，并为 `Xiansi.Core` 挂载 `ProcessHardening`。
+
+---
+
+## 四、M7 修复轮验证状态（2026-12-04 · `review/m7-fix`）
+
+> 修复分支：`review/m7-fix`（基于 `master` `0b61351` 并合入 `origin/review/m7-redteam` `d02e2ab`）
+> 验证原则：零删改/零放宽 115 条 M7 红队用例及全部既有测试断言，全部通过产品代码修复转绿。
+
+| 编号 | 严重度 | 修复状态 | 修复落点 | 回归验证结果 |
+|---|---|---|---|---|
+| RT-M7-05 | **High (P0)** | **已修复** | `src/Xiansi.Guard/Engine/Witness.cs`、`Approvals.cs`、`ElevatedAndProxyApprovals.cs` | `RT_M7_05_*` PASS；`EnsureBaselineIntactBeforeConfigWrite` 补齐 `proxy_config_hash` 与缺失回退总 `config_hash` 核验；`ApReviewerSet` 改单事务并复用已核验 `guardHash` |
+| RT-M7-06 | **High (P0)** | **已修复** | `src/Xiansi.Guard/Engine/Approvals.cs`、`Witness.cs` | `RT_M7_06a/b/c_*` PASS；`rules.create`、`rules.disable`、`settings.set_pre_quarantine`、`mode.set` 统一前置核验 `IntegrityLocked` 及 4 份配置文件哈希 |
+| RT-M7-07 | **High (P0)** | **已修复** | `src/Xiansi.Guard/Platform/WitnessPlatform.cs`、`Engine/Witness.cs` | `RT_M7_07_*` PASS；`WindowsEventLogWitness.ReadRecent` 保留空事件占位；`VerifyEventLogWitnessAtStartup` 在 `expectExistingWitness=true` 且未找到有效锚点时持续扩窗至 4000 |
+| RT-M7-09 | **High (P0)** | **已修复** | `src/Xiansi.Guard/Platform/ElevatedConfirmation.cs`、`WitnessPlatform.cs`、`Engine/Witness.cs`、`Approvals.cs`、`ElevatedAndProxyApprovals.cs`、`GuardTools.cs` | `RT_M7_09_*` PASS；全部 8 个高敏动作计算确定性参数 SHA-256（剔除 `action_id`）绑定至 `ElevatedActionRecord`，消费时强制比对一致 |
+| RT-M7-01 | **High (P1)** | **已修复** | `src/Xiansi.Guard/Policy/Commands/PowerShellCommandEvaluator.cs` | `RT_M7_01a~f_*`（14/14）PASS；决策 57 零误杀 |
+| RT-M7-02 | **High (P1)** | **已修复** | `src/Xiansi.Guard/Policy/Commands/CmdCommandParser.cs` | `RT_M7_02a~d_*`（8/8）PASS；决策 57 零误杀 |
+| RT-M7-03 | **High (P1)** | **已修复** | `src/Xiansi.Guard/Policy/Commands/BashCommandParser.cs`、`ShellCommandEvaluator.cs` | `RT_M7_03a~f_*`（10/10）PASS；决策 57 零误杀 |
+| RT-M7-04 | **High (P1)** | **已修复** | `src/Xiansi.Guard/Policy/Commands/ShellCommandEvaluator.cs` | `RT_M7_04_*`（3/3）PASS；动态 `%`/`$` 覆写目标强制 `Overwrite = null` |
+| RT-M7-08 | **Medium** | **已修复** | `src/Xiansi.Guard/Engine/CommandExecution.cs`、`Policy/Commands/CommandClassifier.cs` | `RT_M7_08_*` PASS；`>1 MB` 脚本在出卡时流式计算 SHA-256，执行前 `FileShare.Read` 持锁复核（同时保持既有 `LocalFileFactsProviderTests` 零修改通过） |
+| RT-M7-10 | **Medium** | **已修复** | `scripts/install/uninstall-service.ps1` | `RT_M7_10_*` PASS；增加 `$normData.StartsWith($normProgram + '\', OrdinalIgnoreCase)` 防父目录误删 |
+| RT-M7-11 | **Medium** | **已修复** | `scripts/install/install-service.ps1` | `RT_M7_11_*` PASS；`$ProgramDir` 补 `Test-IsReparsePoint` 防抢注，`$binPathCmd` 显式传 `--config` 并建 `config/` 子目录 |
+| RT-M7-12 | **Low** | **已闭合（M7-5）** | `scripts/build.ps1`、`src/Xiansi.Core/Program.cs` | `RT_M7_12_*` PASS；全 6 组件 BinScan 已覆盖，84 个二进制 0 未放行命中 |
+| RT-M7-13 | **Medium** | **已修复** | `src/Xiansi.Agent/AgentCommandRunner.cs` | `TryAssignProcess` 失败改为 fail-closed 立即强杀子进程树并返回 `job_assign_failed` |
+| RT-M7-14 | **Medium** | **已修复** | `src/Xiansi.Guard/Engine/Approvals.cs`、`Escalation.cs`、`CommandExecution.cs` | `cards.confirm` 针对 `escalation:run_command` 仅在 `_gate` 锁内完成状态流转与落库，命令执行移出 `lock (_gate)` |
+
+- **复验汇总**：
+  - `scripts/build.ps1`：全 20 工程 **0 警告 0 错误**，全 6 组件 `Xiansi.BinScan` 扫描 84 个二进制 **0 未放行命中**（2 条既有第三方 `H.NotifyIcon.dll` 放行）。
+  - `Xiansi.Guard.RedTeam.Tests`：**163/163 PASS（0 Failed, 0 Skipped）**，含 M7 新增 115 条红队用例与决策 57 低误报回归 **22/22 零误杀**。
+  - `Xiansi.Guard.Tests`：**860 项中 854 PASS / 0 Failed / 6 Skipped**（既有真实回收站与非开发者模式符号链接条件跳过）；`Xiansi.Guard.Policy` 保持行覆盖 **100.0% (18140/18140)**、分支覆盖 **100.0% (10356/10356)**。
+
