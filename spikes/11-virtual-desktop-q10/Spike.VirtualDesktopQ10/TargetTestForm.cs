@@ -67,10 +67,10 @@ internal sealed class TargetTestForm : Form
         };
         _actionButton.Click += OnActionButtonClicked;
 
+        // 不设置 AccessibleName，以便 UIA Current.Name 直接暴露动态 Label.Text 供回读核验
         _statusLabel = new Label
         {
             Name = "StatusLabel",
-            AccessibleName = "XiansiStatusLabel",
             Text = "STATUS:READY",
             Location = new Point(20, 104),
             Size = new Size(592, 34),

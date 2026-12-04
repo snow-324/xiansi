@@ -42,7 +42,13 @@ internal static class V5MxcSessionProbe
                 UacDetectedDuringV5: false);
         }
 
-        if (!string.IsNullOrEmpty(v0.ProbeSessionError))
+        // SDK 1.1.0 的 request-aware Probe(req) 仅支持 ProcessContainer；
+        // 当 Probe(null) 已报告 IsolationSessionAvailable=true 且错误仅为 UnsupportedContainment 时，
+        // 仍直接执行最小 RunAsync 实测以获取真实运行期反馈（全程普通权限、零提权、200ms UAC 监控）。
+        var isRequestAwareProbeLimitation = !string.IsNullOrEmpty(v0.ProbeSessionError)
+            && v0.ProbeSessionError.Contains("UnsupportedContainment", StringComparison.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrEmpty(v0.ProbeSessionError) && !isRequestAwareProbeLimitation)
         {
             return new V5Report(
                 Status: "OBSERVED_UNAVAILABLE",
