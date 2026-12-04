@@ -54,10 +54,15 @@ public sealed unsafe class ShellRecycleBin : IRecycleBin
         }
     }
 
-    public RecycleReceipt? RecycleVerified(string path, string? expectedFileId = null)
+    public RecycleReceipt? RecycleVerified(string path, string? expectedFileId = null) =>
+        RecycleVerifiedCancellable(path, expectedFileId, CancellationToken.None);
+
+    public RecycleReceipt? RecycleVerifiedCancellable(string path, string? expectedFileId, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         EnsureRecyclable(path);
-        return InvokeHelper(path, expectedFileId, skipPrecheck: false);
+        cancellationToken.ThrowIfCancellationRequested();
+        return InvokeHelperCancellable(path, expectedFileId, skipPrecheck: false, cancellationToken);
     }
 
     /// <summary>只诊断、不回收的 COM 自检（验证子进程 STA、IFileOperation、ComWrappers/QI、Advise/Unadvise 与 vtable 回调）。</summary>
@@ -75,15 +80,19 @@ public sealed unsafe class ShellRecycleBin : IRecycleBin
     }
 
     /// <summary>仅用于经用户同意后的真实回收站集成测试（报告 4.4 节第 2～4 步观察 Shell 实际行为）。</summary>
-    internal RecycleReceipt? InvokeHelper(string path, string? expectedFileId, bool skipPrecheck)
+    internal RecycleReceipt? InvokeHelper(string path, string? expectedFileId, bool skipPrecheck) =>
+        InvokeHelperCancellable(path, expectedFileId, skipPrecheck, CancellationToken.None);
+
+    internal RecycleReceipt? InvokeHelperCancellable(string path, string? expectedFileId, bool skipPrecheck, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var req = JsonSerializer.Serialize(new
         {
             path,
             expected_file_id = expectedFileId,
             skip_precheck = skipPrecheck,
         });
-        var (exitCode, stdout, stderr) = RunHelperRaw(req);
+        var (exitCode, stdout, stderr) = RunHelperRaw(req, cancellationToken);
         var line = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault(l => l.StartsWith('{'));
         if (line == null)
         {
@@ -118,8 +127,9 @@ public sealed unsafe class ShellRecycleBin : IRecycleBin
         };
     }
 
-    private (int ExitCode, string Stdout, string Stderr) RunHelperRaw(string requestLine)
+    private (int ExitCode, string Stdout, string Stderr) RunHelperRaw(string requestLine, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var exe = ResolveHelperExe();
         var psi = new ProcessStartInfo(exe)
         {
@@ -136,6 +146,8 @@ public sealed unsafe class ShellRecycleBin : IRecycleBin
 
         using var job = CreateKillOnCloseJob();
         using var proc = Process.Start(psi) ?? throw new GuardIoException(IoCodes.RecycleUnavailable, 0, "failed to launch recycle helper");
+        Task<string>? stdoutTask = null;
+        Task<string>? stderrTask = null;
         try
         {
             if (job != null)
@@ -143,13 +155,20 @@ public sealed unsafe class ShellRecycleBin : IRecycleBin
                 _ = PInvoke.AssignProcessToJobObject(job, proc.SafeHandle);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             proc.StandardInput.WriteLine(requestLine);
             proc.StandardInput.Flush();
             proc.StandardInput.Close();
 
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
-            var stderrTask = proc.StandardError.ReadToEndAsync();
-            if (!proc.WaitForExit((int)_timeout.TotalMilliseconds))
+            stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            stderrTask = proc.StandardError.ReadToEndAsync();
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            linkedCts.CancelAfter(_timeout);
+            try
+            {
+                proc.WaitForExitAsync(linkedCts.Token).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
             {
                 try
                 {
@@ -157,6 +176,11 @@ public sealed unsafe class ShellRecycleBin : IRecycleBin
                 }
                 catch (InvalidOperationException)
                 {
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException("recycle helper cancelled", cancellationToken);
                 }
 
                 throw new GuardIoException(IoCodes.RecycleUnavailable, 0, "recycle helper timed out");
@@ -175,6 +199,16 @@ public sealed unsafe class ShellRecycleBin : IRecycleBin
                 catch (InvalidOperationException)
                 {
                 }
+            }
+
+            if (stdoutTask != null)
+            {
+                _ = stdoutTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            }
+
+            if (stderrTask != null)
+            {
+                _ = stderrTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
             }
         }
     }

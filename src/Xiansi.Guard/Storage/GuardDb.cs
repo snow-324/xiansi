@@ -157,6 +157,22 @@ public sealed class GuardDb : IDisposable
             Exec("ALTER TABLE snapshots ADD COLUMN zone TEXT NOT NULL DEFAULT 'Z3Free';");
         }
 
+        var ruleCols = Query("PRAGMA table_info(auto_rules)", r => r.GetString(1));
+        if (!ruleCols.Contains("updated_at"))
+        {
+            Exec("ALTER TABLE auto_rules ADD COLUMN updated_at TEXT;");
+        }
+
+        if (!ruleCols.Contains("hit_count"))
+        {
+            Exec("ALTER TABLE auto_rules ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 0;");
+        }
+
+        if (!ruleCols.Contains("last_hit_at"))
+        {
+            Exec("ALTER TABLE auto_rules ADD COLUMN last_hit_at TEXT;");
+        }
+
         if (GetMeta("schema_version") == null)
         {
             SetMeta("schema_version", SchemaVersion.ToString(CultureInfo.InvariantCulture));
