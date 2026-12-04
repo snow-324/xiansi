@@ -79,6 +79,16 @@ public sealed partial class GuardEngine
             return CallRunSandboxTwoPhase(def, args, ctx);
         }
 
+        if (def.Name is "browser_navigate" or "browser_extract")
+        {
+            return CallBrowserNavigateTwoPhase(def, args, ctx);
+        }
+
+        if (def.Name == "browser_screenshot")
+        {
+            return CallBrowserScreenshotTwoPhase(def, args, ctx);
+        }
+
         if (def.Name == "request_delete_file")
         {
             return CallRequestDeleteTwoPhase(def, args, ctx);

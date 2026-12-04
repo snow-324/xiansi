@@ -84,6 +84,35 @@ public static class GuardTools
                 new ArgSpec("network", ArgType.String, false) { Enum = ["proxy", "none"] },
                 new ArgSpec("timeout_seconds", ArgType.Integer, false) { Min = 1, Max = 300 }), true,
             (e, a, c) => e.ToolRunSandboxStub()),
+        new("browser_navigate", "通过双浏览器无头访问受控网页并提取正文（探索零登录态 / 平台严格白名单；全部流量走 Guard 代理，输出一律标污）。",
+            new ArgSchema(
+                new ArgSpec("profile", ArgType.String) { Enum = ["explore", "platform"] },
+                new ArgSpec("url", ArgType.String) { MinLength = 1, MaxLength = Policy.Browser.BrowserPolicy.MaxUrlLength },
+                new ArgSpec("session_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 },
+                new ArgSpec("timeout_seconds", ArgType.Integer, false) { Min = 1, Max = 120 },
+                new ArgSpec("max_chars", ArgType.Integer, false) { Min = 256, Max = 65_536 }), false,
+            (e, a, c) => e.ToolBrowserStub()),
+        new("browser_extract", "通过双浏览器提取受控网页结构化文本与标题（探索零登录态 / 平台严格白名单；输出一律标污）。",
+            new ArgSchema(
+                new ArgSpec("profile", ArgType.String) { Enum = ["explore", "platform"] },
+                new ArgSpec("url", ArgType.String) { MinLength = 1, MaxLength = Policy.Browser.BrowserPolicy.MaxUrlLength },
+                new ArgSpec("session_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 },
+                new ArgSpec("timeout_seconds", ArgType.Integer, false) { Min = 1, Max = 120 },
+                new ArgSpec("max_chars", ArgType.Integer, false) { Min = 256, Max = 65_536 }), false,
+            (e, a, c) => e.ToolBrowserStub()),
+        new("browser_screenshot", "通过双浏览器截取受控网页并落盘（受限帧策略约束，仅返回文件路径、尺寸与 SHA-256，不含 Base64；输出一律标污）。",
+            new ArgSchema(
+                new ArgSpec("profile", ArgType.String) { Enum = ["explore", "platform"] },
+                new ArgSpec("url", ArgType.String, false) { MinLength = 1, MaxLength = Policy.Browser.BrowserPolicy.MaxUrlLength },
+                new ArgSpec("session_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 },
+                new ArgSpec("width", ArgType.Integer, false) { Min = 320, Max = 1920 },
+                new ArgSpec("height", ArgType.Integer, false) { Min = 240, Max = 1080 },
+                new ArgSpec("timeout_seconds", ArgType.Integer, false) { Min = 1, Max = 120 }), true,
+            (e, a, c) => e.ToolBrowserStub()),
+        new("browser_close", "显式关闭指定或全部双浏览器会话，吊销对应代理令牌并清理探索模式临时目录。",
+            new ArgSchema(
+                new ArgSpec("session_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), true,
+            (e, a, c) => e.ToolBrowserClose(a)),
     ];
 
     public static ToolDef? Find(string name) => All.FirstOrDefault(t => t.Name == name);
