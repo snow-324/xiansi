@@ -623,6 +623,28 @@ public sealed partial class GuardEngine
             _svc.Fs.HashDirectoryManifest(rp.FullPath, _settings.DirManifestMax);
         }
 
+        if (!rp.IsDirectory && rp.Info.Size > _settings.SnapshotMaxBytes)
+        {
+            RunWithIntent(IntentKind.SnapshotDelete, new { source = rp.FullPath, target = "<oversize_skip>", file_id = rp.Info.FileId }, "zdelete_oversize", () =>
+            {
+                using var h = _svc.Fs.OpenVerified(rp.FullPath, rp.Info.FileId, HandleAccess.Delete);
+                _svc.Fs.MarkDelete(h);
+            }, "snapshot_skipped_oversize", new
+            {
+                op = "delete",
+                path = rp.FullPath,
+                size = rp.Info.Size,
+                limit = _settings.SnapshotMaxBytes,
+            });
+            return ToolOutcome.Ok(new JsonObject
+            {
+                ["status"] = "deleted_without_snapshot",
+                ["snapshot_skipped"] = true,
+                ["path"] = rp.FullPath,
+                ["zone"] = zone.Zone.ToString(),
+            });
+        }
+
         var target = NewSnapshotPath(rp.LeafName);
         RunWithIntent(IntentKind.SnapshotDelete, new { source = rp.FullPath, target, file_id = rp.Info.FileId }, "zdelete", () =>
         {

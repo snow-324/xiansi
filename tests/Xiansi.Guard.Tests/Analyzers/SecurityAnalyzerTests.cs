@@ -168,7 +168,7 @@ public sealed class SecurityAnalyzerTests
         Assert.Empty(Run("""class C { object M() => new System.IO.Pipes.NamedPipeServerStream("x"); object N() => new TcpClient(); }"""));
     }
 
-    /// <summary>运行时复核：Guard 程序集里没有任何被禁的 P/Invoke 导入，也没有引用 TcpListener / HttpListener。</summary>
+    /// <summary>运行时复核：Guard 程序集里没有任何被禁的 P/Invoke 导入，无 HttpListener，且 TCP 监听白名单仅限 GuardOutboundProxy。</summary>
     [Fact]
     public void Guard_assembly_imports_no_forbidden_natives_and_no_listeners()
     {
@@ -189,8 +189,26 @@ public sealed class SecurityAnalyzerTests
         Assert.NotEmpty(imports);
         Assert.DoesNotContain(imports, XiansiSecurityAnalyzer.ForbiddenNatives.Contains);
         var typeRefs = md.TypeReferences.Select(t => md.GetTypeReference(t)).Select(t => md.GetString(t.Namespace) + "." + md.GetString(t.Name)).ToImmutableHashSet();
-        Assert.DoesNotContain("System.Net.Sockets.TcpListener", typeRefs);
         Assert.DoesNotContain("System.Net.HttpListener", typeRefs);
-        Assert.DoesNotContain("System.Net.Sockets.Socket", typeRefs);
+
+        // M6-1（第 58 条）：唯一允许监听 TCP 的类型是 Xiansi.Guard.Proxy.GuardOutboundProxy（由 XS0002/XS0003 强制只绑 127.0.0.1）
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? globalConfig = null;
+        while (dir != null)
+        {
+            var candidate = Path.Combine(dir.FullName, "xiansi.globalconfig");
+            if (File.Exists(candidate))
+            {
+                globalConfig = File.ReadAllText(candidate);
+                break;
+            }
+
+            dir = dir.Parent;
+        }
+
+        Assert.NotNull(globalConfig);
+        var allowLine = globalConfig!.Split('\n').Select(l => l.Trim()).Single(l => l.StartsWith(XiansiSecurityAnalyzer.AllowlistKey, StringComparison.Ordinal));
+        var allowedTypes = allowLine.Split('=', 2)[1].Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Assert.Equal(["Xiansi.Guard.Proxy.GuardOutboundProxy"], allowedTypes);
     }
 }

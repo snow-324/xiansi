@@ -81,6 +81,7 @@ internal static class Program
             ElevatedConfirmation = new StoreBackedElevatedConfirmationVerifier(elevationStore),
             CommandClassifier = classifier,
             CommandExecutor = new LocalAgentCommandExecutor(),
+            SandboxRuntime = new Sandbox.MxcSandboxRuntime(),
         };
 
         using var engine = GuardEngine.Start(settings, services);
@@ -147,6 +148,7 @@ internal static class Program
                 : new WindowsEventLogWitness(o.GetValueOrDefault("event-log-source", WindowsEventLogWitness.ProductionSourceName)),
             CommandClassifier = classifier,
             CommandExecutor = new LocalAgentCommandExecutor(),
+            SandboxRuntime = new Sandbox.MxcSandboxRuntime(),
         };
         using var engine = GuardEngine.Start(settings, services);
         using var peers = new PeerRegistry();

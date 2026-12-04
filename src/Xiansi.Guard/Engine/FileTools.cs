@@ -281,6 +281,14 @@ public sealed partial class GuardEngine
             {
                 return ToolOutcome.Denied("snapshot_required", "file exceeds snapshot limit; refusing irreversible overwrite outside free zone");
             }
+
+            AuditNow("snapshot_skipped_oversize", "guard", new
+            {
+                op = "write",
+                path = rp.FullPath,
+                size = h.Facts.Size,
+                limit = _settings.SnapshotMaxBytes,
+            });
         }
         else
         {

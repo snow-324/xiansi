@@ -389,6 +389,7 @@
         "type": "Project",
         "dependencies": {
           "Microsoft.Data.Sqlite": "[10.0.15, )",
+          "Microsoft.Mxc.Sdk": "[1.1.0, )",
           "ModelContextProtocol.Core": "[2.4.0, )",
           "Xiansi.Agent": "[1.0.0, )",
           "Xiansi.Common": "[1.0.0, )",
@@ -423,6 +424,12 @@
           "Microsoft.Extensions.AI.Abstractions": "11.0.1",
           "OpenAI": "2.15.0"
         }
+      },
+      "Microsoft.Mxc.Sdk": {
+        "type": "CentralTransitive",
+        "requested": "[1.1.0, )",
+        "resolved": "1.1.0",
+        "contentHash": "LNzeMdT2ezIYhTLFlGndmS1vhGNg6AZOXWaJcBu3u/m7VuaSzLIcLLXVlO8CZK+hUAahijdl5ww52o60ZqAamQ=="
       },
       "ModelContextProtocol.Core": {
         "type": "CentralTransitive",

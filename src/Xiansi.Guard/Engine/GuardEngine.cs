@@ -29,6 +29,10 @@ public sealed record GuardSettings
     public int GuardMoveRuleMinDays { get; init; } = 7;
     /// <summary>单次删除申请（含带票据的二次审查）语义审查总预算，上限硬截断为 20 秒。</summary>
     public TimeSpan ReviewBudget { get; init; } = TimeSpan.FromSeconds(GuardEngine.MaxReviewBudgetSeconds);
+    /// <summary>自由区总大小提醒告警阈值（总方案第 9 节，默认 20 GB；仅告警不做复杂配额截断）。</summary>
+    public long FreeZoneWarnBytes { get; init; } = 20L * 1024 * 1024 * 1024;
+    /// <summary>可选：自由区沙箱每次运行的临时目录根路径（未设时默认位于 playground\.xiansi-sandbox-tmp）。</summary>
+    public string? SandboxTempRoot { get; init; }
 }
 
 public sealed class GuardServices
@@ -48,6 +52,10 @@ public sealed class GuardServices
     public ICommandExecutor? CommandExecutor { get; init; }
     public IUacBaselineProbe UacProbe { get; init; } = new WindowsUacBaselineProbe();
     public ICrossIdentityQuarantine CrossIdentityQuarantine { get; init; } = new Win32CrossIdentityQuarantine();
+    public Sandbox.ISandboxRuntime? SandboxRuntime { get; init; }
+    public Proxy.IDohResolver? DohResolver { get; init; }
+    public Proxy.IProxyUpstreamConnector? ProxyUpstreamConnector { get; init; }
+    public Action<string, int>? OnProxyUpstreamConnectAttempt { get; init; }
 }
 
 /// <summary>调用方信息（由通道层填写，大脑无法伪造）。</summary>
@@ -125,6 +133,7 @@ public sealed partial class GuardEngine : IDisposable
         _dbExistedBeforeStart = File.Exists(dbPath);
         _anchorExistedBeforeStart = File.Exists(anchorPath);
         InitWitnessComponents();
+        InitProxyAndSandboxComponents();
         _configHash = ComputeCompositeConfigHash(configHash);
         _db = new GuardDb(dbPath);
         _audit = new AuditLog(_db, Path.Combine(settings.DataDir, "audit"), svc.Clock);
@@ -388,6 +397,7 @@ public sealed partial class GuardEngine : IDisposable
             var next = (((cur >> 1) + 1) << 1) | 1L;
             if (Interlocked.CompareExchange(ref _stopState, next, cur) == cur && SignalActiveCommandsCancelled())
             {
+                RevokeActiveProxyAndSandboxes("emergency_stop");
                 return;
             }
         }
@@ -497,6 +507,7 @@ public sealed partial class GuardEngine : IDisposable
         }
 
         _disposed = true;
+        try { _outboundProxy?.Dispose(); } catch { }
         _db.Dispose();
     }
 }

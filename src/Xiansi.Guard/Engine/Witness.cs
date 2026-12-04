@@ -59,13 +59,17 @@ public sealed partial class GuardEngine
     internal string? ResolveOutboundProxyUrl() =>
         _explicitProxyStore.TryResolveProxyUrl() ?? _witnessConfigStore.TryResolve()?.ProxyUrl;
 
-    /// <summary>计算覆盖 guard.json、reviewer.json、witness.json 与可选 proxy.json 的综合配置哈希。</summary>
+    /// <summary>计算覆盖 guard.json、reviewer.json、witness.json、可选 proxy.json 与 net_proxy_rules.json 的综合配置哈希。</summary>
     private string AppendProxyToCompositeHash(string baseComposite)
     {
         var proxyHash = _explicitProxyStore.ComputeFileHash();
-        return proxyHash == null
+        var withProxy = proxyHash == null
             ? baseComposite
             : Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(baseComposite + "|proxy=" + proxyHash)));
+        var rulesHash = _proxyRulesStore?.ComputeFileHash();
+        return rulesHash == null
+            ? withProxy
+            : Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(withProxy + "|net_proxy_rules=" + rulesHash)));
     }
 
     internal string ComputeCompositeConfigHash(string guardConfigHash) => AppendProxyToCompositeHash(
@@ -79,7 +83,9 @@ public sealed partial class GuardEngine
         var reviewerHash = ComputeOptionalFileHash(ReviewerConfigFilePath());
         var witnessHash = _witnessConfigStore.ComputeFileHash();
         var proxyHash = _explicitProxyStore.ComputeFileHash();
+        var netProxyRulesHash = _proxyRulesStore?.ComputeFileHash();
         _db.SetMeta("proxy_config_hash", proxyHash ?? "<missing>", tx);
+        _db.SetMeta("net_proxy_rules_config_hash", netProxyRulesHash ?? "<missing>", tx);
         var composite = AppendProxyToCompositeHash(WitnessPolicy.ComputeCompositeConfigHash(guardConfigHash, reviewerHash, witnessHash));
         _db.SetMeta("config_hash", composite, tx);
         _db.SetMeta("guard_config_hash", guardConfigHash.ToLowerInvariant(), tx);
@@ -249,6 +255,21 @@ public sealed partial class GuardEngine
                 anySubMetaMissing = true;
             }
             else if (!string.Equals(currentProxy, knownProxy, StringComparison.OrdinalIgnoreCase))
+            {
+                LockIntegrity("config_hash_mismatch");
+                return ToolOutcome.Denied(ModeMachine.Locked);
+            }
+        }
+
+        if (targetConfig != "net_proxy_rules")
+        {
+            var currentNetProxyRules = _proxyRulesStore?.ComputeFileHash() ?? "<missing>";
+            var knownNetProxyRules = _db.GetMeta("net_proxy_rules_config_hash");
+            if (knownNetProxyRules == null)
+            {
+                anySubMetaMissing = true;
+            }
+            else if (!string.Equals(currentNetProxyRules, knownNetProxyRules, StringComparison.OrdinalIgnoreCase))
             {
                 LockIntegrity("config_hash_mismatch");
                 return ToolOutcome.Denied(ModeMachine.Locked);

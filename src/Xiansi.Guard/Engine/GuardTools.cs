@@ -76,6 +76,14 @@ public static class GuardTools
                 new ArgSpec("timeout_seconds", ArgType.Integer, false) { Min = 1, Max = 300 },
                 Reason), true,
             (e, a, c) => e.ToolRunCommand()),
+        new("run_sandbox", "在自由区（playground）通过 MXC 容器安全执行代码（沙箱与全权限均可用；受控出站代理或断网，输出一律标污）。",
+            new ArgSchema(
+                new ArgSpec("command", ArgType.String) { MinLength = 1, MaxLength = 8000 },
+                new ArgSpec("working_dir", ArgType.String, false) { MaxLength = PathMax },
+                new ArgSpec("ui_profile", ArgType.String, false) { Enum = ["strict", "compat"] },
+                new ArgSpec("network", ArgType.String, false) { Enum = ["proxy", "none"] },
+                new ArgSpec("timeout_seconds", ArgType.Integer, false) { Min = 1, Max = 300 }), true,
+            (e, a, c) => e.ToolRunSandboxStub()),
     ];
 
     public static ToolDef? Find(string name) => All.FirstOrDefault(t => t.Name == name);

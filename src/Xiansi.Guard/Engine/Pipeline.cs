@@ -74,6 +74,11 @@ public sealed partial class GuardEngine
             return CallRunCommandTwoPhase(def, args, ctx);
         }
 
+        if (def.Name == "run_sandbox")
+        {
+            return CallRunSandboxTwoPhase(def, args, ctx);
+        }
+
         if (def.Name == "request_delete_file")
         {
             return CallRequestDeleteTwoPhase(def, args, ctx);
@@ -184,8 +189,8 @@ public sealed partial class GuardEngine
 
             _calls.Add(now);
 
-            // 7. 游戏检查（M1 留接口）
-            if (_svc.Game.IsUserGaming())
+            // 7. 游戏检查（打游戏时让路，并立即吊销活跃出站代理与沙箱）
+            if (EnforceGameYieldIfActive())
             {
                 return ToolOutcome.Denied("user_gaming");
             }
