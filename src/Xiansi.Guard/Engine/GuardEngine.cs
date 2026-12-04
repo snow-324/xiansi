@@ -33,6 +33,14 @@ public sealed record GuardSettings
     public long FreeZoneWarnBytes { get; init; } = 20L * 1024 * 1024 * 1024;
     /// <summary>可选：自由区沙箱每次运行的临时目录根路径（未设时默认位于 playground\.xiansi-sandbox-tmp）。</summary>
     public string? SandboxTempRoot { get; init; }
+    /// <summary>双浏览器截图限帧与单周期配额（默认最小间隔 3 秒、单周期上限 20 张）。</summary>
+    public Policy.Browser.BrowserScreenshotLimits BrowserScreenshotLimits { get; init; } = Policy.Browser.BrowserScreenshotLimits.Default;
+    /// <summary>可选：探索浏览器临时配置目录根路径（退出自动删除，零登录态）。</summary>
+    public string? BrowserTempRoot { get; init; }
+    /// <summary>可选：双浏览器截图落盘受控输出目录。</summary>
+    public string? BrowserScreenshotDir { get; init; }
+    /// <summary>仅限测试：是否允许浏览器访问本机回环 http:// 地址（生产默认 false）。</summary>
+    public bool AllowLoopbackHttpForBrowserTest { get; init; }
 }
 
 public sealed class GuardServices
@@ -56,6 +64,7 @@ public sealed class GuardServices
     public Proxy.IDohResolver? DohResolver { get; init; }
     public Proxy.IProxyUpstreamConnector? ProxyUpstreamConnector { get; init; }
     public Action<string, int>? OnProxyUpstreamConnectAttempt { get; init; }
+    public Browser.IBrowserDriver? BrowserDriver { get; init; } = new Browser.ChromiumHeadlessDriver();
 }
 
 /// <summary>调用方信息（由通道层填写，大脑无法伪造）。</summary>
@@ -507,6 +516,7 @@ public sealed partial class GuardEngine : IDisposable
         }
 
         _disposed = true;
+        try { KillAllActiveBrowsers("guard_dispose"); } catch { }
         try { _outboundProxy?.Dispose(); } catch { }
         _db.Dispose();
     }

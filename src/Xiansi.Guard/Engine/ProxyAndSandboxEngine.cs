@@ -95,6 +95,7 @@ public sealed partial class GuardEngine
             }
         }
 
+        KillAllActiveBrowsers(reason);
         return aborted;
     }
 
