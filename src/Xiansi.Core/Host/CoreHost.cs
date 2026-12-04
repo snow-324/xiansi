@@ -79,6 +79,7 @@ public sealed class CoreHost : IDisposable
     private readonly DreamEngine _dream;
     private readonly SkillStore _skills;
     private readonly DeliverableStore _deliverables;
+    private readonly GameListStore _gameList;
     private readonly BrainDecider _brain;
     private readonly CoreRuntime _runtime;
     private readonly CoreRequestHandler _requests;
@@ -99,7 +100,8 @@ public sealed class CoreHost : IDisposable
         var modes = new ModeStore(_db, _clock);
         var cycles = new CycleStore(_db, _clock);
         _guard = new GuardMcpClient(m => Log("security", m));
-        Func<GameVerdict> game = BuildGameProbe(o);
+        _gameList = new GameListStore(_db, _clock);
+        var (game, builtinGameCount) = BuildGameProbe(o, _gameList);
 
         // M3：模型路由、花费账本、分层记忆与自研轻量大脑（无配置文件时自动降级为规则引擎，绝不隐式读环境变量 Key）
         _costStore = new SqliteCostStore(_db.Connection, _db.SyncLock);
@@ -117,7 +119,6 @@ public sealed class CoreHost : IDisposable
             PlaygroundRoot = o.PlaygroundDir,
             DeliverablesRoot = defaultDeliverablesRoot,
         });
-        _requests = new CoreRequestHandler(cycles, _budget, _llm, _configStore, _skills, _deliverables);
         cycles.JournalChanged += PublishJournalAppended;
         _embedder = new OllamaEmbeddingProvider(timeout: TimeSpan.FromSeconds(2));
         var search = new MemorySearchEngine(_db, _embedder, _clock);
@@ -135,6 +136,28 @@ public sealed class CoreHost : IDisposable
             game,
             new CoreRuntimeOptions { GameRecheck = TimeSpan.FromMinutes(o.GameRecheckMinutes) },
             autonomousGate: _ => _budget.CheckAutonomousGate());
+        _requests = new CoreRequestHandler(
+            cycles,
+            _budget,
+            _llm,
+            _configStore,
+            _skills,
+            _deliverables,
+            _memory,
+            _coreMemory,
+            _gameList,
+            builtinGameCount,
+            () =>
+            {
+                if (!string.IsNullOrWhiteSpace(_runtime.Status.GameProcess))
+                {
+                    return _runtime.Status.GameProcess;
+                }
+
+                var v = game();
+                return v.IsGaming ? v.Process : null;
+            },
+            _clock);
         _budget.BudgetExceeded += alert => Log("budget_alert", $"paused autonomous waking: {string.Join(",", alert.BreachedThresholds)}");
         _budget.PolicyChanged += () => _runtime.NotifyBudgetPolicyChanged();
         _runtime.StatusChanged += PublishStatus;
@@ -167,20 +190,34 @@ public sealed class CoreHost : IDisposable
 
     public DeliverableStore Deliverables => _deliverables;
 
-    private static Func<GameVerdict> BuildGameProbe(CoreOptions o)
+    public GameListStore GameList => _gameList;
+
+    private static (Func<GameVerdict> Probe, Func<int> BuiltinCount) BuildGameProbe(CoreOptions o, GameListStore gameList)
     {
         if (o.GameFlagFile != null)
         {
-            return new FlagFileGameProbe(o.GameFlagFile).Check;
+            return (new FlagFileGameProbe(o.GameFlagFile).Check, () => 0);
         }
 
         if (o.GameProbe == "off")
         {
-            return () => GameVerdict.NotGaming;
+            return (() => GameVerdict.NotGaming, () => 0);
         }
 
-        var detector = new Lazy<GameDetector>(() => new GameDetector(new Win32GameSignals(), new GameDetectorOptions { GameDirs = GameLibraryDiscovery.Discover() }));
-        return () => detector.Value.Detect();
+        var detector = new Lazy<GameDetector>(() =>
+        {
+            var d = new GameDetector(new Win32GameSignals(), new GameDetectorOptions { GameDirs = GameLibraryDiscovery.Discover() });
+            d.UpdateCustomProcesses(gameList.Get().CustomProcesses);
+            return d;
+        });
+        gameList.Changed += custom =>
+        {
+            if (detector.IsValueCreated)
+            {
+                detector.Value.UpdateCustomProcesses(custom);
+            }
+        };
+        return (() => detector.Value.Detect(), () => detector.Value.BuiltinCount);
     }
 
     public async Task<int> RunAsync(Stream stdin, CancellationToken ct)

@@ -41,6 +41,8 @@ public sealed class GameDetector
     private readonly HashSet<string> _extraNames;
     private readonly string[] _extraPaths;
     private readonly HashSet<string> _extraPathNames;
+    private readonly object _customLock = new();
+    private HashSet<string> _dynamicExtraNames = new(StringComparer.OrdinalIgnoreCase);
 
     public GameDetector(IGameSignals signals, GameDetectorOptions? options = null, Func<string, IEnumerable<string>>? enumerateExe = null)
     {
@@ -63,6 +65,34 @@ public sealed class GameDetector
 
     /// <summary>启动时索引到的游戏库 exe 名数量（供日志）。</summary>
     public int IndexedExeCount => _libraryExeNames.Count;
+
+    /// <summary>内置游戏规则数（Minecraft 内置名 + 自动发现的游戏库 exe 名数量）。</summary>
+    public int BuiltinCount => MinecraftNames.Length + _libraryExeNames.Count;
+
+    /// <summary>动态更新用户自定义游戏进程清单（如 <c>eldenring.exe</c>），线程安全，立即生效。</summary>
+    public void UpdateCustomProcesses(IEnumerable<string> customProcesses)
+    {
+        ArgumentNullException.ThrowIfNull(customProcesses);
+        var next = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in customProcesses)
+        {
+            if (string.IsNullOrWhiteSpace(item))
+            {
+                continue;
+            }
+
+            var name = NameOnly(item.Trim());
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                next.Add(name);
+            }
+        }
+
+        lock (_customLock)
+        {
+            _dynamicExtraNames = next;
+        }
+    }
 
     public GameVerdict Detect()
     {
@@ -99,6 +129,12 @@ public sealed class GameDetector
 
     private GameVerdict? MatchList()
     {
+        HashSet<string> dynamicExtra;
+        lock (_customLock)
+        {
+            dynamicExtra = _dynamicExtraNames;
+        }
+
         foreach (var p in _signals.EnumerateProcesses())
         {
             var n = p.Name;
@@ -117,15 +153,21 @@ public sealed class GameDetector
                 return new GameVerdict(true, GameSignal.GameList, n, "Minecraft (Java), window title");
             }
 
+            var isDynamicExtra = dynamicExtra.Contains(n);
             var maybeLibrary = _libraryExeNames.Contains(n);
             var maybeExtra = _extraNames.Contains(n) || _extraPathNames.Contains(n);
-            if (!maybeLibrary && !maybeExtra)
+            if (!maybeLibrary && !maybeExtra && !isDynamicExtra)
             {
                 continue;
             }
 
-            // 名字命中才取完整路径：防同名误报
+            // 名字命中才取完整路径：防同名误报；用户自定义进程清单即使因反作弊无法取完整路径也按进程名让路
             var path = _signals.GetProcessImagePath(p.Pid);
+            if (isDynamicExtra)
+            {
+                return new GameVerdict(true, GameSignal.GameList, path ?? (n + ".exe"), "user-configured custom game");
+            }
+
             if (path == null)
             {
                 continue;
