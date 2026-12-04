@@ -96,6 +96,7 @@ public sealed partial class GuardEngine
         }
 
         KillAllActiveBrowsers(reason);
+        StopAllVirtualDesktops(reason);
         return aborted;
     }
 
