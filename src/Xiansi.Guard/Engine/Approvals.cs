@@ -93,6 +93,14 @@ public sealed partial class GuardEngine
                 new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
             (e, a) => e.ApProxySet(a)),
         new("confirm.get_action", new ArgSchema(Id("action_id")), (e, a) => e.ApConfirmGetAction(a)),
+        new("net_proxy.status", new ArgSchema(), (e, a) => e.ApNetProxyStatus()),
+        new("net_proxy.rules.get", new ArgSchema(), (e, a) => e.ApNetProxyRulesGet()),
+        new("net_proxy.rules.set", new ArgSchema(
+                new ArgSpec("platform_allowlist", ArgType.StringArray, false) { MaxItems = Policy.Proxy.ProxyPolicy.MaxDomainRulesPerList, MaxLength = 256 },
+                new ArgSpec("sandbox_blocklist", ArgType.StringArray, false) { MaxItems = Policy.Proxy.ProxyPolicy.MaxDomainRulesPerList, MaxLength = 256 },
+                new ArgSpec("allowed_ports", ArgType.StringArray, false) { MaxItems = Policy.Proxy.ProxyPolicy.MaxAllowedPorts, MaxLength = 8 },
+                new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
+            (e, a) => e.ApNetProxyRulesSet(a)),
     ];
 
     /// <summary>审批管道的唯一入口。调用方身份（Shell）由通道层核验。</summary>
@@ -625,7 +633,14 @@ public sealed partial class GuardEngine
         }
 
         MaybeEmitFullAccessHourlyCheckpoint();
-        return ToolOutcome.Ok(new JsonObject { ["reminded"] = reminded, ["snapshots_purged"] = purged });
+        var (freeZoneBytes, freeZoneWarned) = CheckFreeZoneSizeAlert();
+        return ToolOutcome.Ok(new JsonObject
+        {
+            ["reminded"] = reminded,
+            ["snapshots_purged"] = purged,
+            ["free_zone_bytes"] = freeZoneBytes,
+            ["free_zone_size_warning"] = freeZoneWarned,
+        });
     }
 
     /// <summary>

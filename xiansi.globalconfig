@@ -1,5 +1,5 @@
 is_global = true
 
 # 闲思分析器配置。
-# TCP 监听白名单：只有 M6 的出站代理可以监听（且只能绑 127.0.0.1）。分号分隔的完整类型名。M1 为空。
-xiansi.tcp_listen_allowlist =
+# TCP 监听白名单：只有 M6 的出站代理可以监听（且只能绑 127.0.0.1）。分号分隔的完整类型名。
+xiansi.tcp_listen_allowlist = Xiansi.Guard.Proxy.GuardOutboundProxy

@@ -408,6 +408,7 @@
         "type": "Project",
         "dependencies": {
           "Microsoft.Data.Sqlite": "[10.0.15, )",
+          "Microsoft.Mxc.Sdk": "[1.1.0, )",
           "ModelContextProtocol.Core": "[2.4.0, )",
           "Xiansi.Agent": "[1.0.0, )",
           "Xiansi.Common": "[1.0.0, )",
