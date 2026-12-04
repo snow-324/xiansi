@@ -28,6 +28,8 @@ public sealed record ShellView(TrayState Tray, bool SafeMode, string? GameProces
     public string? NextWakeReason { get; init; }
 
     public bool CoreConnected { get; init; }
+
+    public string? GuardServiceAlert { get; init; }
 }
 
 public sealed record EmergencyResult(bool GuardOk, string GuardDetail, bool CoreNotified);
@@ -231,6 +233,11 @@ public sealed class ShellHost
                     JournalAppended?.Invoke(cycleId);
                 }
 
+                break;
+            case Wire.Status when msg.ContainsKey("guard_service_alert"):
+                var svcAlert = msg["guard_service_alert"]?.GetValue<string>();
+                Update(v => v with { GuardServiceAlert = svcAlert });
+                _log("guard_service_alert=" + (svcAlert ?? "cleared"));
                 break;
             case Wire.Status when msg["safe_mode"] is { } sm:
                 var safe = sm.GetValue<bool>();

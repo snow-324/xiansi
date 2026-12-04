@@ -17,7 +17,7 @@ import {
   type SpendStatus,
   type SpendThresholdName,
 } from './contract';
-import { buildScenario, emptyReviewer, type MockData, type ScenarioName } from './scenarios';
+import { buildScenario, emptyReviewer, emptyWitness, type MockData, type ScenarioName } from './scenarios';
 
 /**
  * 模拟桥接层：只在 `npm run dev` 和测试里用，产物里不会打包进去（见 `main.tsx`）。
@@ -290,6 +290,26 @@ export class MockBridge implements Bridge {
       case 'mode.set': {
         this.guardReady();
         this.tick();
+          o.permission.mode = 'Sandbox';
+          o.permission.expires_at = null;
+          o.full_access_witness_gap = false;
+        } else if (p.mode === 'full_access') {
+          if (o.permission.integrity_locked) this.fail('integrity_locked');
+          if (o.permission.emergency_stopped) this.fail('emergency_stopped');
+          const h = p.hours;
+          if (h !== undefined && (typeof h !== 'number' || !Number.isInteger(h) || h < FULL_ACCESS_HOURS_MIN || h > FULL_ACCESS_HOURS_MAX))
+            this.fail('invalid_args', 'hours 必须是 1–168 的整数');
+          o.permission.mode = 'FullAccess';
+          o.permission.expires_at = typeof h === 'number' ? new Date(this.now().getTime() + h * 3_600_000).toISOString() : null;
+          const witnessGap = !this.data.witness.configured;
+          o.full_access_witness_gap = witnessGap;
+          this.emit('overview.changed', this.overview());
+          return witnessGap ? { ...o.permission, warnings: ['remote_witness_not_configured'] } : o.permission;
+        } else this.fail('invalid_args');
+        this.emit('overview.changed', this.overview());
+        return o.permission;
+      }
+      case '__unused_mode_set_tail' as MethodName: {
         if (p.mode === 'sandbox') {
           o.permission.mode = 'Sandbox';
           o.permission.expires_at = null;
@@ -467,7 +487,30 @@ export class MockBridge implements Bridge {
       }
       case 'integrity.verify':
         this.guardReady();
-        return { audit: 'ok', config: o.permission.integrity_locked ? 'config_hash_mismatch' : 'ok' };
+        return {
+          ok: true,
+          audit: 'ok',
+          intents: o.permission.lock_reason === 'intent_chain_mismatch' ? 'intent_chain_mismatch' : 'ok',
+          config: o.permission.integrity_locked ? (o.permission.lock_reason ?? 'config_hash_mismatch') : 'ok',
+          integrity_locked: o.permission.integrity_locked,
+          lock_reason: o.permission.lock_reason,
+          config_hash: '7f8e9d0c1b2a3f4e5d6c7b8a9f0e1d2c3b4a5f6e7d8c9b0a1f2e3d4c5b6a7f8e',
+          config_summary: {
+            zones: {
+              forbidden: ['C:\\Users\\主人\\.ssh', 'C:\\Users\\主人\\Documents\\报税'],
+              self_paths: ['C:\\Program Files\\Xiansi', 'D:\\XiansiGuard'],
+              read_only: ['D:\\资料'],
+              managed: ['C:\\Users\\主人\\Documents'],
+              free: ['D:\\Xiansi\\Playground'],
+              user_profile: 'C:\\Users\\主人',
+            },
+            auto_rules_count: 0,
+            reviewer_configured: o.reviewer_configured,
+            witness_configured: this.data.witness.configured,
+            witness_mode: this.data.witness.configured ? `${(this.data.witness.method ?? 'POST').toLowerCase()}_${this.data.witness.body ?? 'json'}` : 'not_configured',
+            mode: o.permission.mode,
+          },
+        };
       case 'integrity.accept': {
         this.guardReady();
         if (!o.permission.integrity_locked) this.fail('not_locked');
@@ -585,6 +628,85 @@ export class MockBridge implements Bridge {
         if (Object.keys(p).length > 0) this.fail('invalid_args', 'reviewer.get takes no arguments');
         return this.data.reviewer;
       case 'reviewer.set': {
+        this.guardReady();
+        const next = this.reviewerSet(p);
+        this.data.reviewer = next;
+        o.reviewer_configured = next.configured;
+        this.emit('overview.changed', this.overview());
+        return next;
+      }
+      case 'witness.get':
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_args', 'witness.get takes no arguments');
+        return this.data.witness;
+      case 'witness.set': {
+        this.guardReady();
+        const mode = (p.mode ?? 'set') as string;
+        if (mode === 'off') {
+          const extraKeys = Object.keys(p).filter((k) => k !== 'mode' && k !== 'action_id');
+          if (extraKeys.length > 0) this.fail('invalid_args', `unknown field: ${extraKeys[0]}`);
+          this.data.witness = emptyWitness();
+        } else if (mode === 'set') {
+          const urlRaw = p.url;
+          if (typeof urlRaw !== 'string' || !mockBackendUrlOk(urlRaw, false)) this.fail('invalid_args', 'invalid witness url');
+          const host = new URL(urlRaw).host;
+          const method = p.method === 'GET' ? 'GET' : 'POST';
+          const body = p.body === 'text' ? 'text' : 'json';
+          const proxyUrl = typeof p.proxy_url === 'string' && p.proxy_url.trim() ? p.proxy_url.trim() : null;
+          if (proxyUrl && !mockBackendUrlOk(proxyUrl, false)) this.fail('invalid_args', 'invalid proxy_url');
+          this.data.witness = {
+            configured: true,
+            method,
+            body,
+            host,
+            use_proxy: !!proxyUrl,
+            proxy_url: proxyUrl ? new URL(proxyUrl).origin : null,
+            last_ok_at: this.now().toISOString(),
+            last_error: null,
+            pending_count: 0,
+          };
+        } else {
+          this.fail('invalid_args', 'mode must be set or off');
+        }
+        if (o.witness) {
+          o.witness.remote = this.data.witness.configured ? 'ok' : 'not_configured';
+          o.witness.remote_last_ok_at = this.data.witness.last_ok_at;
+          o.witness.pending_count = this.data.witness.pending_count;
+        }
+        o.full_access_witness_gap = o.permission.mode === 'FullAccess' && !this.data.witness.configured;
+        this.emit('overview.changed', this.overview());
+        return this.data.witness;
+      }
+      case 'witness.test':
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_args', 'witness.test takes no arguments');
+        if (!this.data.witness.configured) return { ok: true, sent: false, status_code: null, error: 'not_configured' };
+        this.data.witness.last_ok_at = this.now().toISOString();
+        this.data.witness.last_error = null;
+        return { ok: true, sent: true, status_code: 200, error: null };
+      case 'proxy.get':
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_args', 'proxy.get takes no arguments');
+        return this.data.proxy;
+      case 'proxy.set': {
+        this.guardReady();
+        const mode = (p.mode ?? 'set') as string;
+        if (mode === 'off') {
+          const extraKeys = Object.keys(p).filter((k) => k !== 'mode' && k !== 'action_id');
+          if (extraKeys.length > 0) this.fail('invalid_args', `unknown field: ${extraKeys[0]}`);
+          this.data.proxy = { configured: false, proxy_url: null };
+        } else if (mode === 'set') {
+          const raw = p.proxy_url;
+          if (typeof raw !== 'string' || !mockBackendUrlOk(raw, false)) this.fail('invalid_args', 'invalid proxy_url');
+          this.data.proxy = { configured: true, proxy_url: new URL(raw).origin };
+        } else {
+          this.fail('invalid_args', 'mode must be set or off');
+        }
+        o.outbound_proxy = { ...this.data.proxy };
+        this.emit('overview.changed', this.overview());
+        return this.data.proxy;
+      }
+      case '__unused_reviewer_set_tail' as MethodName: {
         this.guardReady();
         const next = this.reviewerSet(p);
         this.data.reviewer = next;

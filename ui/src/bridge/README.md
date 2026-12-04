@@ -73,6 +73,11 @@
 | `settings.set_pre_quarantine` | `settings.set_pre_quarantine` | |
 | `reviewer.get` | `reviewer.get` | M4 收尾新增。不带参数（Guard 对任何字段都回 `invalid_args`）。结果见下面 3.5，**没有 Key** |
 | `reviewer.set` | `reviewer.set` | M4 收尾新增。`{mode:"off"}` 关闭（删除整套配置）；否则是一套完整的接口配置加 `key_action` 四选一。Shell 严格校验后原样转发，结果同 `reviewer.get`。失败时 Guard 原配置字节级不变，错误码 `invalid_args`、`key_protect_failed`、`reviewer_not_configurable`、`audit_unavailable`、`internal_error` 原样放进 `error.code` |
+| `witness.get` | `witness.get` | M7-5 新增。不带参数；只返回主机名与状态，绝不回显完整推送 URL/密钥 |
+| `witness.set` | `witness.set` | M7-5 新增。`{mode:"off"}` 关闭或 `{mode:"set", url, method?, body?, proxy_url?}`；严格校验 URL（`https` 或 `127.0.0.1`/`[::1]`/`localhost` 的 `http`，拒 userinfo/`#`）；可能触发提权确认 |
+| `witness.test` | `witness.test` | M7-5 新增。不带参数；发送一次机外见证测试推送，错误码绝不回显 URL |
+| `proxy.get` | `proxy.get` | M7-5 新增。不带参数；读取 Guard 服务账户显式出站代理 |
+| `proxy.set` | `proxy.set` | M7-5 新增。`{mode:"off"}` 或 `{mode:"set", proxy_url}`；严格校验代理 URL；可能触发提权确认 |
 
 审批管道里另有 `rules.create/list/disable`、`maintenance.run`、`status`：控制台 M4 没用到（规则管理在 M8 完整界面），Shell 的白名单**不要**放进这几个。
 

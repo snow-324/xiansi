@@ -5,6 +5,8 @@ import type {
   Decision,
   ModelSettings,
   Overview,
+  OutboundProxyConfig,
+  WitnessConfig,
   ReviewerConfig,
   SpendStatus,
 } from './contract';
@@ -25,6 +27,10 @@ export const SCENARIOS = {
   full_access_countdown: '全权限倒计时',
   spend_capped: '花费触顶',
   emergency_stopped: '紧急停止后',
+  forged_witness: '事件日志伪造告警',
+  uac_non_compliant: 'UAC 基线未达标',
+  run_command_card: '关键权限命令卡片',
+  guard_service_down: 'Guard 服务停止',
 } as const;
 
 export type ScenarioName = keyof typeof SCENARIOS;
@@ -41,6 +47,8 @@ export interface MockData {
   models: ModelSettings;
   /** Guard 的审查模型配置（`reviewer.get` 的结果）。和大脑的三档模型分开存；永远没有 Key。 */
   reviewer: ReviewerConfig;
+  witness: WitnessConfig;
+  proxy: OutboundProxyConfig;
 }
 
 const iso = (d: Date) => d.toISOString();
@@ -567,6 +575,20 @@ export function baseReviewer(): ReviewerConfig {
 }
 
 /** 未配置时 `reviewer.get` 的样子。 */
+export function emptyWitness(): WitnessConfig {
+  return {
+    configured: false,
+    method: null,
+    body: null,
+    host: null,
+    use_proxy: false,
+    proxy_url: null,
+    last_ok_at: null,
+    last_error: null,
+    pending_count: 0,
+  };
+}
+
 export function emptyReviewer(): ReviewerConfig {
   return {
     configured: false,
@@ -607,6 +629,27 @@ function baseOverview(now: Date): Overview {
     connections: { guard: true, core: true, security_alert: null },
     reviewer_configured: true,
     pre_quarantine: false,
+    audit_head: { seq: 128, short_hash: 'a4f9c2e108b73d56' },
+    witness: {
+      event_log: 'ok',
+      forged_detected: false,
+      remote: 'not_configured',
+      remote_last_ok_at: null,
+      pending_count: 0,
+    },
+    full_access_witness_gap: false,
+    uac_baseline: {
+      compliant: true,
+      enable_lua: 1,
+      consent_prompt_behavior_admin: 2,
+      prompt_on_secure_desktop: 1,
+      error: null,
+    },
+    outbound_proxy: {
+      configured: false,
+      proxy_url: null,
+    },
+    guard_service_alert: null,
   };
 }
 
@@ -618,6 +661,8 @@ export function buildScenario(name: ScenarioName, now: Date = new Date()): MockD
     cycles: baseCycles(now),
     models: baseModels(),
     reviewer: baseReviewer(),
+    witness: emptyWitness(),
+    proxy: { configured: false, proxy_url: null },
   };
   const o = data.overview;
   switch (name) {
@@ -685,6 +730,62 @@ export function buildScenario(name: ScenarioName, now: Date = new Date()): MockD
       o.spend.capped = ['daily'];
       o.spend.autonomous_paused = true;
       o.next_alarm = null;
+      break;
+    case 'forged_witness':
+      if (o.witness) o.witness.forged_detected = true;
+      o.alerts.push({ id: 14, at: iso(minutes(now, -2)), kind: 'integrity', message: '检测到未通过 MAC 验签的伪造 Windows 事件日志条目' });
+      break;
+    case 'uac_non_compliant':
+      o.uac_baseline = {
+        compliant: false,
+        enable_lua: 1,
+        consent_prompt_behavior_admin: 5,
+        prompt_on_secure_desktop: 0,
+        error: null,
+      };
+      break;
+    case 'run_command_card':
+      o.permission.mode = 'FullAccess';
+      o.permission.expires_at = iso(minutes(now, 90));
+      o.full_access_witness_gap = true;
+      data.cards.unshift({
+        card_id: 'E-CMD1',
+        kind: 'escalation',
+        state: 'Pending',
+        batch_id: 'B-CMD1',
+        original_path: 'D:\\Xiansi\\Playground',
+        current_path: 'D:\\Xiansi\\Playground',
+        location: 'InPlace',
+        is_dir: true,
+        reason: '构建前清理旧缓存目录。',
+        zone: 'Z3Free',
+        size: 0,
+        last_write_utc: iso(minutes(now, -10)),
+        created_at: iso(minutes(now, -1)),
+        origin: 'escalation:run_command',
+        ticket_id: null,
+        note: 'high_risk_command',
+        last_error: null,
+        reminder_due: false,
+        superseded_by: null,
+        display_warnings: [],
+        action: {
+          tool: 'run_command',
+          targets: [],
+          consequences: [],
+          shell: 'powershell',
+          command: 'Remove-Item -Recurse -Force D:\\Xiansi\\Playground\\temp_build',
+          working_dir: 'D:\\Xiansi\\Playground',
+          categories: ['permanent_delete'],
+          review_summary: 'Pipeline(1): Remove-Item -Recurse -Force',
+          reviewer_verdict: '命令包含递归强制删除参数，无法经回收站恢复，建议确认目标路径。',
+          rules_version: 'm7-1.0',
+        },
+      });
+      break;
+    case 'guard_service_down':
+      o.connections.guard = false;
+      o.guard_service_alert = 'Guard 服务（XiansiGuard）已停止，请以管理员身份检查服务状态。';
       break;
     case 'emergency_stopped':
       o.permission.emergency_stopped = true;

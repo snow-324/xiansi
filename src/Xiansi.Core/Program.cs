@@ -6,6 +6,7 @@ internal static class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        _ = Xiansi.Common.Processes.ProcessHardening.ApplyStartupBaseline(Xiansi.Common.Processes.ProcessHardeningProfile.BackgroundService);
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         var opts = CoreOptions.Parse(args);
         using var stop = new CancellationTokenSource();

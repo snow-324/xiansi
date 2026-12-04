@@ -70,6 +70,53 @@ export const ESCALATION_REASONS: Record<string, string> = {
   zone_root_denied: '目标是分区的根目录',
   snapshot_required: '文件超过快照上限，又不在自由区：Guard 要求先快照，按现在的设置执行会失败',
   beyond_zone: '超出分区权限',
+  high_risk_command: '命中高危命令分类，需你本人确认后执行',
+};
+
+export const LOCK_REASON_LABELS: Record<string, string> = {
+  baseline_unconfirmed: '首次启动或锚点缺失，尚未确认配置基线（TOFU 已作废）',
+  config_hash_mismatch: '配置文件哈希与已登记基线不一致（可能被绕过审批管道改动）',
+  intent_chain_mismatch: '意图日志与审计哈希链不一致（疑似伪造或篡改）',
+  witness_mismatch: '审计链与 Windows 事件日志见证不匹配（疑似回滚或重算整链）',
+  witness_flood_or_missing: '事件日志见证缺失或遭泛洪遮蔽，无法验证审计链完整性',
+  audit_chain_broken: '审计日志哈希链断裂',
+};
+
+export function lockReasonLabel(code: string | null | undefined): string {
+  if (!code) return '未知原因';
+  return LOCK_REASON_LABELS[code] ?? code;
+}
+
+export const COMMAND_CATEGORY_LABELS: Record<string, string> = {
+  permanent_delete: '永久删除 / 破坏性清理',
+  payment_or_account: '付款 / 账户敏感操作',
+  install_or_software: '安装 / 卸载软件',
+  autostart_or_system: '自启动 / 系统级配置变更',
+  credential_or_secret: '凭据 / 密钥访问或外传',
+  obfuscated_or_encoded: '混淆 / 编码执行（可疑）',
+  self_tamper: '触碰闲思自身文件或服务',
+  network_exfil: '可疑网络外传或远程脚本执行',
+};
+
+export function commandCategoryLabel(code: string): string {
+  return COMMAND_CATEGORY_LABELS[code] ?? code;
+}
+
+export const SHELL_LABELS: Record<string, string> = {
+  powershell: 'Windows PowerShell 5.1',
+  PowerShell: 'Windows PowerShell 5.1',
+  cmd: 'Cmd（命令提示符）',
+  Cmd: 'Cmd（命令提示符）',
+  bash: 'Git Bash',
+  Bash: 'Git Bash',
+};
+
+export function shellLabel(shell: string | undefined): string {
+  if (!shell) return '—';
+  return SHELL_LABELS[shell] ?? shell;
+}
+
+export const _M75_FORMAT_MARKER: Record<string, never> = {
 };
 
 /** 把 note（例如 `beyond_zone:zone_denied; semantic_review_flagged`）拆成代码列表。 */

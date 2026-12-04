@@ -32,6 +32,7 @@ import { formatTime, THRESHOLD_LABELS, TIER_LABELS, yuan } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
 import { checkBaseUrl } from '../validation/baseUrl';
 import { ReviewerSettings } from './ReviewerSettings';
+import { WitnessAndProxySettings } from './WitnessAndProxySettings';
 
 const useStyles = makeStyles({
   col: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalM },
@@ -51,6 +52,7 @@ export function SettingsPage({ overview }: { overview: Overview | null }) {
       <SpendSettings overview={overview} />
       <ModelSettingsSection />
       <ReviewerSettings />
+      <WitnessAndProxySettings />
       {overview && <GuardSettings preQuarantine={overview.pre_quarantine} />}
     </div>
   );

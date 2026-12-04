@@ -9,6 +9,9 @@ import {
   DialogTitle,
   Field,
   makeStyles,
+  MessageBar,
+  MessageBarBody,
+  MessageBarTitle,
   Radio,
   RadioGroup,
   SpinButton,
@@ -68,12 +71,21 @@ export const FILE_HISTORY_ADVICE = '建议先打开 Windows「文件历史记录
  * 权限模式切换：沙箱 ↔ 全权限。全权限可以「一直开着」，也可以「N 小时后自动回到沙箱」（显示倒计时）。
  * 切回沙箱一点就生效（总是安全的）；打开全权限先弹出代价说明，必须勾选「我已了解」。
  */
-export function PermissionModePanel({ permission, onChanged }: { permission: PermissionStatus; onChanged?: () => void }) {
+export function PermissionModePanel({
+  permission,
+  fullAccessWitnessGap,
+  onChanged,
+}: {
+  permission: PermissionStatus;
+  fullAccessWitnessGap?: boolean;
+  onChanged?: () => void;
+}) {
   const s = useStyles();
   const bridge = useBridge();
   const act = useAction();
   const now = useNow(1000);
   const [open, setOpen] = useState(false);
+  const [witnessGapFromSet, setWitnessGapFromSet] = useState(false);
   const full = permission.mode === 'FullAccess';
   const expiresAt = permission.expires_at ? new Date(permission.expires_at).getTime() : null;
   const remaining = expiresAt !== null ? expiresAt - now : null;
@@ -128,12 +140,28 @@ export function PermissionModePanel({ permission, onChanged }: { permission: Per
           </Text>
         )}
       </div>
-      {open && <FullAccessDialog onClose={() => setOpen(false)} onDone={() => onChanged?.()} />}
+      {full && (fullAccessWitnessGap || witnessGapFromSet) && (
+        <MessageBar intent="warning" data-testid="witness-gap-warning">
+          <MessageBarBody>
+            <MessageBarTitle>未配置机外 HTTPS 见证</MessageBarTitle>
+            全权限已开启，但尚未配置机外独立见证地址，建议在「设置」中补齐以增强防回滚取证能力。
+          </MessageBarBody>
+        </MessageBar>
+      )}
+      {open && (
+        <FullAccessDialog
+          onClose={() => setOpen(false)}
+          onDone={(warnings) => {
+            setWitnessGapFromSet(warnings.includes('remote_witness_not_configured'));
+            onChanged?.();
+          }}
+        />
+      )}
     </div>
   );
 }
 
-function FullAccessDialog({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+function FullAccessDialog({ onClose, onDone }: { onClose: () => void; onDone: (warnings: string[]) => void }) {
   const s = useStyles();
   const bridge = useBridge();
   const act = useAction();
@@ -147,7 +175,7 @@ function FullAccessDialog({ onClose, onDone }: { onClose: () => void; onDone: ()
       bridge.call('mode.set', duration === 'hours' ? { mode: 'full_access', hours } : { mode: 'full_access' }),
     );
     if (r) {
-      onDone();
+      onDone(r.warnings ?? []);
       onClose();
     }
   };
@@ -193,6 +221,9 @@ function FullAccessDialog({ onClose, onDone }: { onClose: () => void; onDone: ()
                   />
                 </Field>
               )}
+              <Text size={200} className={s.hint} data-testid="uac-confirm-hint">
+                提示：点击打开或延长全权限后，将弹出一次 Windows UAC 确认窗口，由你本人核对后生效。
+              </Text>
               <Checkbox checked={ack} onChange={(_, d) => setAck(d.checked === true)} label="我已了解上面的代价" />
               {act.error && (
                 <Text className={s.err} role="alert">

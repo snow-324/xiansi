@@ -1,6 +1,12 @@
 import { useState } from 'react';
 import {
   Button,
+  Dialog,
+  DialogActions,
+  DialogBody,
+  DialogContent,
+  DialogSurface,
+  DialogTitle,
   makeStyles,
   MessageBar,
   MessageBarActions,
@@ -12,11 +18,20 @@ import {
   Text,
   tokens,
 } from '@fluentui/react-components';
-import type { ActivityMode, Overview, SpendThresholdName } from '../bridge/contract';
+import type { ActivityMode, IntegrityVerifyResult, Overview, SpendThresholdName } from '../bridge/contract';
 import { useAction, useBridge } from '../bridge/react';
 import { KeyValues, Section } from '../components/Section';
 import { PermissionModePanel } from '../components/PermissionModePanel';
-import { ACTIVITY_HINTS, ACTIVITY_LABELS, BREAKER_LABELS, formatTime, LIFE_LABELS, THRESHOLD_LABELS, yuan } from '../format';
+import {
+  ACTIVITY_HINTS,
+  ACTIVITY_LABELS,
+  BREAKER_LABELS,
+  formatTime,
+  LIFE_LABELS,
+  lockReasonLabel,
+  THRESHOLD_LABELS,
+  yuan,
+} from '../format';
 import { UntrustedText } from '../text/UntrustedText';
 import type { PageName } from '../App';
 
@@ -33,6 +48,8 @@ const useStyles = makeStyles({
   meterHead: { display: 'flex', justifyContent: 'space-between', gap: tokens.spacingHorizontalS },
   list: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalXS },
   err: { color: tokens.colorPaletteRedForeground1 },
+  mono: { fontFamily: tokens.fontFamilyMonospace, overflowWrap: 'anywhere' },
+  zoneList: { margin: 0, paddingLeft: tokens.spacingHorizontalL, fontSize: tokens.fontSizeBase200 },
 });
 
 export function OverviewPage({ overview, onOpen }: { overview: Overview | null; onOpen: (p: PageName) => void }) {
@@ -41,7 +58,7 @@ export function OverviewPage({ overview, onOpen }: { overview: Overview | null; 
   const o = overview;
   return (
     <div className={s.grid}>
-      <AlertsAndBreakers o={o} />
+      <AlertsAndBreakers o={o} onOpen={onOpen} />
       <Section title="状态" testId="status-section">
         <span className={s.big} data-testid="life-state">
           {LIFE_LABELS[o.life.state]}
@@ -101,7 +118,7 @@ export function OverviewPage({ overview, onOpen }: { overview: Overview | null; 
         )}
       </Section>
       <Section title="权限模式" testId="permission-section">
-        <PermissionModePanel permission={o.permission} />
+        <PermissionModePanel permission={o.permission} fullAccessWitnessGap={o.full_access_witness_gap} />
       </Section>
       <Section
         title="待确认卡片"
@@ -116,6 +133,75 @@ export function OverviewPage({ overview, onOpen }: { overview: Overview | null; 
             ['越权请求', `${o.pending.escalation} 张`],
             ['删除', `${o.pending.delete} 张`],
             ['预隔离', o.pre_quarantine ? '开（申请删除时先移进同卷隔离区）' : '关'],
+          ]}
+        />
+      </Section>
+      <Section
+        title="安全与见证"
+        testId="security-witness-section"
+        actions={
+          <Button size="small" onClick={() => onOpen('settings')}>
+            配置见证与代理
+          </Button>
+        }
+      >
+        <KeyValues
+          items={[
+            [
+              '审计链头',
+              o.audit_head ? (
+                <span className={s.mono} data-testid="audit-head">
+                  #{o.audit_head.seq} · {o.audit_head.short_hash}
+                </span>
+              ) : (
+                <span data-testid="audit-head">—</span>
+              ),
+            ],
+            [
+              '本机事件日志见证',
+              o.witness ? (
+                <span className={o.witness.forged_detected || o.witness.event_log !== 'ok' ? s.err : undefined} data-testid="event-log-witness-status">
+                  {o.witness.event_log === 'ok' ? '正常' : `异常（${o.witness.event_log}）`}
+                  {o.witness.forged_detected ? ' · 检测到伪造条目' : ''}
+                </span>
+              ) : (
+                '—'
+              ),
+            ],
+            [
+              '机外 HTTPS 见证',
+              o.witness ? (
+                <span data-testid="remote-witness-status">
+                  {o.witness.remote === 'ok'
+                    ? '正常'
+                    : o.witness.remote === 'failing'
+                      ? '推送异常'
+                      : '未配置'}
+                  {o.witness.remote_last_ok_at ? ` · 最近成功 ${formatTime(o.witness.remote_last_ok_at)}` : ''}
+                  {o.witness.pending_count > 0 ? ` · 待补发 ${o.witness.pending_count} 条` : ''}
+                </span>
+              ) : (
+                '—'
+              ),
+            ],
+            [
+              'UAC 基线',
+              o.uac_baseline ? (
+                <span className={o.uac_baseline.compliant ? undefined : s.err} data-testid="uac-baseline-status">
+                  {o.uac_baseline.compliant ? '已达标（始终通知 + 安全桌面）' : '未达标（请手动调至始终通知）'}
+                </span>
+              ) : (
+                '—'
+              ),
+            ],
+            [
+              'Guard 显式代理',
+              o.outbound_proxy?.configured && o.outbound_proxy.proxy_url ? (
+                <UntrustedText text={o.outbound_proxy.proxy_url} path showWarnings={false} />
+              ) : (
+                '未配置（直连）'
+              ),
+            ],
           ]}
         />
       </Section>
@@ -174,16 +260,81 @@ function ActivityModeSelect({ mode, coreUp }: { mode: ActivityMode; coreUp: bool
   );
 }
 
-function AlertsAndBreakers({ o }: { o: Overview }) {
+function AlertsAndBreakers({ o, onOpen }: { o: Overview; onOpen: (p: PageName) => void }) {
   const s = useStyles();
   const bridge = useBridge();
   const act = useAction();
-  const [verify, setVerify] = useState<{ audit: string; config: string } | null>(null);
+  const [verify, setVerify] = useState<IntegrityVerifyResult | null>(null);
+  const [baselineOpen, setBaselineOpen] = useState(false);
+
+  const openBaselineModal = async () => {
+    setBaselineOpen(true);
+    const r = await act.run(() => bridge.call('integrity.verify', {}));
+    if (r) setVerify(r);
+  };
+
+  const acceptFromModal = async () => {
+    const r = await act.run(() => bridge.call('integrity.accept', {}));
+    if (r) setBaselineOpen(false);
+  };
+
+  const hasForged = o.witness?.forged_detected === true;
+  const hasUacIssue = o.uac_baseline != null && !o.uac_baseline.compliant;
+  const hasServiceAlert = !!o.guard_service_alert;
+  const hasWitnessGap = o.full_access_witness_gap === true;
+
   const items =
-    o.breakers.length + o.alerts.length + (o.permission.integrity_locked ? 1 : 0) + (o.spend.capped.length > 0 ? 1 : 0) + (o.life.state === 'safe_mode' ? 1 : 0);
+    o.breakers.length +
+    o.alerts.length +
+    (o.permission.integrity_locked ? 1 : 0) +
+    (o.spend.capped.length > 0 ? 1 : 0) +
+    (o.life.state === 'safe_mode' ? 1 : 0) +
+    (hasForged ? 1 : 0) +
+    (hasUacIssue ? 1 : 0) +
+    (hasServiceAlert ? 1 : 0) +
+    (hasWitnessGap ? 1 : 0);
+
   if (items === 0) return null;
+
   return (
     <div className={`${s.wide} ${s.list}`} data-testid="alerts">
+      {hasServiceAlert && (
+        <MessageBar intent="error" layout="multiline" data-testid="guard-service-alert">
+          <MessageBarBody>
+            <MessageBarTitle>Guard Windows 服务异常</MessageBarTitle>
+            <UntrustedText text={o.guard_service_alert!} />
+          </MessageBarBody>
+        </MessageBar>
+      )}
+      {hasForged && (
+        <MessageBar intent="error" layout="multiline" data-testid="forged-witness-alert">
+          <MessageBarBody>
+            <MessageBarTitle>安全警报：检测到伪造的事件日志见证条目</MessageBarTitle>
+            Windows「应用程序」事件日志中出现未通过 Guard 服务独占 MAC 验签的伪造见证记录。真链头未被污染，但说明本机存在试图伪造或干扰审计见证的进程，请立即排查。
+          </MessageBarBody>
+        </MessageBar>
+      )}
+      {hasUacIssue && (
+        <MessageBar intent="warning" layout="multiline" data-testid="uac-baseline-alert">
+          <MessageBarBody>
+            <MessageBarTitle>UAC 基线未达标：提权确认防护降级</MessageBarTitle>
+            当前系统未启用「始终通知 + 安全桌面」，高敏提权确认窗口可能被同用户低权限进程干扰。请手动打开：<strong>控制面板 → 用户账户 → 更改用户账户控制设置</strong>，将滑块调至<strong>始终通知</strong>（Guard 绝不会擅自修改你的系统注册表）。
+          </MessageBarBody>
+        </MessageBar>
+      )}
+      {hasWitnessGap && (
+        <MessageBar intent="warning" layout="multiline" data-testid="full-access-witness-gap">
+          <MessageBarBody>
+            <MessageBarTitle>全权限已开启，但尚未配置机外 HTTPS 见证</MessageBarTitle>
+            当前仅依赖本机 Windows 事件日志见证；建议配置机外推送地址（Bark / Server酱 / ntfy）以防本机回滚。
+          </MessageBarBody>
+          <MessageBarActions>
+            <Button size="small" onClick={() => onOpen('settings')}>
+              去配置机外见证
+            </Button>
+          </MessageBarActions>
+        </MessageBar>
+      )}
       {o.life.state === 'safe_mode' && (
         <MessageBar intent="error">
           <MessageBarBody>
@@ -193,18 +344,21 @@ function AlertsAndBreakers({ o }: { o: Overview }) {
         </MessageBar>
       )}
       {o.permission.integrity_locked && (
-        <MessageBar intent="error" layout="multiline">
+        <MessageBar intent="error" layout="multiline" data-testid="integrity-lock-banner">
           <MessageBarBody>
             <MessageBarTitle>完整性锁定</MessageBarTitle>
-            Guard 发现配置或审计记录对不上，已锁定所有工具调用。原因代码：<UntrustedText text={o.permission.lock_reason ?? '未知'} />
+            Guard 发现配置或审计记录对不上，已锁定所有工具调用。原因：{lockReasonLabel(o.permission.lock_reason)}（代码：
+            <UntrustedText text={o.permission.lock_reason ?? '未知'} />）
             {verify && (
               <div>
-                核对结果：审计 {verify.audit}，配置 {verify.config}
+                核对结果：审计 {verify.audit}
+                {verify.intents ? `，意图 ${verify.intents}` : ''}，配置 {verify.config}
               </div>
             )}
-            <div>确认是你自己改的配置之后，可以「接受当前配置并解锁」（断链只会被标注，事后仍可取证）。</div>
+            <div>核对配置基线并确认无误后，可解锁（服务模式下将弹出一次 Windows UAC 确认窗口）。</div>
           </MessageBarBody>
           <MessageBarActions>
+            <Button onClick={() => void openBaselineModal()}>查看配置基线并确认解锁</Button>
             <Button onClick={() => void act.run(() => bridge.call('integrity.verify', {})).then((r) => r && setVerify(r))}>重新核对</Button>
             <Button appearance="primary" onClick={() => void act.run(() => bridge.call('integrity.accept', {}))}>
               接受当前配置并解锁
@@ -219,10 +373,8 @@ function AlertsAndBreakers({ o }: { o: Overview }) {
             <KeyValues
               testId={`breaker-${b.name}`}
               items={[
-                // 名字来自 Guard 的固定集合；不认识的名字同样按不可信文字显示
                 ['名字', <UntrustedText text={b.name} path showWarnings={false} data-testid="breaker-name" />],
                 ['时间', <span data-testid="breaker-time">{b.tripped_at ? formatTime(b.tripped_at) : '（Guard 没有给出）'}</span>],
-                // 原因可能含大脑给出的工具名：Guard 已转义危险字符，控制台仍当不可信文字，再标一遍
                 ['原因', b.reason ? <UntrustedText text={b.reason} data-testid="breaker-reason" /> : <span data-testid="breaker-reason">（Guard 没有给出）</span>],
               ]}
             />
@@ -261,6 +413,77 @@ function AlertsAndBreakers({ o }: { o: Overview }) {
         <Text className={s.err} role="alert">
           {act.error}
         </Text>
+      )}
+
+      {baselineOpen && (
+        <Dialog open modalType="alert" onOpenChange={(_, d) => !d.open && setBaselineOpen(false)}>
+          <DialogSurface data-testid="integrity-baseline-dialog">
+            <DialogBody>
+              <DialogTitle>核对配置基线并确认解锁</DialogTitle>
+              <DialogContent>
+                <div className={s.list}>
+                  {!verify && act.busy && <Spinner size="small" label="正在向 Guard 读取配置基线…" />}
+                  {verify && (
+                    <>
+                      <KeyValues
+                        items={[
+                          ['锁定原因', `${lockReasonLabel(verify.lock_reason ?? o.permission.lock_reason)}（${verify.lock_reason ?? o.permission.lock_reason ?? '—'}）`],
+                          ['审计 / 意图 / 配置', `${verify.audit} / ${verify.intents ?? 'ok'} / ${verify.config}`],
+                          ['综合配置哈希', <span className={s.mono} data-testid="baseline-config-hash">{verify.config_hash ?? '—'}</span>],
+                          verify.config_summary && ['自动规则数', String(verify.config_summary.auto_rules_count)],
+                          verify.config_summary && ['审查模型', verify.config_summary.reviewer_configured ? '已配置' : '未配置'],
+                          verify.config_summary && [
+                            '机外见证',
+                            verify.config_summary.witness_configured ? `已配置（${verify.config_summary.witness_mode}）` : '未配置',
+                          ],
+                          verify.config_summary && ['当前模式', verify.config_summary.mode === 'FullAccess' ? '全权限' : '沙箱'],
+                        ]}
+                      />
+                      {verify.config_summary && (
+                        <div>
+                          <Text weight="semibold" size={200}>
+                            分区路径摘要
+                          </Text>
+                          <ul className={s.zoneList}>
+                            <li>
+                              禁区（Z0）：{verify.config_summary.zones.forbidden.length > 0 ? <UntrustedText text={verify.config_summary.zones.forbidden.join('；')} path /> : '—'}
+                            </li>
+                            <li>
+                              闲思自身路径：{verify.config_summary.zones.self_paths.length > 0 ? <UntrustedText text={verify.config_summary.zones.self_paths.join('；')} path /> : '—'}
+                            </li>
+                            <li>
+                              只读区（Z1）：{verify.config_summary.zones.read_only.length > 0 ? <UntrustedText text={verify.config_summary.zones.read_only.join('；')} path /> : '—'}
+                            </li>
+                            <li>
+                              托管区（Z2）：{verify.config_summary.zones.managed.length > 0 ? <UntrustedText text={verify.config_summary.zones.managed.join('；')} path /> : '—'}
+                            </li>
+                            <li>
+                              自由区（Z3）：{verify.config_summary.zones.free.length > 0 ? <UntrustedText text={verify.config_summary.zones.free.join('；')} path /> : '—'}
+                            </li>
+                          </ul>
+                        </div>
+                      )}
+                      <Text size={200} className={s.hint}>
+                        点击确认后将登记当前配置基线并解锁；服务模式下将弹出一次 Windows UAC 确认窗口（Xiansi.Confirm）。
+                      </Text>
+                    </>
+                  )}
+                  {act.error && (
+                    <Text size={200} className={s.err} role="alert">
+                      {act.error}
+                    </Text>
+                  )}
+                </div>
+              </DialogContent>
+              <DialogActions>
+                <Button onClick={() => setBaselineOpen(false)}>取消</Button>
+                <Button appearance="primary" disabled={act.busy} onClick={() => void acceptFromModal()}>
+                  确认基线并解锁
+                </Button>
+              </DialogActions>
+            </DialogBody>
+          </DialogSurface>
+        </Dialog>
       )}
     </div>
   );
