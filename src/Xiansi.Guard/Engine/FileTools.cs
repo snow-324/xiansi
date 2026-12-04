@@ -294,7 +294,21 @@ public sealed partial class GuardEngine
         {
             ThrowIfEmergencyStopped();
             snap = NewSnapshotPath(rp.LeafName);
-            _svc.Fs.CopyTo(h, snap);
+            try
+            {
+                _svc.Fs.CopyTo(h, snap, EmergencyStopToken);
+            }
+            catch (OperationCanceledException)
+            {
+                CleanupIncompleteSnapshot(snap);
+                return ToolOutcome.Denied(CancellationCode);
+            }
+            catch
+            {
+                CleanupIncompleteSnapshot(snap);
+                throw;
+            }
+
             RecordSnapshot(rp.FullPath, snap, "write", h.Facts.Size, zone.Zone);
         }
 
@@ -353,8 +367,8 @@ public sealed partial class GuardEngine
 
         if (src.IsDirectory)
         {
-            // 文件夹里含重解析点或硬链接就拒绝（会把链接一起带走）
-            _svc.Fs.HashDirectoryManifest(src.FullPath, _settings.DirManifestMax);
+            // 文件夹里含重解析点或硬链接就拒绝（会把链接一起带走）；决策 50：接入急停协作取消
+            _svc.Fs.HashDirectoryManifest(src.FullPath, _settings.DirManifestMax, EmergencyStopToken);
         }
 
         _svc.Faults.Hit("move.before_open");
@@ -394,6 +408,23 @@ public sealed partial class GuardEngine
         var dir = Path.Combine(_config.SnapshotRoot, day, NewId("S"));
         Directory.CreateDirectory(dir);
         return dir + "\\" + leaf;
+    }
+
+    private static void CleanupIncompleteSnapshot(string snapPath)
+    {
+        try
+        {
+            var longSnap = Win32.Long(snapPath);
+            if (File.Exists(longSnap))
+            {
+                File.Delete(longSnap);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        TryDeleteEmptyDir(Path.GetDirectoryName(snapPath));
     }
 
     private void RecordSnapshot(string original, string snap, string kind, long size, Zone zone) =>

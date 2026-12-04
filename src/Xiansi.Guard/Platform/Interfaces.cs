@@ -28,8 +28,22 @@ public interface IGuardFileSystem : IPathProbe
     /// <summary>内容哈希：不超过 64 MB 时全量 SHA-256；更大的文件取首尾各 4 MB 加长度。</summary>
     string HashContent(VerifiedHandle h);
 
+    /// <summary>支持协作取消的内容哈希（决策 50）。</summary>
+    string HashContent(VerifiedHandle h, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return HashContent(h);
+    }
+
     /// <summary>文件夹清单哈希；内含重解析点或硬链接、条目过多时抛 <see cref="GuardIoException"/>。</summary>
     string HashDirectoryManifest(string dir, int maxEntries);
+
+    /// <summary>支持协作取消的文件夹清单哈希（决策 50）。</summary>
+    string HashDirectoryManifest(string dir, int maxEntries, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return HashDirectoryManifest(dir, maxEntries);
+    }
 
     /// <summary>经句柄改名到 <paramref name="newPath"/>（同卷），并核验改名后的最终路径。</summary>
     void Rename(VerifiedHandle h, string newPath, bool replace);
@@ -39,6 +53,13 @@ public interface IGuardFileSystem : IPathProbe
 
     /// <summary>把已打开文件的内容复制到一个新建文件（快照用）。</summary>
     void CopyTo(VerifiedHandle src, string newPath);
+
+    /// <summary>支持协作取消的文件拷贝（决策 50）；取消时必须清理未完成的目标临时文件。</summary>
+    void CopyTo(VerifiedHandle src, string newPath, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        CopyTo(src, newPath);
+    }
 
     bool Exists(string path);
 }
@@ -77,6 +98,13 @@ public interface IRecycleBin
     {
         Recycle(path);
         return Contains(path) == true ? new RecycleReceipt("", "", path, 0) : null;
+    }
+
+    /// <summary>支持协作取消的回收站操作（决策 50）；取消时终止辅助进程并抛出 <see cref="OperationCanceledException"/>。</summary>
+    RecycleReceipt? RecycleVerifiedCancellable(string path, string? expectedFileId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return RecycleVerified(path, expectedFileId);
     }
 }
 

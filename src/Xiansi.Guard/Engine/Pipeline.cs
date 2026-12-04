@@ -235,6 +235,10 @@ public sealed partial class GuardEngine
             // 超出分区权限：不直接拒绝，出越权请求卡片（不阻塞）
             return CreateEscalationCard(def, args, ctx, er);
         }
+        catch (OperationCanceledException)
+        {
+            return ToolOutcome.Denied(CancellationCode);
+        }
         catch (GuardIoException ex)
         {
             return ToolOutcome.Denied(ex.Code);
@@ -258,7 +262,7 @@ public sealed partial class GuardEngine
         var now = Now;
         w.Add(now);
         // 熔断、限流、停止本身导致的拒绝不再计数，避免自激
-        if (code is not ("breaker_tripped" or "rate_limited" or ModeMachine.Stopped or ModeMachine.Locked)
+        if (code is not ("breaker_tripped" or "rate_limited" or ModeMachine.Stopped or ModeMachine.Locked or IoCodes.Cancelled)
             && QuotaPolicy.CheckError(w.Count(now), _settings.Limits) == QuotaOutcome.TripRepeatedError
             && !IsTripped(BreakerRepeatedError))
         {

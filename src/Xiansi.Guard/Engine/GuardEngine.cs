@@ -125,6 +125,8 @@ public sealed partial class GuardEngine : IDisposable
     private sealed record BreakerEntry(string Name, string TrippedAt, string Reason);
 
     private long _stopState;
+    private readonly object _stopCtsLock = new();
+    private CancellationTokenSource _emergencyStopCts = new();
     private int _integrityLockedFast;
     private volatile string? _lastKnownBreaker;
     private volatile IReadOnlyList<BreakerEntry> _lastKnownBreakers = [];
@@ -401,6 +403,20 @@ public sealed partial class GuardEngine : IDisposable
 
     internal bool IsEmergencyStoppedFast() => (Volatile.Read(ref _stopState) & 1L) != 0;
 
+    /// <summary>与紧急停止联动的协作取消令牌（决策 50：急停置位时立即取消，恢复后重建）。</summary>
+    internal CancellationToken EmergencyStopToken
+    {
+        get
+        {
+            lock (_stopCtsLock)
+            {
+                return _emergencyStopCts.Token;
+            }
+        }
+    }
+
+    internal string CancellationCode => IsEmergencyStoppedFast() ? ModeMachine.Stopped : IoCodes.Cancelled;
+
     private bool IsIntegrityLockedFast() => Volatile.Read(ref _integrityLockedFast) != 0;
 
     private void SignalEmergencyStopAtomic()
@@ -411,15 +427,46 @@ public sealed partial class GuardEngine : IDisposable
             var next = (((cur >> 1) + 1) << 1) | 1L;
             if (Interlocked.CompareExchange(ref _stopState, next, cur) == cur && SignalActiveCommandsCancelled())
             {
+                CancelEmergencyStopToken();
                 RevokeActiveProxyAndSandboxes("emergency_stop");
                 return;
             }
         }
     }
 
+    private void CancelEmergencyStopToken()
+    {
+        CancellationTokenSource toCancel;
+        lock (_stopCtsLock)
+        {
+            toCancel = _emergencyStopCts;
+        }
+
+        try
+        {
+            toCancel.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
     private void ClearEmergencyStopIfUnchanged(long observedStopState)
     {
-        Interlocked.CompareExchange(ref _stopState, observedStopState & ~1L, observedStopState);
+        if (Interlocked.CompareExchange(ref _stopState, observedStopState & ~1L, observedStopState) == observedStopState)
+        {
+            CancellationTokenSource? old = null;
+            lock (_stopCtsLock)
+            {
+                if (!IsEmergencyStoppedFast() && !_disposed)
+                {
+                    old = _emergencyStopCts;
+                    _emergencyStopCts = new CancellationTokenSource();
+                }
+            }
+
+            old?.Dispose();
+        }
     }
 
     private void ThrowIfEmergencyStopped()
@@ -521,6 +568,14 @@ public sealed partial class GuardEngine : IDisposable
         }
 
         _disposed = true;
+        CancellationTokenSource? stopCts;
+        lock (_stopCtsLock)
+        {
+            stopCts = _emergencyStopCts;
+        }
+
+        try { stopCts.Cancel(); } catch { }
+        try { stopCts.Dispose(); } catch { }
         try { StopAllVirtualDesktops("guard_dispose"); } catch { }
         try { KillAllActiveBrowsers("guard_dispose"); } catch { }
         try { _outboundProxy?.Dispose(); } catch { }

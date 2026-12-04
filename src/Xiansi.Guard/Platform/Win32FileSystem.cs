@@ -198,14 +198,17 @@ public sealed unsafe class Win32FileSystem : IGuardFileSystem
         RandomAccess.FlushToDisk(h.Handle);
     }
 
-    public string HashContent(VerifiedHandle h)
+    public string HashContent(VerifiedHandle h) => HashContent(h, CancellationToken.None);
+
+    public string HashContent(VerifiedHandle h, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var len = RandomAccess.GetLength(h.Handle);
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buf = new byte[262144];
         if (len <= FullHashLimit)
         {
-            HashRange(h.Handle, 0, len, sha, buf);
+            HashRange(h.Handle, 0, len, sha, buf, cancellationToken);
             return "full:" + Convert.ToHexStringLower(sha.GetHashAndReset());
         }
 
@@ -213,22 +216,23 @@ public sealed unsafe class Win32FileSystem : IGuardFileSystem
         // 若该卷未启用 USN 日志（usn == 0），退回全量 SHA-256，绝不退化为仅抽样首尾。
         if (Win32.TryReadUsn(h.Handle, out var usn) && usn > 0)
         {
-            HashRange(h.Handle, 0, PartialChunk, sha, buf);
-            HashRange(h.Handle, len - PartialChunk, PartialChunk, sha, buf);
+            HashRange(h.Handle, 0, PartialChunk, sha, buf, cancellationToken);
+            HashRange(h.Handle, len - PartialChunk, PartialChunk, sha, buf, cancellationToken);
             sha.AppendData(BitConverter.GetBytes(len));
             sha.AppendData(BitConverter.GetBytes(usn));
             return $"usn:{usn:x16}:{Convert.ToHexStringLower(sha.GetHashAndReset())}";
         }
 
-        HashRange(h.Handle, 0, len, sha, buf);
+        HashRange(h.Handle, 0, len, sha, buf, cancellationToken);
         return "full:" + Convert.ToHexStringLower(sha.GetHashAndReset());
     }
 
-    private static void HashRange(SafeFileHandle h, long offset, long count, IncrementalHash sha, byte[] buf)
+    private static void HashRange(SafeFileHandle h, long offset, long count, IncrementalHash sha, byte[] buf, CancellationToken cancellationToken)
     {
         var end = offset + count;
         while (offset < end)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var want = (int)Math.Min(buf.Length, end - offset);
             var r = RandomAccess.Read(h, buf.AsSpan(0, want), offset);
             if (r == 0)
@@ -241,19 +245,26 @@ public sealed unsafe class Win32FileSystem : IGuardFileSystem
         }
     }
 
-    public string HashDirectoryManifest(string dir, int maxEntries)
+    public string HashDirectoryManifest(string dir, int maxEntries) =>
+        HashDirectoryManifest(dir, maxEntries, CancellationToken.None);
+
+    public string HashDirectoryManifest(string dir, int maxEntries, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var lines = new List<string>();
-        Walk(dir, "", lines, maxEntries);
+        Walk(dir, "", lines, maxEntries, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         lines.Sort(StringComparer.Ordinal);
         return "manifest:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', lines))));
     }
 
-    private void Walk(string dir, string rel, List<string> lines, int max)
+    private void Walk(string dir, string rel, List<string> lines, int max, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var opts = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false, RecurseSubdirectories = false };
         foreach (var e in new DirectoryInfo(Win32.Long(dir)).EnumerateFileSystemInfos("*", opts))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (lines.Count >= max)
             {
                 throw new GuardIoException(IoCodes.DirTooLarge);
@@ -274,7 +285,7 @@ public sealed unsafe class Win32FileSystem : IGuardFileSystem
             if (info.IsDirectory)
             {
                 lines.Add($"d|{rel}{e.Name}|{info.FileId}");
-                Walk(full, rel + e.Name + "\\", lines, max);
+                Walk(full, rel + e.Name + "\\", lines, max, cancellationToken);
             }
             else
             {
@@ -286,7 +297,7 @@ public sealed unsafe class Win32FileSystem : IGuardFileSystem
                 string fileHash;
                 using (var fh = OpenVerified(full, info.FileId, HandleAccess.ReadShared))
                 {
-                    fileHash = HashContent(fh);
+                    fileHash = HashContent(fh, cancellationToken);
                 }
 
                 lines.Add($"f|{rel}{e.Name}|{info.FileId}|{info.Size}|{info.LastWriteUtcTicks}|{fileHash}");
@@ -346,25 +357,49 @@ public sealed unsafe class Win32FileSystem : IGuardFileSystem
         }
     }
 
-    public void CopyTo(VerifiedHandle src, string newPath)
+    public void CopyTo(VerifiedHandle src, string newPath) => CopyTo(src, newPath, CancellationToken.None);
+
+    public void CopyTo(VerifiedHandle src, string newPath, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var dst = CreateNew(newPath, directory: false);
-        var len = RandomAccess.GetLength(src.Handle);
-        var buf = new byte[81920];
-        long off = 0;
-        while (off < len)
+        var completed = false;
+        try
         {
-            var r = RandomAccess.Read(src.Handle, buf, off);
-            if (r == 0)
+            var len = RandomAccess.GetLength(src.Handle);
+            var buf = new byte[81920];
+            long off = 0;
+            while (off < len)
             {
-                break;
+                cancellationToken.ThrowIfCancellationRequested();
+                var r = RandomAccess.Read(src.Handle, buf, off);
+                if (r == 0)
+                {
+                    break;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                RandomAccess.Write(dst.Handle, buf.AsSpan(0, r), off);
+                off += r;
             }
 
-            RandomAccess.Write(dst.Handle, buf.AsSpan(0, r), off);
-            off += r;
+            cancellationToken.ThrowIfCancellationRequested();
+            RandomAccess.FlushToDisk(dst.Handle);
+            completed = true;
         }
-
-        RandomAccess.FlushToDisk(dst.Handle);
+        finally
+        {
+            if (!completed)
+            {
+                try
+                {
+                    _ = Win32.MarkDelete(dst.Handle);
+                }
+                catch
+                {
+                }
+            }
+        }
     }
 
     private static void Check(string path, string? expectedFileId, HandleFacts f)

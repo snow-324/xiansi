@@ -46,7 +46,23 @@ public sealed partial class GuardEngine
                 new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
             (e, a) => e.ApCreateRule(a)),
         new("rules.list", new ArgSchema(), (e, a) => e.ApListRules()),
+        new("rules.set_enabled", new ArgSchema(
+                new ArgSpec("rule_id", ArgType.String) { MinLength = 1, MaxLength = 128 },
+                new ArgSpec("enabled", ArgType.Boolean),
+                new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
+            (e, a) => e.ApSetRuleEnabled(a)),
+        new("rules.delete", new ArgSchema(
+                new ArgSpec("rule_id", ArgType.String) { MinLength = 1, MaxLength = 128 },
+                new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
+            (e, a) => e.ApDeleteRule(a)),
         new("rules.disable", new ArgSchema(Id("rule_id"), new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), (e, a) => e.ApDisableRule(a)),
+        new("audit.list", new ArgSchema(
+                new ArgSpec("limit", ArgType.Integer, false) { Min = 1, Max = 200 },
+                new ArgSpec("offset", ArgType.Integer, false) { Min = 0, Max = int.MaxValue },
+                new ArgSpec("action", ArgType.String, false) { MinLength = 1, MaxLength = 64 },
+                new ArgSpec("outcome", ArgType.String, false) { MinLength = 1, MaxLength = 64 },
+                new ArgSpec("since", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
+            (e, a) => e.ApAuditList(a)),
         new("mode.get", new ArgSchema(), (e, a) => e.ApModeGet()),
         new("mode.set", new ArgSchema(new ArgSpec("mode", ArgType.String) { Enum = ["sandbox", "full_access"] }, new ArgSpec("hours", ArgType.Integer, false) { Min = 1, Max = 168 }, new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
             (e, a) => e.ApModeSet(a)),
@@ -147,6 +163,10 @@ public sealed partial class GuardEngine
             try
             {
                 outcome = def.Handler(this, new ToolArgs(args));
+            }
+            catch (OperationCanceledException)
+            {
+                outcome = ToolOutcome.Denied(CancellationCode);
             }
             catch (Platform.GuardIoException ex)
             {
@@ -367,9 +387,6 @@ public sealed partial class GuardEngine
     internal List<AutoRule> LoadRules() =>
         _db.Query("SELECT json FROM auto_rules WHERE enabled=1 ORDER BY created_at", r => JsonSerializer.Deserialize<AutoRule>(r.GetString(0))!);
 
-    private ToolOutcome ApListRules() =>
-        ToolOutcome.Ok(new JsonObject { ["rules"] = JsonSerializer.SerializeToNode(LoadRules()) });
-
     private ToolOutcome ApDisableRule(ToolArgs a)
     {
         if (EnsureBaselineIntactBeforeConfigWrite(null, out _) is { } integrityDeny)
@@ -383,7 +400,7 @@ public sealed partial class GuardEngine
             return elevDeny;
         }
 
-        _db.Exec("UPDATE auto_rules SET enabled=0 WHERE id=$i", null, ("$i", id));
+        _db.Exec("UPDATE auto_rules SET enabled=0, updated_at=$u WHERE id=$i", null, ("$u", GuardDb.Ts(Now)), ("$i", id));
         AuditNow("rule_disabled", ShellActor, new { rule_id = id });
         EmitCheckpoint("rules.disable", flushRemoteImmediately: false);
         return ToolOutcome.Ok(new JsonObject { ["rule_id"] = id });
@@ -691,7 +708,7 @@ public sealed partial class GuardEngine
                 {
                     if (existsDir)
                     {
-                        _svc.Fs.HashDirectoryManifest(row.SnapPath, int.MaxValue);
+                        _svc.Fs.HashDirectoryManifest(row.SnapPath, int.MaxValue, EmergencyStopToken);
                         if (IsEmergencyStoppedFast())
                         {
                             return purged;
@@ -727,7 +744,7 @@ public sealed partial class GuardEngine
                     }
 
                     // 非自由区原件快照：到期后走安全回收站，绝不永久删除
-                    var receipt = _svc.RecycleBin.RecycleVerified(row.SnapPath, null);
+                    var receipt = _svc.RecycleBin.RecycleVerifiedCancellable(row.SnapPath, null, EmergencyStopToken);
                     if (receipt == null)
                     {
                         using var tx = _db.Begin();
@@ -748,6 +765,10 @@ public sealed partial class GuardEngine
                         purged++;
                     }
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                return purged;
             }
             catch (Exception ex) when (ex is Platform.GuardIoException or IOException or UnauthorizedAccessException)
             {

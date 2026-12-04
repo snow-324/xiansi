@@ -91,7 +91,7 @@ public sealed partial class GuardEngine
             // RT-07a：目录移动（例如自由区成果交付到桌面）必须记录并重算整个目录的内容清单哈希，防止批准前换掉里面内容
             if (action == GuardAction.Move)
             {
-                hash = _svc.Fs.HashDirectoryManifest(rp.FullPath, _settings.DirManifestMax);
+                hash = _svc.Fs.HashDirectoryManifest(rp.FullPath, _settings.DirManifestMax, EmergencyStopToken);
             }
         }
         else
@@ -99,7 +99,7 @@ public sealed partial class GuardEngine
             try
             {
                 using var h = _svc.Fs.OpenVerified(rp.FullPath, info.FileId, HandleAccess.ReadShared);
-                hash = _svc.Fs.HashContent(h);
+                hash = _svc.Fs.HashContent(h, EmergencyStopToken);
             }
             catch (GuardIoException)
             {

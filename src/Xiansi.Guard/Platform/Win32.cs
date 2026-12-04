@@ -38,6 +38,7 @@ public static class IoCodes
     public const string RecycleUnavailable = "recycle_bin_unavailable";
     public const string RecyclePathTooLong = "recycle_path_too_long";
     public const string RecycleUnverified = "recycle_unverified";
+    public const string Cancelled = "operation_cancelled";
 }
 
 /// <summary>由 Guard 打开并已核验身份的句柄（核验内容：最终路径、文件 ID、不是重解析点、硬链接数）。</summary>

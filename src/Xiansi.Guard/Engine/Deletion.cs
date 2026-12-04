@@ -276,6 +276,10 @@ public sealed partial class GuardEngine
                     _reviewsInProgress.Add(rp.FullPath);
                 }
             }
+            catch (OperationCanceledException)
+            {
+                return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied(CancellationCode));
+            }
             catch (GuardIoException ex)
             {
                 return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied(ex.Code));
@@ -540,6 +544,7 @@ public sealed partial class GuardEngine
 
             var autoExecute = false;
             string? ticketToConsume = null;
+            string? matchedRuleId = null;
             if (snap.TicketId != null)
             {
                 var check = TicketPolicy.Check(ticket2, rp2.FullPath, zone2.Zone, mode2.Mode, Now, ticketSemantic, rp2.IsDirectory, recentlyMovedTicket);
@@ -566,6 +571,7 @@ public sealed partial class GuardEngine
             else if (!changedDuringReview && !semanticBlocks && !beyondZone && MatchRule(rp2, zone2, fp2) is { } rule)
             {
                 origin = "auto_rule:" + rule.Id;
+                matchedRuleId = rule.Id;
                 autoExecute = true;
             }
             else if (changedDuringReview)
@@ -581,6 +587,11 @@ public sealed partial class GuardEngine
             var card = InsertCard(rp2, zone2, fp2, snap.Reason, origin, snap.TicketId, note, BatchFor(ctx.SessionId));
             if (autoExecute)
             {
+                if (matchedRuleId != null)
+                {
+                    RecordRuleHit(matchedRuleId);
+                }
+
                 var r = ExecuteCard(card, CardEvent.Confirm, origin, null, ticketToConsume);
                 var body = r.Body;
                 body["auto"] = origin;
@@ -601,6 +612,10 @@ public sealed partial class GuardEngine
                 ["note"] = card.Note,
             });
         }
+        catch (OperationCanceledException)
+        {
+            return ToolOutcome.Denied(CancellationCode);
+        }
         catch (GuardIoException ex)
         {
             return ToolOutcome.Denied(ex.Code);
@@ -620,7 +635,7 @@ public sealed partial class GuardEngine
 
         if (rp.IsDirectory)
         {
-            _svc.Fs.HashDirectoryManifest(rp.FullPath, _settings.DirManifestMax);
+            _svc.Fs.HashDirectoryManifest(rp.FullPath, _settings.DirManifestMax, EmergencyStopToken);
         }
 
         if (!rp.IsDirectory && rp.Info.Size > _settings.SnapshotMaxBytes)
@@ -664,9 +679,10 @@ public sealed partial class GuardEngine
 
     private Fingerprint FingerprintOf(VerifiedHandle h)
     {
+        var ct = EmergencyStopToken;
         var hash = h.Facts.IsDirectory
-            ? _svc.Fs.HashDirectoryManifest(h.Path, _settings.DirManifestMax)
-            : _svc.Fs.HashContent(h);
+            ? _svc.Fs.HashDirectoryManifest(h.Path, _settings.DirManifestMax, ct)
+            : _svc.Fs.HashContent(h, ct);
         return new Fingerprint(h.Facts.VolumeSerial, h.Facts.FileId, h.Facts.Size, h.Facts.LastWriteUtcTicks, hash);
     }
 
@@ -926,7 +942,7 @@ public sealed partial class GuardEngine
                         ThrowIfEmergencyStopped();
                         _svc.Faults.Hit("card.before_recycle");
                         ThrowIfEmergencyStopped();
-                        receipt = _svc.RecycleBin.RecycleVerified(card.CurrentPath, card.Fp.FileId);
+                        receipt = _svc.RecycleBin.RecycleVerifiedCancellable(card.CurrentPath, card.Fp.FileId, EmergencyStopToken);
                         break;
                     }
             }
@@ -934,6 +950,28 @@ public sealed partial class GuardEngine
         catch (FingerprintMismatchException mm)
         {
             return Void(executing, intent, mm.Diff, actor);
+        }
+        catch (OperationCanceledException)
+        {
+            var code = CancellationCode;
+            var back = executing with { State = CardState.Pending, Action = CardAction.None, LastError = code };
+            using var tx = _db.Begin();
+            if (consumeTicketId != null)
+            {
+                _db.Exec("UPDATE tickets SET used_count=MAX(0,used_count-1) WHERE id=$i", tx, ("$i", consumeTicketId));
+            }
+
+            UpdateCard(tx, back);
+            EndIntent(tx, intent, "cancelled");
+            Decide(tx, back, "execute_cancelled", actor, code);
+            _audit.Append(tx, "card_execute_cancelled", actor, new { card_id = card.Id, code });
+            tx.Commit();
+            _audit.FlushAnchor();
+            var fb = back.ToJson();
+            fb["ok"] = false;
+            fb["code"] = code;
+            fb["status"] = "pending_confirmation";
+            return new ToolOutcome(true, fb);
         }
         catch (GuardIoException ex) when (ex.Code is IoCodes.Race or IoCodes.NotFound)
         {
