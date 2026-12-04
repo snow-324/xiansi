@@ -5,8 +5,10 @@ using Microsoft.Extensions.AI;
 using Xiansi.Common.Games;
 using Xiansi.Core.Alarms;
 using Xiansi.Core.Cycles;
+using Xiansi.Core.Deliverables;
 using Xiansi.Core.Memory;
 using Xiansi.Core.Modes;
+using Xiansi.Core.Skills;
 using Xiansi.Llm;
 
 namespace Xiansi.Core.Brain;
@@ -65,6 +67,8 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
     private readonly CoreMemoryGitStore _coreMemory;
     private readonly CardTracker _cards;
     private readonly DreamEngine? _dream;
+    private readonly SkillStore? _skills;
+    private readonly DeliverableStore? _deliverables;
     private readonly BrainOptions _options;
     private readonly HashSet<string> _allowedToolNames;
     private readonly IReadOnlyList<AITool> _tools;
@@ -75,18 +79,25 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         CoreMemoryGitStore coreMemory,
         CardTracker cards,
         DreamEngine? dream = null,
-        BrainOptions? options = null)
+        BrainOptions? options = null,
+        SkillStore? skills = null,
+        DeliverableStore? deliverables = null)
     {
         _llm = llm;
         _memory = memory;
         _coreMemory = coreMemory;
         _cards = cards;
         _dream = dream;
+        _skills = skills;
+        _deliverables = deliverables;
         _options = options ?? new BrainOptions();
         _tools = BrainToolCatalog.BuildTools(_options.ExtraTestTools);
         _allowedToolNames = new HashSet<string>(BrainToolCatalog.GuardToolNames, StringComparer.Ordinal)
         {
             BrainToolCatalog.SetAlarmToolName,
+            BrainToolCatalog.SkillLoadToolName,
+            BrainToolCatalog.SkillProposeToolName,
+            BrainToolCatalog.DeliverableProposeToolName,
         };
         foreach (var t in _options.ExtraTestTools)
         {
@@ -183,7 +194,8 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                 TopK = _options.RecallTopK,
                 LexicalOnly = ctx.Game.IsGaming || ctx.Request.LightOnly || !llmReady,
             }, ct).ConfigureAwait(false);
-        logStep(CycleState.Recall, $"recalled={recalled.Count} active_projects={activeProjects.Count}");
+        var activeSkills = _skills?.ListActiveIndex() ?? [];
+        logStep(CycleState.Recall, $"recalled={recalled.Count} active_projects={activeProjects.Count} active_skills={activeSkills.Count}");
 
         // ---------------- DECIDE + ACT：若未配置模型则直接走规则引擎；否则进入受控 LLM 工具循环
         logStep(CycleState.Decide, llmReady ? "mode=llm" : "mode=rule_engine");
@@ -206,7 +218,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         {
             // 打游戏时的用户指令：只做轻量回复，不调用任何工具，回复简短
             logStep(CycleState.Act, "light_only: tools disabled");
-            var lightMsgs = BuildInitialMessages(ctx, guardMode, guardStatusSummary, activeProjects, recalled, lightOnly: true);
+            var lightMsgs = BuildInitialMessages(ctx, guardMode, guardStatusSummary, activeProjects, recalled, activeSkills, lightOnly: true);
             var call = await _llm.CompleteAsync(
                 ModelTier.Triage,
                 lightMsgs,
@@ -229,7 +241,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         else
         {
             // 完整自主 / 指令多轮工具调用循环
-            var messages = BuildInitialMessages(ctx, guardMode, guardStatusSummary, activeProjects, recalled, lightOnly: false);
+            var messages = BuildInitialMessages(ctx, guardMode, guardStatusSummary, activeProjects, recalled, activeSkills, lightOnly: false);
             var chatOptions = new ChatOptions { Tools = [.. _tools] };
             logStep(CycleState.Act, "llm_tool_loop");
 
@@ -330,9 +342,17 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                             PausedByGame: verdict);
                     }
 
-                    // 5) 执行 Guard MCP 工具
+                    // 5) 执行 Core 内置技能/成果工具，或 Guard MCP 工具
                     var argsObj = ConvertArgs(fc.Arguments);
-                    var rawRes = await SafeInvokeAsync(toolInvoker, fc.Name, argsObj, ct).ConfigureAwait(false);
+                    ToolResult rawRes;
+                    if (IsCoreLocalTool(fc.Name))
+                    {
+                        rawRes = HandleCoreLocalTool(fc.Name, argsObj, ctx.CycleId, taint);
+                    }
+                    else
+                    {
+                        rawRes = await SafeInvokeAsync(toolInvoker, fc.Name, argsObj, ct).ConfigureAwait(false);
+                    }
                     toolCalls++;
                     setToolCalls(toolCalls);
                     logEvent("TOOL", $"#{toolCalls} {fc.Name} ok={rawRes.Ok} {Trim(rawRes.Summary)}");
@@ -441,6 +461,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         string guardStatusSummary,
         IReadOnlyList<MemoryProject> activeProjects,
         IReadOnlyList<MemorySearchHit> recalled,
+        IReadOnlyList<SkillIndexEntry> activeSkills,
         bool lightOnly)
     {
         var sb = new StringBuilder();
@@ -473,6 +494,17 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
             {
                 var taintTag = h.Tainted ? "[受污染]" : string.Empty;
                 sb.AppendLine($"- [{h.Layer}/{h.Provenance}]{taintTag} {h.Text}");
+            }
+        }
+
+        if (activeSkills.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 可用技能索引（按需调用 skill_load 加载正文）");
+            foreach (var sk in activeSkills)
+            {
+                var tagPart = sk.Tags.Count > 0 ? $" [tags: {string.Join(", ", sk.Tags)}]" : string.Empty;
+                sb.AppendLine($"- {sk.Name} (v{sk.Version}): {sk.Summary}{tagPart}");
             }
         }
 
@@ -526,6 +558,164 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
             new(ChatRole.System, SystemPrompt),
             new(ChatRole.User, sb.ToString()),
         ];
+    }
+
+    private static bool IsCoreLocalTool(string name) =>
+        name is BrainToolCatalog.SkillLoadToolName
+            or BrainToolCatalog.SkillProposeToolName
+            or BrainToolCatalog.DeliverableProposeToolName;
+
+    private ToolResult HandleCoreLocalTool(string name, JsonObject? args, string cycleId, CycleTaintTracker taint)
+    {
+        return name switch
+        {
+            BrainToolCatalog.SkillLoadToolName => HandleSkillLoadTool(args),
+            BrainToolCatalog.SkillProposeToolName => HandleSkillProposeTool(args, cycleId, taint),
+            BrainToolCatalog.DeliverableProposeToolName => HandleDeliverableProposeTool(args, cycleId, taint),
+            _ => new ToolResult(false, new JsonObject { ["ok"] = false, ["code"] = "tool_not_allowed", ["tool"] = name }.ToJsonString()),
+        };
+    }
+
+    private ToolResult HandleSkillLoadTool(JsonObject? args)
+    {
+        if (_skills == null)
+        {
+            return new ToolResult(false, new JsonObject { ["ok"] = false, ["code"] = "skills_unavailable" }.ToJsonString());
+        }
+
+        var skillName = args?["name"]?.GetValue<string>() ?? string.Empty;
+        var skill = _skills.LoadActive(skillName);
+        if (skill == null)
+        {
+            return new ToolResult(false, new JsonObject
+            {
+                ["ok"] = false,
+                ["code"] = "skill_not_found",
+                ["name"] = skillName,
+            }.ToJsonString());
+        }
+
+        var payload = new JsonObject
+        {
+            ["ok"] = true,
+            ["skill_id"] = skill.SkillId,
+            ["name"] = skill.Name,
+            ["version"] = skill.Version,
+            ["summary"] = skill.Summary,
+            ["content"] = skill.Content,
+            ["status"] = skill.Status,
+            ["provenance"] = new JsonObject
+            {
+                ["source"] = "local_observation",
+                ["tainted"] = false,
+            },
+        };
+        return new ToolResult(true, payload.ToJsonString());
+    }
+
+    private ToolResult HandleSkillProposeTool(JsonObject? args, string cycleId, CycleTaintTracker taint)
+    {
+        if (_skills == null)
+        {
+            return new ToolResult(false, new JsonObject { ["ok"] = false, ["code"] = "skills_unavailable" }.ToJsonString());
+        }
+
+        var skillName = args?["name"]?.GetValue<string>() ?? string.Empty;
+        var summary = args?["summary"]?.GetValue<string>() ?? string.Empty;
+        var content = args?["content"]?.GetValue<string>() ?? string.Empty;
+        var reason = args?["reason"]?.GetValue<string>() ?? string.Empty;
+        var tags = ReadStringList(args?["tags"]);
+
+        var prov = taint.IsTainted ? MemoryProvenance.ExternalWeb : MemoryProvenance.ModelInference;
+        var res = _skills.Propose(skillName, summary, content, reason, tags, cycleId, taint.IsTainted, prov, taint.TaintSources, actor: "brain");
+        if (!res.Ok || res.Skill == null)
+        {
+            return new ToolResult(false, new JsonObject
+            {
+                ["ok"] = false,
+                ["code"] = res.ErrorCode ?? "skill_propose_failed",
+                ["message"] = res.ErrorMessage,
+            }.ToJsonString());
+        }
+
+        var sk = res.Skill;
+        return new ToolResult(true, new JsonObject
+        {
+            ["ok"] = true,
+            ["skill_id"] = sk.SkillId,
+            ["name"] = sk.Name,
+            ["version"] = sk.Version,
+            ["status"] = sk.Status,
+            ["requires_approval"] = string.Equals(sk.Status, SkillStatus.PendingApproval, StringComparison.Ordinal),
+            ["tainted"] = sk.Tainted,
+        }.ToJsonString());
+    }
+
+    private ToolResult HandleDeliverableProposeTool(JsonObject? args, string cycleId, CycleTaintTracker taint)
+    {
+        if (_deliverables == null)
+        {
+            return new ToolResult(false, new JsonObject { ["ok"] = false, ["code"] = "deliverables_unavailable" }.ToJsonString());
+        }
+
+        var title = args?["title"]?.GetValue<string>() ?? string.Empty;
+        var summary = args?["summary"]?.GetValue<string>() ?? string.Empty;
+        var targetSubdir = args?["target_subdir"]?.GetValue<string>();
+        var sourcePaths = ReadStringList(args?["source_paths"]);
+
+        var res = _deliverables.Propose(title, summary, sourcePaths, targetSubdir, cycleId, taint.IsTainted, taint.TaintSources, actor: "brain");
+        if (!res.Ok || res.Card == null)
+        {
+            return new ToolResult(false, new JsonObject
+            {
+                ["ok"] = false,
+                ["code"] = res.ErrorCode ?? "deliverable_propose_failed",
+                ["message"] = res.ErrorMessage,
+            }.ToJsonString());
+        }
+
+        var card = res.Card;
+        var itemsArr = new JsonArray();
+        foreach (var item in card.Items)
+        {
+            itemsArr.Add(new JsonObject
+            {
+                ["relative_path"] = item.RelativePath,
+                ["sha256"] = item.Sha256,
+                ["size_bytes"] = item.SizeBytes,
+            });
+        }
+
+        return new ToolResult(true, new JsonObject
+        {
+            ["ok"] = true,
+            ["deliverable_id"] = card.DeliverableId,
+            ["title"] = card.Title,
+            ["status"] = card.Status,
+            ["tainted"] = card.Tainted,
+            ["taint_warning"] = card.TaintWarning,
+            ["file_count"] = card.Items.Count,
+            ["items"] = itemsArr,
+        }.ToJsonString());
+    }
+
+    private static IReadOnlyList<string> ReadStringList(JsonNode? node)
+    {
+        if (node is not JsonArray arr)
+        {
+            return [];
+        }
+
+        var list = new List<string>(arr.Count);
+        foreach (var item in arr)
+        {
+            if (item is JsonValue v && v.TryGetValue<string>(out var s))
+            {
+                list.Add(s);
+            }
+        }
+
+        return list;
     }
 
     private string HandleSetAlarmTool(FunctionCallContent fc, AlarmPolicy policy, ref TimeSpan? delayOut, ref string? reasonOut)

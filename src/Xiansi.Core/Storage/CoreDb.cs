@@ -10,7 +10,7 @@ namespace Xiansi.Core.Storage;
 /// </summary>
 public sealed class CoreDb : IDisposable
 {
-    public const int SchemaVersion = 4;
+    public const int SchemaVersion = 5;
     private readonly SqliteConnection _conn;
     private readonly object _lock = new();
     private bool _vecLoaded;
@@ -343,6 +343,142 @@ public sealed class CoreDb : IDisposable
                 // M4 桥接：周期表补充唤醒详情（闹钟理由 / 指令原文）与删除票据号，供 journal.list 返回
                 Exec("ALTER TABLE cycles ADD COLUMN wake_detail TEXT NULL");
                 Exec("ALTER TABLE cycles ADD COLUMN ticket_id TEXT NULL");
+                SetMeta("schema_version", "4");
+                return 0;
+            });
+            current = 4;
+        }
+
+        if (current < 5)
+        {
+            InTransaction(() =>
+            {
+                // M6-2：技能系统（渐进加载索引 + 污点审批门禁 + 只追加账本，旧版本归档不删）
+                Exec("""
+                    CREATE TABLE IF NOT EXISTS skills(
+                      skill_id TEXT PRIMARY KEY,
+                      name TEXT NOT NULL,
+                      version INTEGER NOT NULL,
+                      summary TEXT NOT NULL,
+                      content TEXT NOT NULL,
+                      content_sha256 TEXT NOT NULL,
+                      status TEXT NOT NULL,
+                      tags_json TEXT NOT NULL,
+                      provenance TEXT NOT NULL,
+                      tainted INTEGER NOT NULL,
+                      taint_sources_json TEXT NULL,
+                      source_cycle_id TEXT NULL,
+                      reason TEXT NOT NULL,
+                      created_at TEXT NOT NULL,
+                      updated_at TEXT NOT NULL,
+                      resolved_at TEXT NULL,
+                      resolution_reason TEXT NULL,
+                      UNIQUE(name, version))
+                    """);
+                Exec("CREATE INDEX IF NOT EXISTS ix_skills_name_status ON skills(name, status, version DESC)");
+                Exec("CREATE INDEX IF NOT EXISTS ix_skills_status ON skills(status, updated_at DESC)");
+                Exec("""
+                    CREATE TRIGGER IF NOT EXISTS trg_skills_no_delete
+                    BEFORE DELETE ON skills
+                    BEGIN
+                      SELECT RAISE(ABORT, 'skills table does not allow physical deletion; archive instead');
+                    END;
+                    """);
+
+                Exec("""
+                    CREATE TABLE IF NOT EXISTS skill_ledger(
+                      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                      skill_id TEXT NOT NULL,
+                      name TEXT NOT NULL,
+                      version INTEGER NOT NULL,
+                      action TEXT NOT NULL,
+                      actor TEXT NOT NULL,
+                      from_status TEXT NULL,
+                      to_status TEXT NOT NULL,
+                      cycle_id TEXT NULL,
+                      tainted INTEGER NOT NULL,
+                      provenance TEXT NOT NULL,
+                      content_sha256 TEXT NOT NULL,
+                      reason TEXT NULL,
+                      at TEXT NOT NULL)
+                    """);
+                Exec("CREATE INDEX IF NOT EXISTS ix_skill_ledger_name ON skill_ledger(name, seq DESC)");
+                Exec("CREATE INDEX IF NOT EXISTS ix_skill_ledger_skill_id ON skill_ledger(skill_id, seq DESC)");
+                Exec("""
+                    CREATE TRIGGER IF NOT EXISTS trg_skill_ledger_no_update
+                    BEFORE UPDATE ON skill_ledger
+                    BEGIN
+                      SELECT RAISE(ABORT, 'skill_ledger is append-only');
+                    END;
+                    """);
+                Exec("""
+                    CREATE TRIGGER IF NOT EXISTS trg_skill_ledger_no_delete
+                    BEFORE DELETE ON skill_ledger
+                    BEGIN
+                      SELECT RAISE(ABORT, 'skill_ledger is append-only');
+                    END;
+                    """);
+
+                // M6-2：成果交付卡片、文件清单与只追加交付账本
+                Exec("""
+                    CREATE TABLE IF NOT EXISTS deliverables(
+                      deliverable_id TEXT PRIMARY KEY,
+                      title TEXT NOT NULL,
+                      summary TEXT NOT NULL,
+                      target_subdir TEXT NULL,
+                      status TEXT NOT NULL,
+                      source_cycle_id TEXT NULL,
+                      tainted INTEGER NOT NULL,
+                      taint_sources_json TEXT NULL,
+                      created_at TEXT NOT NULL,
+                      updated_at TEXT NOT NULL,
+                      resolved_at TEXT NULL,
+                      resolution_reason TEXT NULL)
+                    """);
+                Exec("CREATE INDEX IF NOT EXISTS ix_deliverables_status ON deliverables(status, created_at DESC)");
+
+                Exec("""
+                    CREATE TABLE IF NOT EXISTS deliverable_items(
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      deliverable_id TEXT NOT NULL,
+                      source_path TEXT NOT NULL,
+                      relative_path TEXT NOT NULL,
+                      sha256 TEXT NOT NULL,
+                      size_bytes INTEGER NOT NULL,
+                      delivered_path TEXT NULL,
+                      delivered_sha256 TEXT NULL)
+                    """);
+                Exec("CREATE INDEX IF NOT EXISTS ix_deliverable_items_did ON deliverable_items(deliverable_id, id)");
+
+                Exec("""
+                    CREATE TABLE IF NOT EXISTS deliverable_ledger(
+                      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                      deliverable_id TEXT NOT NULL,
+                      action TEXT NOT NULL,
+                      actor TEXT NOT NULL,
+                      from_status TEXT NULL,
+                      to_status TEXT NOT NULL,
+                      cycle_id TEXT NULL,
+                      tainted INTEGER NOT NULL,
+                      detail_json TEXT NULL,
+                      at TEXT NOT NULL)
+                    """);
+                Exec("CREATE INDEX IF NOT EXISTS ix_deliverable_ledger_did ON deliverable_ledger(deliverable_id, seq DESC)");
+                Exec("""
+                    CREATE TRIGGER IF NOT EXISTS trg_deliverable_ledger_no_update
+                    BEFORE UPDATE ON deliverable_ledger
+                    BEGIN
+                      SELECT RAISE(ABORT, 'deliverable_ledger is append-only');
+                    END;
+                    """);
+                Exec("""
+                    CREATE TRIGGER IF NOT EXISTS trg_deliverable_ledger_no_delete
+                    BEFORE DELETE ON deliverable_ledger
+                    BEGIN
+                      SELECT RAISE(ABORT, 'deliverable_ledger is append-only');
+                    END;
+                    """);
+
                 SetMeta("schema_version", SchemaVersion.ToString(CultureInfo.InvariantCulture));
                 return 0;
             });

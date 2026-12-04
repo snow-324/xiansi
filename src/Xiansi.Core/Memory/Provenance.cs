@@ -107,8 +107,12 @@ public sealed class ToolProvenanceRegistry
         r.Register("card_status", MemoryProvenance.LocalObservation);
         // 第 54 条（M7-3）：run_command 输出一律按外部不可信来源处理，不设纯本机例外
         r.Register("run_command", MemoryProvenance.ExternalWeb);
-        // Core 自己的定闹钟工具
+        // Core 自己的内置工具（定闹钟、技能按需加载/提议、成果交付提议）
         r.Register("set_alarm", MemoryProvenance.LocalObservation);
+        // M6-2：skill_load 仅允许加载已激活技能，不错误标污；受污染周期仍由单调棘轮保持受污染
+        r.Register("skill_load", MemoryProvenance.LocalObservation);
+        r.Register("skill_propose", MemoryProvenance.ModelInference);
+        r.Register("deliverable_propose", MemoryProvenance.LocalObservation);
         return r;
     }
 
