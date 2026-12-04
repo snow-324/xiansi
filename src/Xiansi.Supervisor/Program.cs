@@ -25,7 +25,8 @@ internal static class Program
 
         if (args.Length == 0)
         {
-            return 2;
+            var defaultArgs = new[] { "--start-reason", "manual" };
+            return await RunAsync(defaultArgs, ParseOptions(defaultArgs), hardening).ConfigureAwait(false);
         }
 
         var opts = ParseOptions(args.Skip(1).ToArray());
@@ -69,12 +70,32 @@ internal static class Program
 
         var supervisorExe = Environment.ProcessPath!;
         var baseDir = AppContext.BaseDirectory;
+        var dataRoot = One(o, "data-root") ?? @"D:\Xiansi\data";
+        var guardExe = One(o, "guard-exe") ?? ResolveComponentExe(baseDir, "Guard", "Xiansi.Guard.exe");
+        var coreExe = One(o, "core-exe") ?? ResolveComponentExe(baseDir, "Core", "Xiansi.Core.exe");
+        var shellExe = One(o, "shell-exe") ?? ResolveComponentExe(baseDir, "Shell", "Xiansi.Shell.exe");
+        var guardArgs = new List<string>(o.GetValueOrDefault("guard-arg") ?? []);
+        var coreArgs = new List<string>(o.GetValueOrDefault("core-arg") ?? []);
+        if (guardMode == GuardRunMode.Console && !guardArgs.Any(a => string.Equals(a, "--event-log", StringComparison.OrdinalIgnoreCase)))
+        {
+            guardArgs.Add("--event-log");
+            guardArgs.Add("off");
+        }
+
+        if (!coreArgs.Any(a => string.Equals(a, "--playground", StringComparison.OrdinalIgnoreCase)))
+        {
+            var defaultPlayground = @"D:\Xiansi\playground";
+            Directory.CreateDirectory(defaultPlayground);
+            coreArgs.Add("--playground");
+            coreArgs.Add(defaultPlayground);
+        }
+
         var options = new SupervisorOptions
         {
-            DataRoot = One(o, "data-root") ?? @"D:\Xiansi\data",
-            GuardExe = One(o, "guard-exe") ?? Path.Combine(baseDir, "Xiansi.Guard.exe"),
-            CoreExe = One(o, "core-exe") ?? Path.Combine(baseDir, "Xiansi.Core.exe"),
-            ShellExe = One(o, "shell-exe") ?? Path.Combine(baseDir, "Xiansi.Shell.exe"),
+            DataRoot = dataRoot,
+            GuardExe = guardExe,
+            CoreExe = coreExe,
+            ShellExe = shellExe,
             GuardConfig = One(o, "guard-config") ?? string.Empty,
             GuardMode = guardMode,
             GuardServiceName = One(o, "guard-service-name") ?? "XiansiGuard",
@@ -82,8 +103,8 @@ internal static class Program
             PipeSuffix = One(o, "pipe-suffix") ?? string.Empty,
             StartReason = One(o, "start-reason") ?? "boot",
             ShellHeadless = o.ContainsKey("shell-headless"),
-            GuardArgs = o.GetValueOrDefault("guard-arg") ?? [],
-            CoreArgs = o.GetValueOrDefault("core-arg") ?? [],
+            GuardArgs = guardArgs,
+            CoreArgs = coreArgs,
             ShellArgs = o.GetValueOrDefault("shell-arg") ?? [],
             Restart = new Restart.RestartOptions
             {
@@ -95,6 +116,11 @@ internal static class Program
             RelaunchExe = supervisorExe,
             RelaunchArgs = RelaunchArgs(rawArgs),
         };
+
+        if (guardMode == GuardRunMode.Console && !File.Exists(options.GuardConfigPath) && File.Exists(options.GuardExe))
+        {
+            TryAutoInitGuardConfig(options);
+        }
 
         var key = options.InstanceKey();
         using var mutex = new Mutex(false, @"Local\Xiansi.Supervisor." + key);
@@ -262,4 +288,69 @@ internal static class Program
     }
 
     private static bool IsArgPassThrough(string key) => key is "core-arg" or "guard-arg" or "shell-arg";
+
+    private static string ResolveComponentExe(string baseDir, string siblingFolder, string exeName)
+    {
+        var local = Path.Combine(baseDir, exeName);
+        if (File.Exists(local))
+        {
+            return local;
+        }
+
+        var sibling = Path.GetFullPath(Path.Combine(baseDir, "..", siblingFolder, exeName));
+        return File.Exists(sibling) ? sibling : local;
+    }
+
+    private static void TryAutoInitGuardConfig(SupervisorOptions options)
+    {
+        try
+        {
+            var cfgDir = Path.GetDirectoryName(options.GuardConfigPath);
+            if (!string.IsNullOrWhiteSpace(cfgDir))
+            {
+                Directory.CreateDirectory(cfgDir);
+            }
+
+            var quarantine = Path.Combine(options.GuardData, "quarantine");
+            var playground = @"D:\Xiansi\playground";
+            var forbidden = @"D:\Xiansi\forbidden";
+            var profile = @"D:\Xiansi\profile";
+            Directory.CreateDirectory(quarantine);
+            Directory.CreateDirectory(playground);
+            Directory.CreateDirectory(forbidden);
+            Directory.CreateDirectory(profile);
+
+            var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            var downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            var psi = new System.Diagnostics.ProcessStartInfo(options.GuardExe)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            psi.ArgumentList.Add("init-config");
+            psi.ArgumentList.Add("--out");
+            psi.ArgumentList.Add(options.GuardConfigPath);
+            psi.ArgumentList.Add("--data");
+            psi.ArgumentList.Add(options.GuardData);
+            psi.ArgumentList.Add("--desktop");
+            psi.ArgumentList.Add(desktop);
+            psi.ArgumentList.Add("--downloads");
+            psi.ArgumentList.Add(downloads);
+            psi.ArgumentList.Add("--playground");
+            psi.ArgumentList.Add(playground);
+            psi.ArgumentList.Add("--quarantine");
+            psi.ArgumentList.Add(quarantine);
+            psi.ArgumentList.Add("--forbidden");
+            psi.ArgumentList.Add(forbidden);
+            psi.ArgumentList.Add("--profile");
+            psi.ArgumentList.Add(profile);
+
+            using var proc = System.Diagnostics.Process.Start(psi);
+            proc?.WaitForExit(15_000);
+        }
+        catch
+        {
+            // 自动初始化失败时交由后续 Guard 启动报错，不静默崩溃
+        }
+    }
 }
