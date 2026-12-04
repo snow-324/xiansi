@@ -20,9 +20,12 @@ import { useSystemTheme } from './theme';
 import { EmergencyControl } from './components/EmergencyControl';
 import { CommandBox } from './components/CommandBox';
 import { OverviewPage } from './pages/OverviewPage';
+import { WorkspacePage } from './pages/WorkspacePage';
 import { CardsPage } from './pages/CardsPage';
 import { DeliverablesPanel } from './pages/DeliverablesPanel';
 import { JournalPage } from './pages/JournalPage';
+import { MemoryPage } from './pages/MemoryPage';
+import { AuditPage } from './pages/AuditPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { SkillsPanel } from './pages/SkillsPanel';
 import { VirtualDesktopPanel } from './pages/VirtualDesktopPanel';
@@ -75,7 +78,17 @@ const useStyles = makeStyles({
 /** 模拟场景工具条：只在 `npm run dev` 里存在，产物里这一行会被整个删掉。 */
 const DevToolbar = import.meta.env.DEV || import.meta.env.VITE_XIANSI_DEMO === '1' ? lazy(() => import('./components/DevToolbar')) : null;
 
-export type PageName = 'overview' | 'cards' | 'deliverables' | 'virtual_desktop' | 'skills' | 'journal' | 'settings';
+export type PageName =
+  | 'overview'
+  | 'workspace'
+  | 'cards'
+  | 'deliverables'
+  | 'virtual_desktop'
+  | 'skills'
+  | 'memory'
+  | 'audit'
+  | 'journal'
+  | 'settings';
 
 export function App({ bridge }: { bridge: Bridge | null }) {
   const { theme } = useSystemTheme();
@@ -136,6 +149,7 @@ function Shell() {
       <nav className={s.nav}>
         <TabList selectedValue={page} onTabSelect={(_, d) => setPage(d.value as PageName)} aria-label="控制台页面">
           <Tab value="overview">总览</Tab>
+          <Tab value="workspace">工作视图</Tab>
           <Tab value="cards">
             待确认卡片{' '}
             {pendingTotal > 0 && <CounterBadge count={pendingTotal} size="small" color="danger" aria-label={`${pendingTotal} 张待确认`} />}
@@ -143,6 +157,8 @@ function Shell() {
           <Tab value="deliverables">成果交付</Tab>
           <Tab value="virtual_desktop">虚拟桌面</Tab>
           <Tab value="skills">技能管理</Tab>
+          <Tab value="memory">记忆管理</Tab>
+          <Tab value="audit">审计日志</Tab>
           <Tab value="journal">思考日志</Tab>
           <Tab value="settings">设置</Tab>
         </TabList>
@@ -178,10 +194,13 @@ function Shell() {
           ))}
         </div>
         {page === 'overview' && <OverviewPage overview={overview} onOpen={setPage} />}
+        {page === 'workspace' && <WorkspacePage overview={overview} onOpen={setPage} />}
         {page === 'cards' && <CardsPage />}
         {page === 'deliverables' && <DeliverablesPanel />}
         {page === 'virtual_desktop' && <VirtualDesktopPanel overview={overview} />}
         {page === 'skills' && <SkillsPanel />}
+        {page === 'memory' && <MemoryPage />}
+        {page === 'audit' && <AuditPage />}
         {page === 'journal' && <JournalPage />}
         {page === 'settings' && <SettingsPage overview={overview} />}
       </main>

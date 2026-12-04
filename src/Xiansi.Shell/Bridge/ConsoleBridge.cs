@@ -87,6 +87,8 @@ public sealed class ConsoleBridge : IDisposable
         "witness.set",
         "proxy.set",
         "net_proxy.rules.set",
+        "rules.set_enabled",
+        "rules.delete",
     };
     private static readonly TimeSpan DefaultPollInterval = TimeSpan.FromSeconds(5);
 
@@ -296,6 +298,11 @@ public sealed class ConsoleBridge : IDisposable
             case "deliverables.get":
             case "deliverables.approve":
             case "deliverables.reject":
+            case "memory.list":
+            case "memory.history":
+            case "memory.rollback":
+            case "games.list":
+            case "games.set":
                 return await ForwardToCoreAsync(req, ct).ConfigureAwait(false);
 
             default:
@@ -318,7 +325,7 @@ public sealed class ConsoleBridge : IDisposable
         {
             var code = body["code"]?.GetValue<string>() ?? "internal_error";
             var msg = body["message"]?.GetValue<string>();
-            if (code == "requires_elevation"
+            if (code is ("requires_elevation" or "elevation_required")
                 && ElevatedConfirmationMethods.Contains(req.Method)
                 && !req.Params.ContainsKey("action_id")
                 && body["action_id"]?.GetValue<string>() is { } actionId
@@ -453,7 +460,7 @@ public sealed class ConsoleBridge : IDisposable
         return FormatOk(req.Id, result);
     }
 
-    /// <summary>防御性二次剥离：确保机外见证接口返回中绝不出现完整推送 URL、路径或密钥字段。</summary>
+    /// <summary>防御性二次剥离：确保机外见证与审计/规则接口返回中绝不出现完整推送 URL、路径或密钥字段。</summary>
     private static JsonNode SanitizeGuardResultIfNeeded(string method, JsonObject body)
     {
         var copy = (JsonObject)body.DeepClone();
@@ -465,13 +472,24 @@ public sealed class ConsoleBridge : IDisposable
             copy.Remove("encrypted_url");
         }
 
+        if (method is "audit.list" or "rules.list" or "rules.set_enabled" or "rules.delete")
+        {
+            StripSecretFieldsRecursive(copy);
+        }
+
         return copy;
     }
 
-    /// <summary>防御性二次剥离：确保任何模型接口返回里绝对不可能出现 Key 或密文字段。</summary>
+    /// <summary>防御性二次剥离：确保任何模型与 M8 Core 接口返回里绝对不可能出现 Key 或密文字段。</summary>
     private static JsonObject SanitizeModelResultIfNeeded(string method, JsonObject result)
     {
         var copy = (JsonObject)result.DeepClone();
+        if (method is "memory.list" or "memory.history" or "memory.rollback" or "games.list" or "games.set")
+        {
+            StripSecretFieldsRecursive(copy);
+            return copy;
+        }
+
         if (method is not ("models.get" or "models.set"))
         {
             return copy;
@@ -492,6 +510,29 @@ public sealed class ConsoleBridge : IDisposable
         }
 
         return copy;
+    }
+
+    private static void StripSecretFieldsRecursive(JsonNode? node)
+    {
+        if (node is JsonObject obj)
+        {
+            obj.Remove("api_key");
+            obj.Remove("encrypted_api_key");
+            obj.Remove("secret");
+            obj.Remove("password");
+            obj.Remove("token");
+            foreach (var kv in obj)
+            {
+                StripSecretFieldsRecursive(kv.Value);
+            }
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (var item in arr)
+            {
+                StripSecretFieldsRecursive(item);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ overview.get 聚合

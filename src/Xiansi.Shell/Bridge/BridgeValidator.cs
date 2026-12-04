@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -35,6 +36,8 @@ public static partial class BridgeValidator
     private static readonly Regex ActionIdRx = ActionIdRegex();
     private static readonly Regex StrictUrlRx = StrictUrlRegex();
     private static readonly Regex AuthorityHostPortRx = AuthorityHostPortRegex();
+    private static readonly Regex CommitHashRx = CommitHashRegex();
+    private static readonly Regex GameProcessNameRx = GameProcessNameRegex();
 
     private static readonly HashSet<string> EnvelopeKeys = new(StringComparer.Ordinal)
     {
@@ -99,6 +102,15 @@ public static partial class BridgeValidator
         "vd.pause",
         "vd.resume",
         "vd.stop",
+        "audit.list",
+        "rules.list",
+        "rules.set_enabled",
+        "rules.delete",
+        "memory.list",
+        "memory.history",
+        "memory.rollback",
+        "games.list",
+        "games.set",
     };
 
     public static readonly IReadOnlySet<string> GuardMethods = new HashSet<string>(StringComparer.Ordinal)
@@ -137,6 +149,59 @@ public static partial class BridgeValidator
         "vd.pause",
         "vd.resume",
         "vd.stop",
+        "audit.list",
+        "rules.list",
+        "rules.set_enabled",
+        "rules.delete",
+    };
+
+    private static readonly HashSet<string> MemoryLayers = new(StringComparer.Ordinal)
+    {
+        "core",
+        "episodic",
+        "semantic",
+    };
+
+    private static readonly HashSet<string> ForbiddenSystemProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "explorer.exe",
+        "svchost.exe",
+        "csrss.exe",
+        "lsass.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "smss.exe",
+        "dwm.exe",
+        "ntoskrnl.exe",
+        "taskmgr.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "conhost.exe",
+        "rundll32.exe",
+        "regedit.exe",
+        "msiexec.exe",
+        "spoolsv.exe",
+        "searchhost.exe",
+        "shellexperiencehost.exe",
+        "startmenuexperiencehost.exe",
+        "sihost.exe",
+        "ctfmon.exe",
+        "dllhost.exe",
+        "taskhostw.exe",
+        "audiodg.exe",
+        "fontdrvhost.exe",
+        "wmiprvse.exe",
+        "trustedinstaller.exe",
+        "tiworker.exe",
+        "msmpeng.exe",
+        "securityhealthservice.exe",
+        "xiansi.guard.exe",
+        "xiansi.core.exe",
+        "xiansi.supervisor.exe",
+        "xiansi.shell.exe",
+        "xiansi.confirm.exe",
     };
 
     private static readonly HashSet<string> SkillStatuses = new(StringComparer.Ordinal)
@@ -410,7 +475,17 @@ public static partial class BridgeValidator
         or "net_proxy.status"
         or "net_proxy.rules.get"
         or "vd.status"
-        or "vd.resume" => RequireEmptyObject(p),
+        or "vd.resume"
+        or "rules.list"
+        or "games.list" => RequireEmptyObject(p),
+
+        "audit.list" => ValidateAuditList(p),
+        "rules.set_enabled" => ValidateRulesSetEnabled(p),
+        "rules.delete" => ValidateRulesDelete(p),
+        "memory.list" => ValidateMemoryList(p),
+        "memory.history" => ValidateMemoryHistory(p),
+        "memory.rollback" => ValidateMemoryRollback(p),
+        "games.set" => ValidateGamesSet(p),
 
         "vd.frame" => ValidateVdFrame(p),
         "vd.pause" => ValidateVdOptionalReason(p),
@@ -1861,6 +1936,268 @@ public static partial class BridgeValidator
         return null;
     }
 
+    private static string? ValidateAuditList(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "limit", "offset", "action", "outcome", "since") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("limit", out var limElem))
+        {
+            if (!TryGetExactInt64(limElem, out var l) || l < 1 || l > 200)
+            {
+                return "limit 必须是 1–200 的整数";
+            }
+        }
+
+        if (p.TryGetProperty("offset", out var offElem))
+        {
+            if (!TryGetExactInt64(offElem, out var off) || off < 0 || off > int.MaxValue)
+            {
+                return "offset 必须是 >= 0 的整数";
+            }
+        }
+
+        if (p.TryGetProperty("action", out var actElem))
+        {
+            if (actElem.ValueKind != JsonValueKind.String)
+            {
+                return "action 必须是字符串";
+            }
+
+            var act = actElem.GetString()!;
+            if (string.IsNullOrWhiteSpace(act) || act.Length > 64 || act.Any(char.IsControl))
+            {
+                return "action 必须是 1–64 字符且不含控制字符的非空字符串";
+            }
+        }
+
+        if (p.TryGetProperty("outcome", out var outElem))
+        {
+            if (outElem.ValueKind != JsonValueKind.String)
+            {
+                return "outcome 必须是字符串";
+            }
+
+            var outcome = outElem.GetString()!;
+            if (string.IsNullOrWhiteSpace(outcome) || outcome.Length > 64 || outcome.Any(char.IsControl))
+            {
+                return "outcome 必须是 1–64 字符且不含控制字符的非空字符串";
+            }
+        }
+
+        if (p.TryGetProperty("since", out var sinceElem))
+        {
+            if (sinceElem.ValueKind != JsonValueKind.String)
+            {
+                return "since 必须是 ISO-8601 时间字符串";
+            }
+
+            var since = sinceElem.GetString()!;
+            if (string.IsNullOrWhiteSpace(since)
+                || since.Length > 64
+                || since.Any(char.IsControl)
+                || !since.Contains('T', StringComparison.Ordinal)
+                || !DateTimeOffset.TryParse(since, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _))
+            {
+                return "since 必须是合法的 ISO-8601 时间戳";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateRulesSetEnabled(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "rule_id", "enabled", "action_id") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "rule_id", 1, 128, out var ruleId) || ruleId.Any(char.IsControl))
+        {
+            return "rule_id 必须是 1–128 字符且不含控制字符的非空字符串";
+        }
+
+        if (!p.TryGetProperty("enabled", out var enElem) || enElem.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            return "enabled 必须是布尔值";
+        }
+
+        return ValidateOptionalActionId(p);
+    }
+
+    private static string? ValidateRulesDelete(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "rule_id", "action_id") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "rule_id", 1, 128, out var ruleId) || ruleId.Any(char.IsControl))
+        {
+            return "rule_id 必须是 1–128 字符且不含控制字符的非空字符串";
+        }
+
+        return ValidateOptionalActionId(p);
+    }
+
+    private static string? ValidateMemoryList(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "layer", "tainted", "query", "limit", "offset") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("layer", out var layerElem))
+        {
+            if (layerElem.ValueKind != JsonValueKind.String || !MemoryLayers.Contains(layerElem.GetString()!))
+            {
+                return "layer 必须是 core、episodic 或 semantic";
+            }
+        }
+
+        if (p.TryGetProperty("tainted", out var taintedElem))
+        {
+            if (taintedElem.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                return "tainted 必须是布尔值";
+            }
+        }
+
+        if (p.TryGetProperty("query", out var qElem))
+        {
+            if (qElem.ValueKind != JsonValueKind.String)
+            {
+                return "query 必须是字符串";
+            }
+
+            var q = qElem.GetString()!;
+            if (q.Length > 200 || q.Any(char.IsControl))
+            {
+                return "query 不得含控制字符且不超过 200 字";
+            }
+        }
+
+        if (p.TryGetProperty("limit", out var limElem))
+        {
+            if (!TryGetExactInt64(limElem, out var l) || l < 1 || l > 200)
+            {
+                return "limit 必须是 1–200 的整数";
+            }
+        }
+
+        if (p.TryGetProperty("offset", out var offElem))
+        {
+            if (!TryGetExactInt64(offElem, out var off) || off < 0 || off > int.MaxValue)
+            {
+                return "offset 必须是 >= 0 的整数";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateMemoryHistory(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "limit") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("limit", out var limElem))
+        {
+            if (!TryGetExactInt64(limElem, out var l) || l < 1 || l > 50)
+            {
+                return "limit 必须是 1–50 的整数";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateMemoryRollback(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "commit", "reason") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "commit", 7, 40, out var commit) || !CommitHashRx.IsMatch(commit))
+        {
+            return "commit 必须是 7–40 位十六进制提交哈希";
+        }
+
+        if (p.TryGetProperty("reason", out var rElem))
+        {
+            if (rElem.ValueKind != JsonValueKind.String)
+            {
+                return "reason 必须是字符串";
+            }
+
+            var reason = rElem.GetString()!;
+            if (reason.Length > 200 || reason.Any(char.IsControl))
+            {
+                return "reason 不得含控制字符且不超过 200 字";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateGamesSet(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "custom_processes") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!p.TryGetProperty("custom_processes", out var arrElem) || arrElem.ValueKind != JsonValueKind.Array)
+        {
+            return "custom_processes 必须是字符串数组";
+        }
+
+        var count = 0;
+        foreach (var item in arrElem.EnumerateArray())
+        {
+            count++;
+            if (count > 100)
+            {
+                return "custom_processes 最多 100 项";
+            }
+
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                return "custom_processes 元素必须是字符串";
+            }
+
+            var proc = item.GetString()!;
+            if (!IsAllowedGameProcessName(proc))
+            {
+                return $"custom_processes 包含非法或系统进程名: {proc}";
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>校验游戏自定义进程名：仅允许合法 `.exe` 进程名，拒绝路径、通配符、控制字符、空白以及系统/闲思关键进程。</summary>
+    public static bool IsAllowedGameProcessName(string? raw)
+    {
+        if (string.IsNullOrEmpty(raw) || raw.Length < 5 || raw.Length > 64)
+        {
+            return false;
+        }
+
+        if (raw.Contains("..", StringComparison.Ordinal) || !GameProcessNameRx.IsMatch(raw))
+        {
+            return false;
+        }
+
+        return !ForbiddenSystemProcesses.Contains(raw);
+    }
+
     // EnvVarRegex attribute relocated below
     [GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]{0,127}$", RegexOptions.CultureInvariant)]
     private static partial Regex EnvVarRegex();
@@ -1873,4 +2210,10 @@ public static partial class BridgeValidator
 
     [GeneratedRegex(@"^(\[[0-9A-Fa-f:.]+\]|[^:\[\]]+)(?::(\d{1,5}))?$", RegexOptions.CultureInvariant)]
     private static partial Regex AuthorityHostPortRegex();
+
+    [GeneratedRegex(@"^[0-9a-fA-F]{7,40}$", RegexOptions.CultureInvariant)]
+    private static partial Regex CommitHashRegex();
+
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,59}\.exe$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex GameProcessNameRegex();
 }

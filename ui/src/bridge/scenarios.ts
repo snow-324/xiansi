@@ -1,9 +1,14 @@
 import type {
   Alert,
+  AuditItem,
+  AutoRuleItem,
   Card,
   Cycle,
   Decision,
   DeliverableCard,
+  GamesListResult,
+  MemoryHistoryItem,
+  MemoryItem,
   ModelSettings,
   NetProxyRules,
   NetProxyStatus,
@@ -43,6 +48,7 @@ export const SCENARIOS = {
   m6_free_zone_warning: 'M6 自由区容量提醒',
   vd_active_stream: 'VD-2 虚拟桌面活跃画中画',
   vd_uia_unsupported: 'VD-2 虚拟桌面自绘界面降级',
+  m8_audit_broken: 'M8 审计链异常告警',
 } as const;
 
 export type ScenarioName = keyof typeof SCENARIOS;
@@ -69,6 +75,15 @@ export interface MockData {
   tamperedDeliverableIds: string[];
   virtualDesktopStatus: VirtualDesktopStatus;
   virtualDesktopFrame: VirtualDesktopFrame;
+  auditItems: AuditItem[];
+  auditChainHeadSeq: number;
+  auditChainHeadHash: string;
+  auditChainIntact: boolean;
+  autoRules: AutoRuleItem[];
+  memories: MemoryItem[];
+  memoryCurrentCommit: string | null;
+  memoryHistory: MemoryHistoryItem[];
+  games: GamesListResult;
 }
 
 function makeMockVdFrameSvg(title: string, subtitle: string, accent: string): string {
@@ -864,6 +879,125 @@ export function buildScenario(name: ScenarioName, now: Date = new Date()): MockD
       window_title: null,
       captured_at: null,
     },
+    auditItems: [
+      {
+        seq: 128,
+        timestamp: iso(minutes(now, -2)),
+        actor: 'shell',
+        action: 'rule_enabled_changed',
+        outcome: 'ok',
+        detail_summary: '规则 R-TMP-01 已启用（<script>alert(1)</script>）',
+        entry_hash: SHA_A,
+      },
+      {
+        seq: 127,
+        timestamp: iso(minutes(now, -8)),
+        actor: 'core',
+        action: 'request_delete_file',
+        outcome: 'pending_card',
+        detail_summary: '已生成删除确认卡片 D-0412，等待主人确认',
+        entry_hash: SHA_B,
+      },
+      {
+        seq: 126,
+        timestamp: iso(minutes(now, -15)),
+        actor: 'guard',
+        action: 'mode_set',
+        outcome: 'denied',
+        detail_summary: '拒绝未提权的全权限切换请求（elevation_required）',
+        entry_hash: SHA_C,
+      },
+      {
+        seq: 125,
+        timestamp: iso(minutes(now, -28)),
+        actor: 'core',
+        action: 'vd_uia_action',
+        outcome: 'ok',
+        detail_summary: '隐藏桌面 UIA 写入文本并回读校验通过',
+        entry_hash: '7a4c9e1f2b3d5a8c6e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d',
+      },
+    ],
+    auditChainHeadSeq: 128,
+    auditChainHeadHash: SHA_A,
+    auditChainIntact: true,
+    autoRules: [
+      {
+        rule_id: 'R-TMP-01',
+        name: '自动回收构建缓存 (.tmp)',
+        tool: 'request_delete_file',
+        scope: 'Z2Managed; ext=.tmp; max_size=10MB',
+        enabled: true,
+        created_at: iso(minutes(now, -60 * 24 * 3)),
+        hit_count: 14,
+        last_hit_at: iso(minutes(now, -22)),
+      },
+      {
+        rule_id: 'R-LOG-02',
+        name: '清理过期日志 (*.log) <b>不可信名</b>',
+        tool: 'request_delete_file',
+        scope: 'Z3Free; ext=.log; older_than=14d',
+        enabled: false,
+        created_at: iso(minutes(now, -60 * 24 * 7)),
+        hit_count: 3,
+        last_hit_at: iso(minutes(now, -60 * 12)),
+      },
+    ],
+    memories: [
+      {
+        id: 'MEM-CORE-01',
+        layer: 'core',
+        title: '主人工作与沟通偏好',
+        preview: '全程使用中文沟通，夜间 23:00 后减少非紧急打扰。',
+        source: 'user_seed',
+        tainted: false,
+        updated_at: iso(minutes(now, -60 * 4)),
+      },
+      {
+        id: 'MEM-EPI-02',
+        layer: 'episodic',
+        title: '周四整理季度报表笔记',
+        preview: '已在自由区生成季度财务汇总草稿，待主人审核交付。',
+        source: 'cycle:C-0105',
+        tainted: false,
+        updated_at: iso(minutes(now, -45)),
+      },
+      {
+        id: 'MEM-SEM-03',
+        layer: 'semantic',
+        title: '外部博客摘录 <img src=x onerror=1>\u202E',
+        preview: '来自外部网页的脚本优化建议（已标污，不得升格为核心记忆）。',
+        source: 'web:ExternalBlog',
+        tainted: true,
+        updated_at: iso(minutes(now, -18)),
+      },
+    ],
+    memoryCurrentCommit: 'a1b2c3d4e5f60718',
+    memoryHistory: [
+      {
+        commit: 'a1b2c3d4e5f60718',
+        timestamp: iso(minutes(now, -18)),
+        message: 'feat(memory): record episodic summary after C-0105',
+        files_changed: 2,
+      },
+      {
+        commit: '9f8e7d6c5b4a3210',
+        timestamp: iso(minutes(now, -180)),
+        message: 'chore(memory): refine user schedule preferences',
+        files_changed: 1,
+      },
+      {
+        commit: '1234567890abcdef',
+        timestamp: iso(minutes(now, -60 * 24)),
+        message: 'init(memory): import seed memory baseline',
+        files_changed: 4,
+      },
+    ],
+    games: {
+      builtin_count: 36,
+      custom_processes: ['HollowKnight.exe', 'Balatro.exe'],
+      active_game: null,
+      updated_at: iso(minutes(now, -10)),
+    },
   };
   const o = data.overview;
   switch (name) {
@@ -891,6 +1025,7 @@ export function buildScenario(name: ScenarioName, now: Date = new Date()): MockD
     case 'yielding':
       o.life.state = 'yielding';
       o.life.game_process = 'eldenring.exe';
+      data.games.active_game = 'eldenring.exe';
       break;
     case 'paused':
       o.life.state = 'paused';
@@ -1102,6 +1237,11 @@ export function buildScenario(name: ScenarioName, now: Date = new Date()): MockD
         window_title: '自绘工作台 <b>预览</b>\u202E',
         captured_at: iso(minutes(now, -1)),
       };
+      break;
+    case 'm8_audit_broken':
+      data.auditChainIntact = false;
+      o.permission.integrity_locked = true;
+      o.permission.lock_reason = 'audit_chain_broken';
       break;
   }
   return data;

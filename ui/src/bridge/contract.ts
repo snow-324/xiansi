@@ -814,6 +814,111 @@ export interface MethodMap {
   'vd.resume': { params: Record<string, never>; result: VirtualDesktopControlResult };
   /** [Guard] `vd.stop`：立即强杀全部虚拟桌面进程树并销毁隐藏桌面。 */
   'vd.stop': { params: { reason?: string }; result: VirtualDesktopControlResult };
+
+  // ---------------------------------------------------------------- M8-3：审计浏览与自动放行规则 [Guard]
+  /** [Guard] `audit.list`：分页与按条件筛选浏览 MAC 哈希链审计日志。 */
+  'audit.list': {
+    params: { limit?: number; offset?: number; action?: string; outcome?: string; since?: IsoTime };
+    result: AuditListResult;
+  };
+  /** [Guard] `rules.list`：查看全量自动放行规则与命中统计。 */
+  'rules.list': { params: Record<string, never>; result: { items: AutoRuleItem[] } };
+  /** [Guard] `rules.set_enabled`：启用或停用指定自动放行规则（高敏配置，可能触发提权确认）。 */
+  'rules.set_enabled': {
+    params: { rule_id: string; enabled: boolean; action_id?: string };
+    result: { ok: boolean; rule_id: string; enabled: boolean; updated_at: IsoTime };
+  };
+  /** [Guard] `rules.delete`：删除指定自动放行规则（高敏配置，可能触发提权确认）。 */
+  'rules.delete': {
+    params: { rule_id: string; action_id?: string };
+    result: { ok: boolean; rule_id: string; deleted: boolean; updated_at: IsoTime };
+  };
+
+  // ---------------------------------------------------------------- M8-3：分层记忆、回滚与游戏让路清单 [Core]
+  /** [Core] `memory.list`：按层级、污点标签与关键词浏览分层记忆。 */
+  'memory.list': {
+    params: { layer?: MemoryLayer; tainted?: boolean; query?: string; limit?: number; offset?: number };
+    result: MemoryListResult;
+  };
+  /** [Core] `memory.history`：查询 CoreMemoryGitStore 提交历史。 */
+  'memory.history': { params: { limit?: number }; result: MemoryHistoryResult };
+  /** [Core] `memory.rollback`：将核心记忆安全回滚至指定提交。 */
+  'memory.rollback': {
+    params: { commit: string; reason?: string };
+    result: { ok: boolean; rolled_back_to: string; new_commit: string; updated_at: IsoTime };
+  };
+  /** [Core] `games.list`：查询内置游戏数量、自定义让路进程清单与当前活跃游戏。 */
+  'games.list': { params: Record<string, never>; result: GamesListResult };
+  /** [Core] `games.set`：保存自定义游戏让路 `.exe` 进程清单。 */
+  'games.set': {
+    params: { custom_processes: string[] };
+    result: { ok: boolean; custom_processes: string[]; updated_at: IsoTime };
+  };
+}
+
+export interface AuditItem {
+  seq: number;
+  timestamp: IsoTime;
+  actor: string;
+  action: string;
+  outcome: string;
+  detail_summary: string;
+  entry_hash: string;
+}
+
+export interface AuditListResult {
+  total: number;
+  chain_head_seq: number;
+  chain_head_hash: string;
+  chain_intact: boolean;
+  items: AuditItem[];
+}
+
+export interface AutoRuleItem {
+  rule_id: string;
+  name: string;
+  tool: string;
+  scope: string;
+  enabled: boolean;
+  created_at: IsoTime;
+  hit_count: number;
+  last_hit_at: IsoTime | null;
+}
+
+export type MemoryLayer = 'core' | 'episodic' | 'semantic';
+
+export interface MemoryItem {
+  id: string;
+  layer: MemoryLayer;
+  title: string;
+  preview: string;
+  source: string;
+  tainted: boolean;
+  updated_at: IsoTime;
+}
+
+export interface MemoryListResult {
+  total: number;
+  items: MemoryItem[];
+}
+
+export interface MemoryHistoryItem {
+  commit: string;
+  timestamp: IsoTime;
+  message: string;
+  files_changed: number;
+}
+
+export interface MemoryHistoryResult {
+  current_commit: string | null;
+  items: MemoryHistoryItem[];
+}
+
+export interface GamesListResult {
+  builtin_count: number;
+  custom_processes: string[];
+  active_game: string | null;
+  updated_at: IsoTime;
 }
 
 export interface VirtualDesktopActionInfo {
@@ -1021,10 +1126,19 @@ export const METHOD_NAMES = [
   'vd.pause',
   'vd.resume',
   'vd.stop',
+  'audit.list',
+  'rules.list',
+  'rules.set_enabled',
+  'rules.delete',
+  'memory.list',
+  'memory.history',
+  'memory.rollback',
+  'games.list',
+  'games.set',
 ] as const satisfies readonly MethodName[];
 
-/** 方法总数（VD-2：新增 5 个 Guard 虚拟桌面画中画与控制方法，51 → 56）。 */
-export const METHOD_COUNT = 56;
+/** 方法总数（M8-3：新增 4 个 Guard 审计/规则方法与 5 个 Core 记忆/游戏清单方法，56 → 65）。 */
+export const METHOD_COUNT = 65;
 
 /** 编译期检查：`MethodMap` 里的每个方法都列进了 `METHOD_NAMES`（漏列一个，这一行就过不了类型检查）。 */
 export const METHOD_TABLE_COMPLETE: Exclude<MethodName, (typeof METHOD_NAMES)[number]> extends never ? true : false = true;
