@@ -10,6 +10,9 @@ namespace Xiansi.Core.Brain;
 public static class BrainToolCatalog
 {
     public const string SetAlarmToolName = "set_alarm";
+    public const string SkillLoadToolName = "skill_load";
+    public const string SkillProposeToolName = "skill_propose";
+    public const string DeliverableProposeToolName = "deliverable_propose";
 
     public static readonly HashSet<string> GuardToolNames = new(StringComparer.Ordinal)
     {
@@ -74,6 +77,18 @@ public static class BrainToolCatalog
                 ([Description("延迟分钟数，10 到 1440（10 分钟到 24 小时）")] double delay_minutes, [Description("定闹钟的理由（必填，不超过 500 字）")] string reason) => string.Empty,
                 SetAlarmToolName,
                 "设定下一次自主唤醒闹钟（10 分钟到 24 小时，必须附理由）。每个周期结束前必须设定。"),
+            AIFunctionFactory.Create(
+                ([Description("技能名称")] string name) => string.Empty,
+                SkillLoadToolName,
+                "按需加载已激活（active）技能的完整正文；无法加载待审或已归档版本。"),
+            AIFunctionFactory.Create(
+                ([Description("技能名称（1-64 字符，不含路径符号）")] string name, [Description("简短描述（用于索引，不超过 300 字）")] string summary, [Description("完整技能正文")] string content, [Description("创建或修订理由")] string reason, [Description("可选标签列表")] string[]? tags = null) => string.Empty,
+                SkillProposeToolName,
+                "创建或修订技能。受污染周期产出的技能将强制进入 pending_approval 暂存，待主人批准后才生效。"),
+            AIFunctionFactory.Create(
+                ([Description("成果卡片标题")] string title, [Description("成果摘要说明")] string summary, [Description("自由区（playground）内的源文件路径列表")] string[] source_paths, [Description("可选相对子目录名")] string? target_subdir = null) => string.Empty,
+                DeliverableProposeToolName,
+                "发起成果交付提案，生成非阻塞待确认成果卡片，经主人批准后不覆盖复制到成果目录。"),
         };
 
         if (extraTools != null)

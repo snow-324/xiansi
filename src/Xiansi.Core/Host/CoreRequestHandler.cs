@@ -4,6 +4,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Xiansi.Core.Cycles;
+using Xiansi.Core.Deliverables;
+using Xiansi.Core.Skills;
 using Xiansi.Llm;
 
 namespace Xiansi.Core.Host;
@@ -30,13 +32,23 @@ public sealed partial class CoreRequestHandler
     private readonly BudgetController _budget;
     private readonly LlmRouter _llm;
     private readonly LlmConfigStore _configStore;
+    private readonly SkillStore? _skills;
+    private readonly DeliverableStore? _deliverables;
 
-    public CoreRequestHandler(CycleStore cycles, BudgetController budget, LlmRouter llm, LlmConfigStore configStore)
+    public CoreRequestHandler(
+        CycleStore cycles,
+        BudgetController budget,
+        LlmRouter llm,
+        LlmConfigStore configStore,
+        SkillStore? skills = null,
+        DeliverableStore? deliverables = null)
     {
         _cycles = cycles;
         _budget = budget;
         _llm = llm;
         _configStore = configStore;
+        _skills = skills;
+        _deliverables = deliverables;
     }
 
     public CoreRequestOutcome Handle(string method, JsonObject? args)
@@ -53,6 +65,16 @@ public sealed partial class CoreRequestHandler
                 "spend.revoke_override" => HandleSpendRevokeOverride(),
                 "models.get" => CoreRequestOutcome.Success(BuildModelSettings()),
                 "models.set" => HandleModelsSet(p),
+                "skills.list" => HandleSkillsList(p),
+                "skills.get" => HandleSkillsGet(p),
+                "skills.approve" => HandleSkillsApprove(p),
+                "skills.reject" => HandleSkillsReject(p),
+                "skills.archive" => HandleSkillsArchive(p),
+                "skills.ledger" => HandleSkillsLedger(p),
+                "deliverables.list" => HandleDeliverablesList(p),
+                "deliverables.get" => HandleDeliverablesGet(p),
+                "deliverables.approve" => HandleDeliverablesApprove(p),
+                "deliverables.reject" => HandleDeliverablesReject(p),
                 _ => CoreRequestOutcome.Failure("unknown_method", method),
             };
         }
@@ -696,6 +718,489 @@ public sealed partial class CoreRequestHandler
         }
 
         return false;
+    }
+
+    // ------------------------------------------------------------------ skills.* (M6-2)
+
+    private CoreRequestOutcome HandleSkillsList(JsonObject p)
+    {
+        if (_skills == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "技能系统未启用");
+        }
+
+        string? status = null;
+        if (p["status"] is { } stNode)
+        {
+            if (!TryGetString(stNode, out var s) || !SkillStatus.IsValid(s))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "status 必须是 active、pending_approval 或 archived");
+            }
+
+            status = s;
+        }
+
+        string? name = null;
+        if (p["name"] is { } nNode)
+        {
+            if (!TryGetString(nNode, out var n) || string.IsNullOrWhiteSpace(n))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "name 必须是非空字符串");
+            }
+
+            name = n.Trim();
+        }
+
+        var limit = 50;
+        if (p["limit"] is { } limNode)
+        {
+            if (!TryGetInt(limNode, out var l) || l < 1 || l > 200)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "limit 必须是 1–200 的整数");
+            }
+
+            limit = l;
+        }
+
+        var items = _skills.List(status, name, limit);
+        var arr = new JsonArray();
+        foreach (var item in items)
+        {
+            arr.Add(BuildSkillIndexJson(item));
+        }
+
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["skills"] = arr,
+            ["count"] = items.Count,
+        });
+    }
+
+    private CoreRequestOutcome HandleSkillsGet(JsonObject p)
+    {
+        if (_skills == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "技能系统未启用");
+        }
+
+        SkillRecord? skill = null;
+        if (p["skill_id"] is { } idNode)
+        {
+            if (!TryGetString(idNode, out var id) || string.IsNullOrWhiteSpace(id))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "skill_id 必须是非空字符串");
+            }
+
+            skill = _skills.GetById(id);
+        }
+        else if (p["name"] is { } nameNode)
+        {
+            if (!TryGetString(nameNode, out var name) || string.IsNullOrWhiteSpace(name))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "name 必须是非空字符串");
+            }
+
+            skill = _skills.LoadActive(name);
+        }
+        else
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "需要提供 skill_id 或 name");
+        }
+
+        if (skill == null)
+        {
+            return CoreRequestOutcome.Failure("not_found", "未找到指定技能");
+        }
+
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["skill"] = BuildSkillDetailJson(skill),
+        });
+    }
+
+    private CoreRequestOutcome HandleSkillsApprove(JsonObject p)
+    {
+        if (_skills == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "技能系统未启用");
+        }
+
+        if (!TryGetString(p["skill_id"], out var skillId) || string.IsNullOrWhiteSpace(skillId))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "缺少 skill_id");
+        }
+
+        string? reason = null;
+        if (p["reason"] is { } rNode)
+        {
+            if (!TryGetString(rNode, out var r))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "reason 必须是字符串");
+            }
+
+            reason = r;
+        }
+
+        var res = _skills.Approve(skillId, reason, actor: "user");
+        return res.Ok && res.Skill != null
+            ? CoreRequestOutcome.Success(new JsonObject { ["skill"] = BuildSkillDetailJson(res.Skill) })
+            : CoreRequestOutcome.Failure(res.ErrorCode ?? "approve_failed", res.ErrorMessage);
+    }
+
+    private CoreRequestOutcome HandleSkillsReject(JsonObject p)
+    {
+        if (_skills == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "技能系统未启用");
+        }
+
+        if (!TryGetString(p["skill_id"], out var skillId) || string.IsNullOrWhiteSpace(skillId))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "缺少 skill_id");
+        }
+
+        string? reason = null;
+        if (p["reason"] is { } rNode)
+        {
+            if (!TryGetString(rNode, out var r))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "reason 必须是字符串");
+            }
+
+            reason = r;
+        }
+
+        var res = _skills.Reject(skillId, reason, actor: "user");
+        return res.Ok && res.Skill != null
+            ? CoreRequestOutcome.Success(new JsonObject { ["skill"] = BuildSkillDetailJson(res.Skill) })
+            : CoreRequestOutcome.Failure(res.ErrorCode ?? "reject_failed", res.ErrorMessage);
+    }
+
+    private CoreRequestOutcome HandleSkillsArchive(JsonObject p)
+    {
+        if (_skills == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "技能系统未启用");
+        }
+
+        if (!TryGetString(p["skill_id"], out var skillId) || string.IsNullOrWhiteSpace(skillId))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "缺少 skill_id");
+        }
+
+        string? reason = null;
+        if (p["reason"] is { } rNode)
+        {
+            if (!TryGetString(rNode, out var r))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "reason 必须是字符串");
+            }
+
+            reason = r;
+        }
+
+        var res = _skills.Archive(skillId, reason, actor: "user");
+        return res.Ok && res.Skill != null
+            ? CoreRequestOutcome.Success(new JsonObject { ["skill"] = BuildSkillDetailJson(res.Skill) })
+            : CoreRequestOutcome.Failure(res.ErrorCode ?? "archive_failed", res.ErrorMessage);
+    }
+
+    private CoreRequestOutcome HandleSkillsLedger(JsonObject p)
+    {
+        if (_skills == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "技能系统未启用");
+        }
+
+        string? skillId = null;
+        if (p["skill_id"] is { } idNode)
+        {
+            if (!TryGetString(idNode, out var id) || string.IsNullOrWhiteSpace(id))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "skill_id 必须是非空字符串");
+            }
+
+            skillId = id.Trim();
+        }
+
+        string? name = null;
+        if (p["name"] is { } nNode)
+        {
+            if (!TryGetString(nNode, out var n) || string.IsNullOrWhiteSpace(n))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "name 必须是非空字符串");
+            }
+
+            name = n.Trim();
+        }
+
+        var limit = 50;
+        if (p["limit"] is { } limNode)
+        {
+            if (!TryGetInt(limNode, out var l) || l < 1 || l > 200)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "limit 必须是 1–200 的整数");
+            }
+
+            limit = l;
+        }
+
+        var entries = _skills.ListLedger(skillId, name, limit);
+        var arr = new JsonArray();
+        foreach (var e in entries)
+        {
+            arr.Add(new JsonObject
+            {
+                ["seq"] = e.Seq,
+                ["skill_id"] = e.SkillId,
+                ["name"] = e.Name,
+                ["version"] = e.Version,
+                ["action"] = e.Action,
+                ["actor"] = e.Actor,
+                ["from_status"] = e.FromStatus,
+                ["to_status"] = e.ToStatus,
+                ["cycle_id"] = e.CycleId,
+                ["tainted"] = e.Tainted,
+                ["provenance"] = e.Provenance.ToString(),
+                ["content_sha256"] = e.ContentSha256,
+                ["reason"] = e.Reason,
+                ["at"] = e.At.ToString("O"),
+            });
+        }
+
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["entries"] = arr,
+            ["count"] = entries.Count,
+        });
+    }
+
+    private static JsonObject BuildSkillIndexJson(SkillIndexEntry s)
+    {
+        var tags = new JsonArray();
+        foreach (var t in s.Tags)
+        {
+            tags.Add(t);
+        }
+
+        return new JsonObject
+        {
+            ["skill_id"] = s.SkillId,
+            ["name"] = s.Name,
+            ["version"] = s.Version,
+            ["summary"] = s.Summary,
+            ["status"] = s.Status,
+            ["tags"] = tags,
+            ["provenance"] = s.Provenance.ToString(),
+            ["tainted"] = s.Tainted,
+            ["source_cycle_id"] = s.SourceCycleId,
+            ["created_at"] = s.CreatedAt.ToString("O"),
+            ["updated_at"] = s.UpdatedAt.ToString("O"),
+        };
+    }
+
+    private static JsonObject BuildSkillDetailJson(SkillRecord s)
+    {
+        var tags = new JsonArray();
+        foreach (var t in s.Tags)
+        {
+            tags.Add(t);
+        }
+
+        var taintSources = new JsonArray();
+        foreach (var ts in s.TaintSources)
+        {
+            taintSources.Add(ts);
+        }
+
+        return new JsonObject
+        {
+            ["skill_id"] = s.SkillId,
+            ["name"] = s.Name,
+            ["version"] = s.Version,
+            ["summary"] = s.Summary,
+            ["content"] = s.Content,
+            ["content_sha256"] = s.ContentSha256,
+            ["status"] = s.Status,
+            ["tags"] = tags,
+            ["provenance"] = s.Provenance.ToString(),
+            ["tainted"] = s.Tainted,
+            ["taint_sources"] = taintSources,
+            ["source_cycle_id"] = s.SourceCycleId,
+            ["reason"] = s.Reason,
+            ["created_at"] = s.CreatedAt.ToString("O"),
+            ["updated_at"] = s.UpdatedAt.ToString("O"),
+            ["resolved_at"] = s.ResolvedAt?.ToString("O"),
+            ["resolution_reason"] = s.ResolutionReason,
+        };
+    }
+
+    // ------------------------------------------------------------------ deliverables.* (M6-2)
+
+    private CoreRequestOutcome HandleDeliverablesList(JsonObject p)
+    {
+        if (_deliverables == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "成果交付系统未启用");
+        }
+
+        string? status = null;
+        if (p["status"] is { } stNode)
+        {
+            if (!TryGetString(stNode, out var s) || !DeliverableStatus.IsValid(s))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "status 必须是 pending、delivered、rejected 或 invalidated");
+            }
+
+            status = s;
+        }
+
+        var limit = 50;
+        if (p["limit"] is { } limNode)
+        {
+            if (!TryGetInt(limNode, out var l) || l < 1 || l > 100)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "limit 必须是 1–100 的整数");
+            }
+
+            limit = l;
+        }
+
+        var cards = _deliverables.List(status, limit);
+        var arr = new JsonArray();
+        foreach (var c in cards)
+        {
+            arr.Add(BuildDeliverableJson(c));
+        }
+
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["deliverables"] = arr,
+            ["count"] = cards.Count,
+        });
+    }
+
+    private CoreRequestOutcome HandleDeliverablesGet(JsonObject p)
+    {
+        if (_deliverables == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "成果交付系统未启用");
+        }
+
+        if (!TryGetString(p["deliverable_id"], out var id) || string.IsNullOrWhiteSpace(id))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "缺少 deliverable_id");
+        }
+
+        var card = _deliverables.GetById(id);
+        if (card == null)
+        {
+            return CoreRequestOutcome.Failure("not_found", "未找到指定成果卡片");
+        }
+
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["deliverable"] = BuildDeliverableJson(card),
+        });
+    }
+
+    private CoreRequestOutcome HandleDeliverablesApprove(JsonObject p)
+    {
+        if (_deliverables == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "成果交付系统未启用");
+        }
+
+        if (!TryGetString(p["deliverable_id"], out var id) || string.IsNullOrWhiteSpace(id))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "缺少 deliverable_id");
+        }
+
+        string? reason = null;
+        if (p["reason"] is { } rNode)
+        {
+            if (!TryGetString(rNode, out var r))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "reason 必须是字符串");
+            }
+
+            reason = r;
+        }
+
+        var res = _deliverables.Approve(id, reason, actor: "user");
+        return res.Ok && res.Card != null
+            ? CoreRequestOutcome.Success(new JsonObject { ["deliverable"] = BuildDeliverableJson(res.Card) })
+            : CoreRequestOutcome.Failure(res.ErrorCode ?? "approve_failed", res.ErrorMessage);
+    }
+
+    private CoreRequestOutcome HandleDeliverablesReject(JsonObject p)
+    {
+        if (_deliverables == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "成果交付系统未启用");
+        }
+
+        if (!TryGetString(p["deliverable_id"], out var id) || string.IsNullOrWhiteSpace(id))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "缺少 deliverable_id");
+        }
+
+        string? reason = null;
+        if (p["reason"] is { } rNode)
+        {
+            if (!TryGetString(rNode, out var r))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "reason 必须是字符串");
+            }
+
+            reason = r;
+        }
+
+        var res = _deliverables.Reject(id, reason, actor: "user");
+        return res.Ok && res.Card != null
+            ? CoreRequestOutcome.Success(new JsonObject { ["deliverable"] = BuildDeliverableJson(res.Card) })
+            : CoreRequestOutcome.Failure(res.ErrorCode ?? "reject_failed", res.ErrorMessage);
+    }
+
+    private static JsonObject BuildDeliverableJson(DeliverableCard c)
+    {
+        var taintSources = new JsonArray();
+        foreach (var ts in c.TaintSources)
+        {
+            taintSources.Add(ts);
+        }
+
+        var items = new JsonArray();
+        foreach (var item in c.Items)
+        {
+            items.Add(new JsonObject
+            {
+                ["source_path"] = item.SourcePath,
+                ["relative_path"] = item.RelativePath,
+                ["sha256"] = item.Sha256,
+                ["size_bytes"] = item.SizeBytes,
+                ["delivered_path"] = item.DeliveredPath,
+                ["delivered_sha256"] = item.DeliveredSha256,
+            });
+        }
+
+        return new JsonObject
+        {
+            ["deliverable_id"] = c.DeliverableId,
+            ["title"] = c.Title,
+            ["summary"] = c.Summary,
+            ["target_subdir"] = c.TargetSubdir,
+            ["status"] = c.Status,
+            ["source_cycle_id"] = c.SourceCycleId,
+            ["tainted"] = c.Tainted,
+            ["taint_sources"] = taintSources,
+            ["taint_warning"] = c.TaintWarning,
+            ["items"] = items,
+            ["created_at"] = c.CreatedAt.ToString("O"),
+            ["updated_at"] = c.UpdatedAt.ToString("O"),
+            ["resolved_at"] = c.ResolvedAt?.ToString("O"),
+            ["resolution_reason"] = c.ResolutionReason,
+        };
     }
 
     // ------------------------------------------------------------------ JSON 读取辅助

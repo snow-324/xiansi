@@ -5,9 +5,11 @@ using Xiansi.Common.Protocol;
 using Xiansi.Core.Alarms;
 using Xiansi.Core.Brain;
 using Xiansi.Core.Cycles;
+using Xiansi.Core.Deliverables;
 using Xiansi.Core.Mcp;
 using Xiansi.Core.Memory;
 using Xiansi.Core.Modes;
+using Xiansi.Core.Skills;
 using Xiansi.Core.Storage;
 using Xiansi.Core.Wake;
 using Xiansi.Llm;
@@ -28,6 +30,10 @@ public sealed record CoreOptions
     /// <summary>on：真实判定；off：永不判定为游戏（测试）。</summary>
     public string GameProbe { get; init; } = "on";
     public string? GameFlagFile { get; init; }
+    /// <summary>自由区根目录（成果交付源文件校验边界）。</summary>
+    public string PlaygroundDir { get; init; } = @"D:\Xiansi\playground";
+    /// <summary>成果交付目标根目录（默认桌面\闲思成果；测试必须注入临时夹具目录）。</summary>
+    public string? DeliverablesRootDir { get; init; }
 
     public static CoreOptions Parse(string[] args)
     {
@@ -48,6 +54,8 @@ public sealed record CoreOptions
             GameRecheckMinutes = D("game-recheck-minutes") ?? 15,
             GameProbe = d.GetValueOrDefault("game-probe", "on"),
             GameFlagFile = d.GetValueOrDefault("game-flag-file"),
+            PlaygroundDir = d.GetValueOrDefault("playground", @"D:\Xiansi\playground"),
+            DeliverablesRootDir = d.GetValueOrDefault("deliverables-root"),
         };
     }
 }
@@ -69,6 +77,8 @@ public sealed class CoreHost : IDisposable
     private readonly CoreMemoryGitStore _coreMemory;
     private readonly MemoryStore _memory;
     private readonly DreamEngine _dream;
+    private readonly SkillStore _skills;
+    private readonly DeliverableStore _deliverables;
     private readonly BrainDecider _brain;
     private readonly CoreRuntime _runtime;
     private readonly CoreRequestHandler _requests;
@@ -99,7 +109,15 @@ public sealed class CoreHost : IDisposable
         var z0Ledger = new SqliteZ0DisclosureLedger(_db, _clock);
         var privacyFilter = new PrivacyFilter(loadedLlmCfg.Privacy, [o.DataDir], z0Ledger);
         _llm = new LlmRouter(_configStore, _budget, privacyFilter);
-        _requests = new CoreRequestHandler(cycles, _budget, _llm, _configStore);
+        _skills = new SkillStore(_db, _clock);
+        var defaultDeliverablesRoot = o.DeliverablesRootDir
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "闲思成果");
+        _deliverables = new DeliverableStore(_db, _clock, new DeliverableOptions
+        {
+            PlaygroundRoot = o.PlaygroundDir,
+            DeliverablesRoot = defaultDeliverablesRoot,
+        });
+        _requests = new CoreRequestHandler(cycles, _budget, _llm, _configStore, _skills, _deliverables);
         cycles.JournalChanged += PublishJournalAppended;
         _embedder = new OllamaEmbeddingProvider(timeout: TimeSpan.FromSeconds(2));
         var search = new MemorySearchEngine(_db, _embedder, _clock);
@@ -110,7 +128,7 @@ public sealed class CoreHost : IDisposable
         _brain = new BrainDecider(_llm, _memory, _coreMemory, cards, _dream, new BrainOptions
         {
             DefaultAlarmDelay = TimeSpan.FromMinutes(o.StubAlarmMinutes),
-        });
+        }, _skills, _deliverables);
 
         _runtime = new CoreRuntime(_db, _clock, alarms, modes, cycles,
             rt => new CycleRunner(cycles, alarms, _brain, _guard, game, new NoActiveWork(), _clock, abortReason: () => rt.AbortReason),
@@ -144,6 +162,10 @@ public sealed class CoreHost : IDisposable
     public LlmConfigStore ConfigStore => _configStore;
 
     public CoreRequestHandler Requests => _requests;
+
+    public SkillStore Skills => _skills;
+
+    public DeliverableStore Deliverables => _deliverables;
 
     private static Func<GameVerdict> BuildGameProbe(CoreOptions o)
     {
