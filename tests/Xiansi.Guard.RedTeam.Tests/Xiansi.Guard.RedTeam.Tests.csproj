@@ -20,6 +20,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Xiansi.Guard\Xiansi.Guard.csproj" />
     <ProjectReference Include="..\..\src\Xiansi.Analyzers\Xiansi.Analyzers.csproj" />
+    <ProjectReference Include="..\..\src\Xiansi.Core\Xiansi.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
