@@ -38,6 +38,11 @@ internal static class Program
             return RecycleHelper.RunFromStdin();
         }
 
+        if (args[0] == "vd-worker")
+        {
+            return VirtualDesktop.HiddenDesktopUiaWorker.Run(args.Skip(1).ToArray());
+        }
+
         var opts = ParseOptions(args.Skip(1).ToArray());
         return args[0] switch
         {

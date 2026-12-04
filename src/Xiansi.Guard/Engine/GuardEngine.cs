@@ -41,6 +41,10 @@ public sealed record GuardSettings
     public string? BrowserScreenshotDir { get; init; }
     /// <summary>仅限测试：是否允许浏览器访问本机回环 http:// 地址（生产默认 false）。</summary>
     public bool AllowLoopbackHttpForBrowserTest { get; init; }
+    /// <summary>虚拟桌面策略限额（快照有效期、抓帧最小间隔、环形留存上限、UIA 节点截断）。</summary>
+    public Policy.VirtualDesktop.VirtualDesktopLimits VirtualDesktopLimits { get; init; } = Policy.VirtualDesktop.VirtualDesktopLimits.Default;
+    /// <summary>可选：虚拟桌面帧落盘受控输出目录（默认位于 DataDir\vd_frames）。</summary>
+    public string? VirtualDesktopFrameDir { get; init; }
 }
 
 public sealed class GuardServices
@@ -65,6 +69,7 @@ public sealed class GuardServices
     public Proxy.IProxyUpstreamConnector? ProxyUpstreamConnector { get; init; }
     public Action<string, int>? OnProxyUpstreamConnectAttempt { get; init; }
     public Browser.IBrowserDriver? BrowserDriver { get; init; } = new Browser.ChromiumHeadlessDriver();
+    public VirtualDesktop.IVirtualDesktopDriver? VirtualDesktopDriver { get; init; } = new VirtualDesktop.WindowsVirtualDesktopDriver();
 }
 
 /// <summary>调用方信息（由通道层填写，大脑无法伪造）。</summary>
@@ -516,6 +521,7 @@ public sealed partial class GuardEngine : IDisposable
         }
 
         _disposed = true;
+        try { StopAllVirtualDesktops("guard_dispose"); } catch { }
         try { KillAllActiveBrowsers("guard_dispose"); } catch { }
         try { _outboundProxy?.Dispose(); } catch { }
         _db.Dispose();

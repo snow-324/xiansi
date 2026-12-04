@@ -89,6 +89,26 @@ public sealed partial class GuardEngine
             return CallBrowserScreenshotTwoPhase(def, args, ctx);
         }
 
+        if (def.Name == "vd_launch")
+        {
+            return CallVdLaunchTwoPhase(def, args, ctx);
+        }
+
+        if (def.Name == "vd_snapshot")
+        {
+            return CallVdSnapshotTwoPhase(def, args, ctx);
+        }
+
+        if (def.Name == "vd_uia_tree")
+        {
+            return CallVdUiaTreeTwoPhase(def, args, ctx);
+        }
+
+        if (def.Name == "vd_uia_action")
+        {
+            return CallVdUiaActionTwoPhase(def, args, ctx);
+        }
+
         if (def.Name == "request_delete_file")
         {
             return CallRequestDeleteTwoPhase(def, args, ctx);

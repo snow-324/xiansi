@@ -113,6 +113,34 @@ public static class GuardTools
             new ArgSchema(
                 new ArgSpec("session_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), true,
             (e, a, c) => e.ToolBrowserClose(a)),
+        new("vd_launch", "在隔离隐藏桌面上启动允许的 GUI 程序（零主桌面干扰、零 UAC；输出一律标污）。",
+            new ArgSchema(
+                new ArgSpec("app_path", ArgType.String) { MinLength = 3, MaxLength = PathMax },
+                new ArgSpec("arguments", ArgType.String, false) { MaxLength = Policy.VirtualDesktop.VirtualDesktopPolicy.MaxArgumentsLength },
+                new ArgSpec("working_dir", ArgType.String, false) { MaxLength = PathMax },
+                new ArgSpec("timeout_seconds", ArgType.Integer, false) { Min = 1, Max = 60 }), true,
+            (e, a, c) => e.ToolVirtualDesktopStub()),
+        new("vd_snapshot", "离屏抓取隐藏桌面目标窗口画面并签发新 snapshot_id（仅返回路径、尺寸与 SHA-256，不含 Base64；输出一律标污）。",
+            new ArgSchema(
+                new ArgSpec("session_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 },
+                new ArgSpec("max_width", ArgType.Integer, false) { Min = 320, Max = 1920 }), false,
+            (e, a, c) => e.ToolVirtualDesktopStub()),
+        new("vd_uia_tree", "枚举隐藏桌面目标窗口 UIA 控件树并签发 snapshot_id（自绘表面返回 uia_unsupported_surface 并附帧路径；输出一律标污）。",
+            new ArgSchema(
+                new ArgSpec("session_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), false,
+            (e, a, c) => e.ToolVirtualDesktopStub()),
+        new("vd_uia_action", "凭最新 snapshot_id 与 element_id 执行纯 UIA 零输入控件动作（invoke/set_value/toggle/select），核验读回值（输出一律标污）。",
+            new ArgSchema(
+                new ArgSpec("snapshot_id", ArgType.String) { MinLength = 1, MaxLength = 64 },
+                new ArgSpec("element_id", ArgType.String) { MinLength = 1, MaxLength = 128 },
+                new ArgSpec("action", ArgType.String) { MinLength = 1, MaxLength = 32 },
+                new ArgSpec("value", ArgType.String, false) { MaxLength = 4096 },
+                new ArgSpec("session_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), true,
+            (e, a, c) => e.ToolVirtualDesktopStub()),
+        new("vd_close", "关闭指定或全部虚拟桌面会话，强杀进程树并销毁隐藏桌面句柄。",
+            new ArgSchema(
+                new ArgSpec("session_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), true,
+            (e, a, c) => e.ToolVdClose(a)),
     ];
 
     public static ToolDef? Find(string name) => All.FirstOrDefault(t => t.Name == name);

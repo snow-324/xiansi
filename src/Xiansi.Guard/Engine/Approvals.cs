@@ -101,6 +101,11 @@ public sealed partial class GuardEngine
                 new ArgSpec("allowed_ports", ArgType.IntOrStringArray, false) { Min = 1, Max = 65535, MaxItems = Policy.Proxy.ProxyPolicy.MaxAllowedPorts, MaxLength = 8 },
                 new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
             (e, a) => e.ApNetProxyRulesSet(a)),
+        new("vd.status", new ArgSchema(), (e, a) => e.ApVdStatus()),
+        new("vd.frame", new ArgSchema(new ArgSpec("max_width", ArgType.Integer, false) { Min = 320, Max = 1920 }), (e, a) => e.ApVdFrame(a)),
+        new("vd.pause", new ArgSchema(new ArgSpec("reason", ArgType.String, false) { MinLength = 1, MaxLength = 200 }), (e, a) => e.ApVdPause(a)),
+        new("vd.resume", new ArgSchema(), (e, a) => e.ApVdResume()),
+        new("vd.stop", new ArgSchema(new ArgSpec("reason", ArgType.String, false) { MinLength = 1, MaxLength = 200 }), (e, a) => e.ApVdStop(a)),
     ];
 
     /// <summary>审批管道的唯一入口。调用方身份（Shell）由通道层核验。</summary>
