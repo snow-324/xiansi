@@ -772,6 +772,134 @@ export interface MethodMap {
   'proxy.get': { params: Record<string, never>; result: OutboundProxyConfig };
   /** [Guard] `proxy.set`：设置或关闭 Guard 显式出站代理；可能触发提权确认。 */
   'proxy.set': { params: ProxySetParams; result: OutboundProxyConfig };
+
+  // ---------------------------------------------------------------- 出站代理规则管理 [Guard · M6-1/M6-4]
+  /** [Guard] `net_proxy.status`：查询 Guard 受控出站代理运行状态与活跃会话数。 */
+  'net_proxy.status': { params: Record<string, never>; result: NetProxyStatus };
+  /** [Guard] `net_proxy.rules.get`：读取平台浏览器域名白名单、自由区黑名单与允许端口。 */
+  'net_proxy.rules.get': { params: Record<string, never>; result: NetProxyRules };
+  /** [Guard] `net_proxy.rules.set`：更新出站代理白/黑名单与端口白名单；触发提权确认。 */
+  'net_proxy.rules.set': { params: NetProxyRulesSetParams; result: NetProxyRules };
+
+  // ---------------------------------------------------------------- 技能系统 [Core · M6-2/M6-4]
+  /** [Core] `skills.list`：按状态或名称筛选技能轻量索引列表。 */
+  'skills.list': { params: { status?: SkillStatus; name?: string; limit?: number }; result: { skills: SkillIndexItem[]; count: number } };
+  /** [Core] `skills.get`：按 `skill_id` 或 `name` 读取完整技能正文与审计元数据。 */
+  'skills.get': { params: { skill_id?: string; name?: string }; result: { skill: SkillDetail } };
+  /** [Core] `skills.approve`：批准 `pending_approval` 技能转正为 `active`。 */
+  'skills.approve': { params: { skill_id: string; reason?: string }; result: { skill: SkillDetail } };
+  /** [Core] `skills.reject`：拒绝 `pending_approval` 技能并归档。 */
+  'skills.reject': { params: { skill_id: string; reason?: string }; result: { skill: SkillDetail } };
+  /** [Core] `skills.archive`：归档 `active` 或 `pending_approval` 技能（不物理删除）。 */
+  'skills.archive': { params: { skill_id: string; reason?: string }; result: { skill: SkillDetail } };
+  /** [Core] `skills.ledger`：查询只追加技能审计账本。 */
+  'skills.ledger': { params: { skill_id?: string; name?: string; limit?: number }; result: { entries: SkillLedgerEntry[]; count: number } };
+
+  // ---------------------------------------------------------------- 成果交付 [Core · M6-2/M6-4]
+  /** [Core] `deliverables.list`：按状态筛选成果卡片列表。 */
+  'deliverables.list': { params: { status?: DeliverableStatus; limit?: number }; result: { deliverables: DeliverableCard[]; count: number } };
+  /** [Core] `deliverables.get`：查询单张成果卡片详情。 */
+  'deliverables.get': { params: { deliverable_id: string }; result: { deliverable: DeliverableCard } };
+  /** [Core] `deliverables.approve`：复核 SHA-256 并安全不覆盖复制到成果目录。 */
+  'deliverables.approve': { params: { deliverable_id: string; reason?: string }; result: { deliverable: DeliverableCard } };
+  /** [Core] `deliverables.reject`：拒绝成果卡片。 */
+  'deliverables.reject': { params: { deliverable_id: string; reason?: string }; result: { deliverable: DeliverableCard } };
+}
+
+export interface NetProxyStatus {
+  running: boolean;
+  listen_port: number;
+  bind_address: string;
+  active_sessions: number;
+  upstream_configured: boolean;
+  upstream_proxy: string | null;
+  platform_allowlist_count: number;
+  sandbox_blocklist_count: number;
+  allowed_ports: number[];
+}
+
+export interface NetProxyRules {
+  version: number;
+  platform_allowlist: string[];
+  sandbox_blocklist: string[];
+  allowed_ports: number[];
+}
+
+export interface NetProxyRulesSetParams {
+  platform_allowlist?: string[];
+  sandbox_blocklist?: string[];
+  allowed_ports?: number[];
+  action_id?: string;
+}
+
+export type SkillStatus = 'active' | 'pending_approval' | 'archived';
+
+export interface SkillIndexItem {
+  skill_id: string;
+  name: string;
+  version: number;
+  summary: string;
+  status: SkillStatus;
+  tags: string[];
+  provenance: string;
+  tainted: boolean;
+  source_cycle_id: string | null;
+  created_at: IsoTime;
+  updated_at: IsoTime;
+}
+
+export interface SkillDetail extends SkillIndexItem {
+  content: string;
+  content_sha256: string;
+  taint_sources: string[];
+  reason: string;
+  resolved_at: IsoTime | null;
+  resolution_reason: string | null;
+}
+
+export interface SkillLedgerEntry {
+  seq: number;
+  skill_id: string;
+  name: string;
+  version: number;
+  action: string;
+  actor: string;
+  from_status: string | null;
+  to_status: string;
+  cycle_id: string | null;
+  tainted: boolean;
+  provenance: string;
+  content_sha256: string;
+  reason: string | null;
+  at: IsoTime;
+}
+
+export type DeliverableStatus = 'pending' | 'delivered' | 'rejected' | 'invalidated';
+
+export interface DeliverableItem {
+  source_path: string;
+  relative_path: string;
+  sha256: string;
+  size_bytes: number;
+  delivered_path: string | null;
+  delivered_sha256: string | null;
+}
+
+export interface DeliverableCard {
+  deliverable_id: string;
+  title: string;
+  summary: string;
+  target_subdir: string | null;
+  status: DeliverableStatus;
+  source_cycle_id: string | null;
+  tainted: boolean;
+  taint_sources: string[];
+  taint_warning: string | null;
+  items: DeliverableItem[];
+  created_at: IsoTime;
+  updated_at: IsoTime;
+  resolved_at: IsoTime | null;
+  resolution_reason: string | null;
 }
 
 export type MethodName = keyof MethodMap;
@@ -818,10 +946,23 @@ export const METHOD_NAMES = [
   'witness.test',
   'proxy.get',
   'proxy.set',
+  'net_proxy.status',
+  'net_proxy.rules.get',
+  'net_proxy.rules.set',
+  'skills.list',
+  'skills.get',
+  'skills.approve',
+  'skills.reject',
+  'skills.archive',
+  'skills.ledger',
+  'deliverables.list',
+  'deliverables.get',
+  'deliverables.approve',
+  'deliverables.reject',
 ] as const satisfies readonly MethodName[];
 
-/** 方法总数（M4 收尾：去掉 `models.set_reviewer`，加上 `reviewer.get` / `reviewer.set`，32 → 33）。 */
-export const METHOD_COUNT = 38;
+/** 方法总数（M6-4：新增 3 个 Guard 出站代理方法 + 10 个 Core 技能/成果方法，38 → 51）。 */
+export const METHOD_COUNT = 51;
 
 /** 编译期检查：`MethodMap` 里的每个方法都列进了 `METHOD_NAMES`（漏列一个，这一行就过不了类型检查）。 */
 export const METHOD_TABLE_COMPLETE: Exclude<MethodName, (typeof METHOD_NAMES)[number]> extends never ? true : false = true;

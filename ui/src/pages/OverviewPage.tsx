@@ -395,11 +395,19 @@ function AlertsAndBreakers({ o, onOpen }: { o: Overview; onOpen: (p: PageName) =
         </MessageBar>
       )}
       {o.alerts.map((a) => (
-        <MessageBar key={a.id} intent="warning" layout="multiline">
+        <MessageBar
+          key={a.id}
+          intent={a.kind === 'free_zone_size_warning' ? 'info' : 'warning'}
+          layout="multiline"
+          data-testid={a.kind === 'free_zone_size_warning' ? 'free-zone-size-warning' : undefined}
+        >
           <MessageBarBody>
             <MessageBarTitle>
               {ALERT_LABELS[a.kind] ?? a.kind} · {formatTime(a.at)}
             </MessageBarTitle>
+            {a.kind === 'free_zone_size_warning' && (
+              <div>自由区占用空间已超过 20 GB，建议在方便时整理或清理旧的实验文件（闲思不会擅自删除）。</div>
+            )}
             <UntrustedText text={a.message} />
           </MessageBarBody>
           <MessageBarActions>
@@ -495,4 +503,5 @@ const ALERT_LABELS: Record<string, string> = {
   integrity: '完整性',
   recycle_unverified: '没能证实进了回收站',
   snapshot_purge_failed: '快照清理失败',
+  free_zone_size_warning: '自由区容量提醒',
 };

@@ -290,6 +290,7 @@ export class MockBridge implements Bridge {
       case 'mode.set': {
         this.guardReady();
         this.tick();
+        if (p.mode === 'sandbox') {
           o.permission.mode = 'Sandbox';
           o.permission.expires_at = null;
           o.full_access_witness_gap = false;
@@ -705,6 +706,219 @@ export class MockBridge implements Bridge {
         o.outbound_proxy = { ...this.data.proxy };
         this.emit('overview.changed', this.overview());
         return this.data.proxy;
+      }
+
+      // ---------------------------------------------------------------- M6-4：出站代理规则管理
+      case 'net_proxy.status':
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_args', 'net_proxy.status takes no arguments');
+        return this.data.netProxyStatus;
+      case 'net_proxy.rules.get':
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_args', 'net_proxy.rules.get takes no arguments');
+        return this.data.netProxyRules;
+      case 'net_proxy.rules.set': {
+        this.guardReady();
+        const allow = Array.isArray(p.platform_allowlist) ? (p.platform_allowlist as string[]) : this.data.netProxyRules.platform_allowlist;
+        const block = Array.isArray(p.sandbox_blocklist) ? (p.sandbox_blocklist as string[]) : this.data.netProxyRules.sandbox_blocklist;
+        const ports = Array.isArray(p.allowed_ports) ? (p.allowed_ports as number[]) : this.data.netProxyRules.allowed_ports;
+        if (ports.length === 0 || ports.some((pt) => typeof pt !== 'number' || !Number.isInteger(pt) || pt < 1 || pt > 65535)) {
+          this.fail('invalid_args', 'allowed_ports must be integers between 1 and 65535');
+        }
+        this.data.netProxyRules = {
+          version: this.data.netProxyRules.version + 1,
+          platform_allowlist: [...allow],
+          sandbox_blocklist: [...block],
+          allowed_ports: [...ports],
+        };
+        this.data.netProxyStatus = {
+          ...this.data.netProxyStatus,
+          platform_allowlist_count: allow.length,
+          sandbox_blocklist_count: block.length,
+          allowed_ports: [...ports],
+        };
+        this.emit('overview.changed', this.overview());
+        return this.data.netProxyRules;
+      }
+
+      // ---------------------------------------------------------------- M6-4：技能系统
+      case 'skills.list': {
+        this.coreReady();
+        const st = typeof p.status === 'string' ? p.status : null;
+        const nm = typeof p.name === 'string' ? p.name.toLowerCase() : null;
+        const lim = typeof p.limit === 'number' ? p.limit : 50;
+        const filtered = this.data.skills
+          .filter((sk) => (!st || sk.status === st) && (!nm || sk.name.toLowerCase() === nm))
+          .slice(0, lim)
+          .map(({ content: _c, content_sha256: _s, taint_sources: _t, reason: _r, resolved_at: _ra, resolution_reason: _rr, ...idx }) => idx);
+        return { skills: filtered, count: filtered.length };
+      }
+      case 'skills.get': {
+        this.coreReady();
+        const id = typeof p.skill_id === 'string' ? p.skill_id : null;
+        const nm = typeof p.name === 'string' ? p.name.toLowerCase() : null;
+        const sk = id
+          ? this.data.skills.find((x) => x.skill_id === id)
+          : nm
+            ? this.data.skills.find((x) => x.name.toLowerCase() === nm && x.status === 'active')
+            : undefined;
+        if (!sk) this.fail('not_found', '未找到指定技能');
+        return { skill: sk };
+      }
+      case 'skills.approve': {
+        this.coreReady();
+        const sk = this.data.skills.find((x) => x.skill_id === p.skill_id);
+        if (!sk) this.fail('not_found', '未找到指定技能');
+        if (sk.status !== 'pending_approval') this.fail('invalid_state', '只有待审技能可以批准');
+        const nowIso = this.now().toISOString();
+        const reason = typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : 'approved_by_user';
+        for (const old of this.data.skills) {
+          if (old.skill_id !== sk.skill_id && old.name.toLowerCase() === sk.name.toLowerCase() && old.status === 'active') {
+            old.status = 'archived';
+            old.updated_at = nowIso;
+          }
+        }
+        sk.status = 'active';
+        sk.updated_at = nowIso;
+        sk.resolved_at = nowIso;
+        sk.resolution_reason = reason;
+        this.data.skillLedger.unshift({
+          seq: (this.data.skillLedger[0]?.seq ?? 0) + 1,
+          skill_id: sk.skill_id,
+          name: sk.name,
+          version: sk.version,
+          action: 'approved',
+          actor: 'user',
+          from_status: 'pending_approval',
+          to_status: 'active',
+          cycle_id: sk.source_cycle_id,
+          tainted: sk.tainted,
+          provenance: sk.provenance,
+          content_sha256: sk.content_sha256,
+          reason,
+          at: nowIso,
+        });
+        return { skill: sk };
+      }
+      case 'skills.reject': {
+        this.coreReady();
+        const sk = this.data.skills.find((x) => x.skill_id === p.skill_id);
+        if (!sk) this.fail('not_found', '未找到指定技能');
+        if (sk.status !== 'pending_approval') this.fail('invalid_state', '只有待审技能可以拒绝');
+        const nowIso = this.now().toISOString();
+        const reason = typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : 'rejected_by_user';
+        sk.status = 'archived';
+        sk.updated_at = nowIso;
+        sk.resolved_at = nowIso;
+        sk.resolution_reason = reason;
+        this.data.skillLedger.unshift({
+          seq: (this.data.skillLedger[0]?.seq ?? 0) + 1,
+          skill_id: sk.skill_id,
+          name: sk.name,
+          version: sk.version,
+          action: 'rejected',
+          actor: 'user',
+          from_status: 'pending_approval',
+          to_status: 'archived',
+          cycle_id: sk.source_cycle_id,
+          tainted: sk.tainted,
+          provenance: sk.provenance,
+          content_sha256: sk.content_sha256,
+          reason,
+          at: nowIso,
+        });
+        return { skill: sk };
+      }
+      case 'skills.archive': {
+        this.coreReady();
+        const sk = this.data.skills.find((x) => x.skill_id === p.skill_id);
+        if (!sk) this.fail('not_found', '未找到指定技能');
+        if (sk.status === 'archived') this.fail('invalid_state', '技能已归档');
+        const nowIso = this.now().toISOString();
+        const fromSt = sk.status;
+        const reason = typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : 'archived_by_user';
+        sk.status = 'archived';
+        sk.updated_at = nowIso;
+        sk.resolved_at = sk.resolved_at ?? nowIso;
+        sk.resolution_reason = reason;
+        this.data.skillLedger.unshift({
+          seq: (this.data.skillLedger[0]?.seq ?? 0) + 1,
+          skill_id: sk.skill_id,
+          name: sk.name,
+          version: sk.version,
+          action: 'archived',
+          actor: 'user',
+          from_status: fromSt,
+          to_status: 'archived',
+          cycle_id: sk.source_cycle_id,
+          tainted: sk.tainted,
+          provenance: sk.provenance,
+          content_sha256: sk.content_sha256,
+          reason,
+          at: nowIso,
+        });
+        return { skill: sk };
+      }
+      case 'skills.ledger': {
+        this.coreReady();
+        const id = typeof p.skill_id === 'string' ? p.skill_id : null;
+        const nm = typeof p.name === 'string' ? p.name.toLowerCase() : null;
+        const lim = typeof p.limit === 'number' ? p.limit : 50;
+        const entries = this.data.skillLedger
+          .filter((e) => (!id || e.skill_id === id) && (!nm || e.name.toLowerCase() === nm))
+          .slice(0, lim);
+        return { entries, count: entries.length };
+      }
+
+      // ---------------------------------------------------------------- M6-4：成果交付
+      case 'deliverables.list': {
+        this.coreReady();
+        const st = typeof p.status === 'string' ? p.status : null;
+        const lim = typeof p.limit === 'number' ? p.limit : 50;
+        const list = this.data.deliverables.filter((d) => !st || d.status === st).slice(0, lim);
+        return { deliverables: list, count: list.length };
+      }
+      case 'deliverables.get': {
+        this.coreReady();
+        const d = this.data.deliverables.find((x) => x.deliverable_id === p.deliverable_id);
+        if (!d) this.fail('not_found', '未找到指定成果卡片');
+        return { deliverable: d };
+      }
+      case 'deliverables.approve': {
+        this.coreReady();
+        const d = this.data.deliverables.find((x) => x.deliverable_id === p.deliverable_id);
+        if (!d) this.fail('not_found', '未找到指定成果卡片');
+        if (d.status !== 'pending') this.fail('invalid_state', '只有待交付卡片可以批准');
+        const nowIso = this.now().toISOString();
+        if (this.data.tamperedDeliverableIds.includes(d.deliverable_id)) {
+          d.status = 'invalidated';
+          d.updated_at = nowIso;
+          d.resolved_at = nowIso;
+          d.resolution_reason = 'sha256_mismatch';
+          this.fail('source_tampered', '源文件在审批后发生改动（SHA-256 不一致），已拒绝交付并作废卡片');
+        }
+        d.status = 'delivered';
+        d.updated_at = nowIso;
+        d.resolved_at = nowIso;
+        d.resolution_reason = typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : 'approved_by_user';
+        d.items = d.items.map((it) => ({
+          ...it,
+          delivered_path: `桌面\\闲思成果\\${d.target_subdir ? `${d.target_subdir}\\` : ''}${it.relative_path.split(/[\\/]/).pop()}`,
+          delivered_sha256: it.sha256,
+        }));
+        return { deliverable: d };
+      }
+      case 'deliverables.reject': {
+        this.coreReady();
+        const d = this.data.deliverables.find((x) => x.deliverable_id === p.deliverable_id);
+        if (!d) this.fail('not_found', '未找到指定成果卡片');
+        if (d.status !== 'pending') this.fail('invalid_state', '只有待交付卡片可以拒绝');
+        const nowIso = this.now().toISOString();
+        d.status = 'rejected';
+        d.updated_at = nowIso;
+        d.resolved_at = nowIso;
+        d.resolution_reason = typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : 'rejected_by_user';
+        return { deliverable: d };
       }
       case '__unused_reviewer_set_tail' as MethodName: {
         this.guardReady();

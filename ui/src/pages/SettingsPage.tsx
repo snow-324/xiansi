@@ -31,6 +31,7 @@ import { KeyValues, Section } from '../components/Section';
 import { formatTime, THRESHOLD_LABELS, TIER_LABELS, yuan } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
 import { checkBaseUrl } from '../validation/baseUrl';
+import { NetProxyRulesSettings } from './NetProxyRulesSettings';
 import { ReviewerSettings } from './ReviewerSettings';
 import { WitnessAndProxySettings } from './WitnessAndProxySettings';
 
@@ -53,6 +54,7 @@ export function SettingsPage({ overview }: { overview: Overview | null }) {
       <ModelSettingsSection />
       <ReviewerSettings />
       <WitnessAndProxySettings />
+      <NetProxyRulesSettings />
       {overview && <GuardSettings preQuarantine={overview.pre_quarantine} />}
     </div>
   );

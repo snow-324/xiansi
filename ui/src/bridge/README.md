@@ -78,6 +78,9 @@
 | `witness.test` | `witness.test` | M7-5 新增。不带参数；发送一次机外见证测试推送，错误码绝不回显 URL |
 | `proxy.get` | `proxy.get` | M7-5 新增。不带参数；读取 Guard 服务账户显式出站代理 |
 | `proxy.set` | `proxy.set` | M7-5 新增。`{mode:"off"}` 或 `{mode:"set", proxy_url}`；严格校验代理 URL；可能触发提权确认 |
+| `net_proxy.status` | `net_proxy.status` | M6-4 新增。不带参数；查询 Guard 受控出站代理运行状态、端口与活跃会话数 |
+| `net_proxy.rules.get` | `net_proxy.rules.get` | M6-4 新增。不带参数；读取平台浏览器域名白名单、自由区黑名单与允许端口 |
+| `net_proxy.rules.set` | `net_proxy.rules.set` | M6-4 新增。更新出站代理域名白/黑名单与允许端口（1–65535）；触发提权确认 |
 
 审批管道里另有 `rules.create/list/disable`、`maintenance.run`、`status`：控制台 M4 没用到（规则管理在 M8 完整界面），Shell 的白名单**不要**放进这几个。
 
@@ -102,6 +105,16 @@
 | `spend.revoke_override` | 新增。`BudgetController.RevokeTemporaryOverride()` |
 | `models.get` | 新增。读 `LlmRouterConfig`，三档按 `TriageEndpointId / MainEndpointId / DeepEndpointId` 展开成 `tiers`；`key_status` 由 `EncryptedApiKey`（`stored`）/`ApiKeyEnvVar`（`env`）推出。**绝不返回 `EncryptedApiKey`** |
 | `models.set` | 新增。`key.action = set` 时用 `DpapiSecretProtector` 加密后落盘，明文用完即丢、不写日志；`keep` 保留原值；`env` 只存变量名；`clear` 两者都清。`config: null` 清空这一档。**写入前按模型接口地址规则检查 `base_url`**（M4 收尾），不符合就拒绝，原有配置不变 |
+| `skills.list` | M6-4 新增。按 `status` / `name` / `limit` 列出技能轻量索引（不含正文） |
+| `skills.get` | M6-4 新增。按 `skill_id` 或 `name` 按需读取技能完整正文与审计信息 |
+| `skills.approve` | M6-4 新增。批准 `pending_approval` 受污染技能转正为 `active`（旧版自动归档） |
+| `skills.reject` | M6-4 新增。拒绝 `pending_approval` 技能并归档记录原因 |
+| `skills.archive` | M6-4 新增。归档已有技能（只追加账本，绝不物理删除） |
+| `skills.ledger` | M6-4 新增。查询只追加技能审计账本 |
+| `deliverables.list` | M6-4 新增。按 `status` / `limit` 列出成果交付卡片 |
+| `deliverables.get` | M6-4 新增。按 `deliverable_id` 查询成果卡片详情 |
+| `deliverables.approve` | M6-4 新增。复核源文件 SHA-256 并安全不覆盖复制到成果目录 |
+| `deliverables.reject` | M6-4 新增。拒绝成果卡片并写入账本 |
 
 `models.set_reviewer`（「审查模型用大脑的哪一档」）在 M4 收尾**作废**：审查模型改成 Guard 自己的一套独立配置，见 3.1 的 `reviewer.get` / `reviewer.set`。
 
