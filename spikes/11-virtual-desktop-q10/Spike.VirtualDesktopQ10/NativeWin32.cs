@@ -191,8 +191,9 @@ internal static class NativeWin32
     internal static List<IntPtr> EnumerateDesktopWindowsForPid(IntPtr hDesktop, int pid)
     {
         var matches = new List<IntPtr>();
-        EnumWindowsProc callback = (hWnd, _) =>
+        EnumWindowsProc callback = (hWnd, lParam) =>
         {
+            _ = lParam;
             _ = GetWindowThreadProcessId(hWnd, out var winPid);
             if ((int)winPid == pid && IsWindowVisible(hWnd))
             {
