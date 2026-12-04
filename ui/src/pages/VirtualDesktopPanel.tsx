@@ -44,14 +44,23 @@ const useStyles = makeStyles({
 
 const POLL_INTERVAL_MS = 1500;
 
+type GuardVirtualDesktopFrame = VirtualDesktopFrame & {
+  has_frame?: boolean;
+  image_data_url?: string | null;
+};
+
 function resolveFrameImageSrc(frame: VirtualDesktopFrame | null): string | null {
-  if (!frame || !frame.available) return null;
-  if (frame.data_url && frame.data_url.startsWith('data:image/')) {
-    return frame.data_url;
+  if (!frame) return null;
+  const f = frame as GuardVirtualDesktopFrame;
+  const isAvailable = f.available ?? f.has_frame;
+  if (!isAvailable) return null;
+  const directUrl = f.image_data_url ?? f.data_url;
+  if (directUrl && directUrl.startsWith('data:image/')) {
+    return directUrl;
   }
-  if (frame.image_base64) {
-    const mime = frame.mime_type && frame.mime_type.startsWith('image/') ? frame.mime_type : 'image/png';
-    return `data:${mime};base64,${frame.image_base64}`;
+  if (f.image_base64) {
+    const mime = f.mime_type && f.mime_type.startsWith('image/') ? f.mime_type : 'image/png';
+    return `data:${mime};base64,${f.image_base64}`;
   }
   return null;
 }
