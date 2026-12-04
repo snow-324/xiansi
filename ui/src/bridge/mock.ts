@@ -920,6 +920,101 @@ export class MockBridge implements Bridge {
         d.resolution_reason = typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : 'rejected_by_user';
         return { deliverable: d };
       }
+
+      // ---------------------------------------------------------------- VD-2：虚拟桌面只读画中画与控制
+      case 'vd.status':
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_args', 'vd.status takes no arguments');
+        return { ...this.data.virtualDesktopStatus };
+      case 'vd.frame': {
+        this.guardReady();
+        const keys = Object.keys(p);
+        if (keys.some((k) => k !== 'max_width')) this.fail('invalid_args', 'unexpected argument for vd.frame');
+        if (p.max_width !== undefined) {
+          const mw = p.max_width;
+          if (typeof mw !== 'number' || !Number.isInteger(mw) || mw < 320 || mw > 1920) {
+            this.fail('invalid_args', 'max_width must be an integer between 320 and 1920');
+          }
+        }
+        return { ...this.data.virtualDesktopFrame };
+      }
+      case 'vd.pause': {
+        this.guardReady();
+        const keys = Object.keys(p);
+        if (keys.some((k) => k !== 'reason')) this.fail('invalid_args', 'unexpected argument for vd.pause');
+        if (p.reason !== undefined && (typeof p.reason !== 'string' || p.reason.length > 200)) {
+          this.fail('invalid_args', 'reason must be a string up to 200 chars');
+        }
+        const nowIso = this.now().toISOString();
+        this.data.virtualDesktopStatus.paused = true;
+        this.data.virtualDesktopStatus.updated_at = nowIso;
+        return {
+          ok: true,
+          active: this.data.virtualDesktopStatus.active,
+          paused: true,
+          session_id: this.data.virtualDesktopStatus.session_id,
+          reason: typeof p.reason === 'string' ? p.reason : null,
+          updated_at: nowIso,
+        };
+      }
+      case 'vd.resume':
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_args', 'vd.resume takes no arguments');
+        {
+          const nowIso = this.now().toISOString();
+          this.data.virtualDesktopStatus.paused = false;
+          this.data.virtualDesktopStatus.updated_at = nowIso;
+          return {
+            ok: true,
+            active: this.data.virtualDesktopStatus.active,
+            paused: false,
+            session_id: this.data.virtualDesktopStatus.session_id,
+            updated_at: nowIso,
+          };
+        }
+      case 'vd.stop': {
+        this.guardReady();
+        const keys = Object.keys(p);
+        if (keys.some((k) => k !== 'reason')) this.fail('invalid_args', 'unexpected argument for vd.stop');
+        if (p.reason !== undefined && (typeof p.reason !== 'string' || p.reason.length > 200)) {
+          this.fail('invalid_args', 'reason must be a string up to 200 chars');
+        }
+        const nowIso = this.now().toISOString();
+        this.data.virtualDesktopStatus = {
+          active: false,
+          paused: false,
+          session_id: null,
+          target_app: null,
+          window_title: null,
+          last_snapshot_id: null,
+          frame_count: 0,
+          last_action: null,
+          last_error: null,
+          updated_at: nowIso,
+        };
+        this.data.virtualDesktopFrame = {
+          available: false,
+          session_id: null,
+          snapshot_id: null,
+          frame_path: null,
+          mime_type: 'image/svg+xml',
+          data_url: null,
+          image_base64: null,
+          width: 0,
+          height: 0,
+          sha256: null,
+          window_title: null,
+          captured_at: null,
+        };
+        return {
+          ok: true,
+          active: false,
+          paused: false,
+          session_id: null,
+          reason: typeof p.reason === 'string' ? p.reason : null,
+          updated_at: nowIso,
+        };
+      }
       case '__unused_reviewer_set_tail' as MethodName: {
         this.guardReady();
         const next = this.reviewerSet(p);

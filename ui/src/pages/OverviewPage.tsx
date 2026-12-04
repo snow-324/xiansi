@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Button,
   Dialog,
@@ -18,7 +18,7 @@ import {
   Text,
   tokens,
 } from '@fluentui/react-components';
-import type { ActivityMode, IntegrityVerifyResult, Overview, SpendThresholdName } from '../bridge/contract';
+import type { ActivityMode, IntegrityVerifyResult, Overview, SpendThresholdName, VirtualDesktopStatus } from '../bridge/contract';
 import { useAction, useBridge } from '../bridge/react';
 import { KeyValues, Section } from '../components/Section';
 import { PermissionModePanel } from '../components/PermissionModePanel';
@@ -54,6 +54,28 @@ const useStyles = makeStyles({
 
 export function OverviewPage({ overview, onOpen }: { overview: Overview | null; onOpen: (p: PageName) => void }) {
   const s = useStyles();
+  const bridge = useBridge();
+  const [vdStatus, setVdStatus] = useState<VirtualDesktopStatus | null>(null);
+
+  useEffect(() => {
+    if (!overview?.connections.guard) {
+      setVdStatus(null);
+      return;
+    }
+    let cancelled = false;
+    void bridge
+      .call('vd.status', {})
+      .then((res) => {
+        if (!cancelled) setVdStatus(res);
+      })
+      .catch(() => {
+        if (!cancelled) setVdStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, overview?.connections.guard, overview?.generated_at]);
+
   if (!overview) return <Spinner label="正在读取状态…" />;
   const o = overview;
   return (
@@ -200,6 +222,36 @@ export function OverviewPage({ overview, onOpen }: { overview: Overview | null; 
                 <UntrustedText text={o.outbound_proxy.proxy_url} path showWarnings={false} />
               ) : (
                 '未配置（直连）'
+              ),
+            ],
+          ]}
+        />
+      </Section>
+      <Section
+        title="虚拟桌面"
+        testId="virtual-desktop-section"
+        actions={
+          <Button size="small" appearance={vdStatus?.active ? 'primary' : 'secondary'} onClick={() => onOpen('virtual_desktop')}>
+            打开画中画
+          </Button>
+        }
+      >
+        <KeyValues
+          items={[
+            [
+              '会话状态',
+              <span data-testid="overview-vd-state">
+                {!vdStatus || !vdStatus.active ? '未启动' : vdStatus.paused ? '已暂停（Guard 拦截中）' : '运行中'}
+              </span>,
+            ],
+            [
+              '当前窗口',
+              vdStatus?.active && vdStatus.window_title ? (
+                <UntrustedText text={vdStatus.window_title} />
+              ) : vdStatus?.active && vdStatus.target_app ? (
+                <UntrustedText text={vdStatus.target_app} path showWarnings={false} />
+              ) : (
+                '—'
               ),
             ],
           ]}

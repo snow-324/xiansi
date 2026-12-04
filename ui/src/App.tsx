@@ -25,6 +25,7 @@ import { DeliverablesPanel } from './pages/DeliverablesPanel';
 import { JournalPage } from './pages/JournalPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { SkillsPanel } from './pages/SkillsPanel';
+import { VirtualDesktopPanel } from './pages/VirtualDesktopPanel';
 import { UntrustedText } from './text/UntrustedText';
 
 const useStyles = makeStyles({
@@ -74,7 +75,7 @@ const useStyles = makeStyles({
 /** 模拟场景工具条：只在 `npm run dev` 里存在，产物里这一行会被整个删掉。 */
 const DevToolbar = import.meta.env.DEV || import.meta.env.VITE_XIANSI_DEMO === '1' ? lazy(() => import('./components/DevToolbar')) : null;
 
-export type PageName = 'overview' | 'cards' | 'deliverables' | 'skills' | 'journal' | 'settings';
+export type PageName = 'overview' | 'cards' | 'deliverables' | 'virtual_desktop' | 'skills' | 'journal' | 'settings';
 
 export function App({ bridge }: { bridge: Bridge | null }) {
   const { theme } = useSystemTheme();
@@ -140,6 +141,7 @@ function Shell() {
             {pendingTotal > 0 && <CounterBadge count={pendingTotal} size="small" color="danger" aria-label={`${pendingTotal} 张待确认`} />}
           </Tab>
           <Tab value="deliverables">成果交付</Tab>
+          <Tab value="virtual_desktop">虚拟桌面</Tab>
           <Tab value="skills">技能管理</Tab>
           <Tab value="journal">思考日志</Tab>
           <Tab value="settings">设置</Tab>
@@ -178,6 +180,7 @@ function Shell() {
         {page === 'overview' && <OverviewPage overview={overview} onOpen={setPage} />}
         {page === 'cards' && <CardsPage />}
         {page === 'deliverables' && <DeliverablesPanel />}
+        {page === 'virtual_desktop' && <VirtualDesktopPanel overview={overview} />}
         {page === 'skills' && <SkillsPanel />}
         {page === 'journal' && <JournalPage />}
         {page === 'settings' && <SettingsPage overview={overview} />}

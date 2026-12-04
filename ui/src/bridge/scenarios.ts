@@ -11,6 +11,8 @@ import type {
   OutboundProxyConfig,
   SkillDetail,
   SkillLedgerEntry,
+  VirtualDesktopFrame,
+  VirtualDesktopStatus,
   WitnessConfig,
   ReviewerConfig,
   SpendStatus,
@@ -39,6 +41,8 @@ export const SCENARIOS = {
   m6_deliverables: 'M6 成果交付卡片',
   m6_tainted_skills: 'M6 受污染技能待审',
   m6_free_zone_warning: 'M6 自由区容量提醒',
+  vd_active_stream: 'VD-2 虚拟桌面活跃画中画',
+  vd_uia_unsupported: 'VD-2 虚拟桌面自绘界面降级',
 } as const;
 
 export type ScenarioName = keyof typeof SCENARIOS;
@@ -63,6 +67,13 @@ export interface MockData {
   skillLedger: SkillLedgerEntry[];
   deliverables: DeliverableCard[];
   tamperedDeliverableIds: string[];
+  virtualDesktopStatus: VirtualDesktopStatus;
+  virtualDesktopFrame: VirtualDesktopFrame;
+}
+
+function makeMockVdFrameSvg(title: string, subtitle: string, accent: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540"><rect width="960" height="540" fill="#18202c"/><rect x="48" y="36" width="864" height="468" rx="10" fill="#f8fafc" stroke="${accent}" stroke-width="3"/><rect x="48" y="36" width="864" height="44" rx="10" fill="${accent}"/><text x="72" y="64" fill="#ffffff" font-family="sans-serif" font-size="18" font-weight="600">${title}</text><text x="72" y="128" fill="#1e293b" font-family="sans-serif" font-size="22" font-weight="600">${subtitle}</text><rect x="72" y="164" width="816" height="296" rx="6" fill="#e2e8f0"/><text x="96" y="216" fill="#334155" font-family="monospace" font-size="16">Hidden Desktop PrintWindow(PW_RENDERFULLCONTENT) Read-Only Stream</text></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
 const iso = (d: Date) => d.toISOString();
@@ -827,6 +838,32 @@ export function buildScenario(name: ScenarioName, now: Date = new Date()): MockD
     skillLedger: defaultSkillLedger,
     deliverables: defaultDeliverables,
     tamperedDeliverableIds: [],
+    virtualDesktopStatus: {
+      active: false,
+      paused: false,
+      session_id: null,
+      target_app: null,
+      window_title: null,
+      last_snapshot_id: null,
+      frame_count: 0,
+      last_action: null,
+      last_error: null,
+      updated_at: iso(minutes(now, -10)),
+    },
+    virtualDesktopFrame: {
+      available: false,
+      session_id: null,
+      snapshot_id: null,
+      frame_path: null,
+      mime_type: 'image/svg+xml',
+      data_url: null,
+      image_base64: null,
+      width: 0,
+      height: 0,
+      sha256: null,
+      window_title: null,
+      captured_at: null,
+    },
   };
   const o = data.overview;
   switch (name) {
@@ -995,6 +1032,76 @@ export function buildScenario(name: ScenarioName, now: Date = new Date()): MockD
         kind: 'free_zone_size_warning',
         message: '自由区（D:\\Xiansi\\playground）当前占用 23.4 GB，已超过 20 GB 提醒线，建议有空时整理或清理旧实验文件。',
       });
+      break;
+    case 'vd_active_stream':
+      data.virtualDesktopStatus = {
+        active: true,
+        paused: false,
+        session_id: 'vd-sess-001',
+        target_app: 'notepad.exe',
+        window_title: '季度财务汇总 - 记事本',
+        last_snapshot_id: 'snap-0014',
+        frame_count: 14,
+        last_action: {
+          tool: 'vd_uia_action',
+          action: 'set_value',
+          element_id: 'edit-body',
+          status: 'ok',
+          summary: '已写入文本（ValuePattern）并回读确认',
+          at: iso(minutes(now, -1)),
+        },
+        last_error: null,
+        updated_at: iso(minutes(now, -1)),
+      };
+      data.virtualDesktopFrame = {
+        available: true,
+        session_id: 'vd-sess-001',
+        snapshot_id: 'snap-0014',
+        frame_path: 'D:\\Xiansi\\Data\\vd_frames\\vd-sess-001\\snap-0014.png',
+        mime_type: 'image/svg+xml',
+        data_url: makeMockVdFrameSvg('记事本 · 隐藏桌面只读画面', '季度财务汇总（UIA ValuePattern 已写入）', '#2563eb'),
+        image_base64: null,
+        width: 960,
+        height: 540,
+        sha256: SHA_A,
+        window_title: '季度财务汇总 - 记事本',
+        captured_at: iso(minutes(now, -1)),
+      };
+      break;
+    case 'vd_uia_unsupported':
+      data.virtualDesktopStatus = {
+        active: true,
+        paused: false,
+        session_id: 'vd-sess-002',
+        target_app: 'canvas-editor.exe',
+        window_title: '自绘工作台 <b>预览</b>\u202E',
+        last_snapshot_id: 'snap-0003',
+        frame_count: 3,
+        last_action: {
+          tool: 'vd_uia_tree',
+          action: 'inspect',
+          status: 'error',
+          error_code: 'uia_unsupported_surface',
+          summary: 'uia_unsupported_surface: 控件树为空（自绘 Canvas 界面）',
+          at: iso(minutes(now, -1)),
+        },
+        last_error: 'uia_unsupported_surface',
+        updated_at: iso(minutes(now, -1)),
+      };
+      data.virtualDesktopFrame = {
+        available: true,
+        session_id: 'vd-sess-002',
+        snapshot_id: 'snap-0003',
+        frame_path: 'D:\\Xiansi\\Data\\vd_frames\\vd-sess-002\\snap-0003.png',
+        mime_type: 'image/svg+xml',
+        data_url: makeMockVdFrameSvg('自绘 Canvas 窗口 · 只读画面', 'UIA 控件树为空（uia_unsupported_surface）', '#d97706'),
+        image_base64: null,
+        width: 960,
+        height: 540,
+        sha256: SHA_B,
+        window_title: '自绘工作台 <b>预览</b>\u202E',
+        captured_at: iso(minutes(now, -1)),
+      };
       break;
   }
   return data;
