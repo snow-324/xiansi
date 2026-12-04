@@ -26,6 +26,8 @@ public sealed partial class GuardEngine
 
     private readonly ConcurrentDictionary<string, ManagedBrowserSession> _browserSessions = new(StringComparer.Ordinal);
     private readonly Lock _browserStateLock = new();
+    private DateTimeOffset? _lastBrowserScreenshotAt;
+    private int _browserScreenshotCount;
 
     internal int ActiveBrowserSessionCount => _browserSessions.Count;
 
@@ -71,7 +73,7 @@ public sealed partial class GuardEngine
         try { session.ProxySession.Dispose(); } catch { }
         try { session.SessionCts.Dispose(); } catch { }
 
-        if (session.IsTemporaryDir && Directory.Exists(session.UserDataDir))
+        if (session.IsTemporaryDir && Directory.Exists(session.UserDataDir) && !HasReparsePointInPath(session.UserDataDir))
         {
             try
             {
@@ -93,8 +95,7 @@ public sealed partial class GuardEngine
             return _settings.BrowserTempRoot;
         }
 
-        var freeRoot = _config.Zones.Free.FirstOrDefault() ?? Path.GetTempPath();
-        return Path.Combine(freeRoot, ".xiansi-browser-tmp");
+        return Path.Combine(Path.GetFullPath(_settings.DataDir), "browser_explore_tmp");
     }
 
     private string ResolveBrowserScreenshotDir()
@@ -155,11 +156,36 @@ public sealed partial class GuardEngine
         }
         else
         {
-            userDataDir = Path.Combine(ResolveExploreBrowserTempRoot(), $"explore-{sessionId}");
+            var freeRoot = _config.Zones.Free.FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(freeRoot) && IsReparsePointEntry(Path.Combine(freeRoot, ".xiansi-browser-tmp")))
+            {
+                errorCode = "reparse_point_denied";
+                return null;
+            }
+
+            var tempRoot = ResolveExploreBrowserTempRoot();
+            if (HasReparsePointInPath(tempRoot))
+            {
+                errorCode = "reparse_point_denied";
+                return null;
+            }
+
+            userDataDir = Path.Combine(tempRoot, $"explore-{sessionId}");
             isTemp = true;
         }
 
+        if (HasReparsePointInPath(userDataDir))
+        {
+            errorCode = "reparse_point_denied";
+            return null;
+        }
+
         Directory.CreateDirectory(userDataDir);
+        if (HasReparsePointInPath(userDataDir))
+        {
+            errorCode = "reparse_point_denied";
+            return null;
+        }
         var proxySession = _outboundProxy.CreateSession(sessionId, BrowserPolicy.ToProxyProfile(profile), rules);
         var created = new ManagedBrowserSession
         {
@@ -346,24 +372,48 @@ public sealed partial class GuardEngine
 
             driver = _svc.BrowserDriver!;
             var rules = _proxyRulesStore.LoadOrDefault();
-            var acquired = AcquireOrCreateBrowserSession(profile, requestedSessionId, rules, out var sessErr);
-            if (acquired == null)
+
+            // RT-M6-08②：先查已有会话（不新建）并校验目标 URL，非法 URL 绝不泄漏新会话与代理令牌
+            string? existingLastUrl = null;
+            if (!string.IsNullOrWhiteSpace(requestedSessionId))
             {
-                return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied(sessErr ?? "browser_session_error"));
+                if (!_browserSessions.TryGetValue(requestedSessionId, out var existing))
+                {
+                    return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied("browser_session_not_found"));
+                }
+
+                if (existing.Profile != profile)
+                {
+                    return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied("browser_profile_mismatch"));
+                }
+
+                if (existing.ProxySession.IsRevoked)
+                {
+                    return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied("browser_session_revoked"));
+                }
+
+                existingLastUrl = existing.LastUrl;
             }
 
-            session = acquired;
-            var targetUrl = !string.IsNullOrWhiteSpace(rawUrl) ? rawUrl : session.LastUrl;
+            var targetUrl = !string.IsNullOrWhiteSpace(rawUrl) ? rawUrl : existingLastUrl;
             urlDecision = BrowserPolicy.EvaluateUrl(profile, targetUrl, rules, _settings.AllowLoopbackHttpForBrowserTest);
             if (!urlDecision.Allowed)
             {
                 return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied(urlDecision.Code));
             }
 
+            // RT-M6-01b：落盘截图前校验截图目录无重解析点（防自由区 Junction 逃逸）
+            var shotDir = ResolveBrowserScreenshotDir();
+            if (HasReparsePointInPath(shotDir))
+            {
+                return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied("reparse_point_denied", "screenshot directory contains reparse point"));
+            }
+
+            // RT-M6-02：截图限帧与单周期配额在 GuardEngine 维度统一计数（与单个 session_id 和 browser_close 解耦）
             var now = Now;
             lock (_browserStateLock)
             {
-                var rate = BrowserPolicy.EvaluateScreenshotRate(now, session.LastScreenshotAt, session.ScreenshotCount, _settings.BrowserScreenshotLimits);
+                var rate = BrowserPolicy.EvaluateScreenshotRate(now, _lastBrowserScreenshotAt, _browserScreenshotCount, _settings.BrowserScreenshotLimits);
                 if (!rate.Allowed)
                 {
                     var denyObj = new JsonObject
@@ -371,15 +421,28 @@ public sealed partial class GuardEngine
                         ["ok"] = false,
                         ["code"] = rate.Code,
                         ["retry_after_ms"] = (long)Math.Ceiling(rate.RetryAfter.TotalMilliseconds),
-                        ["session_id"] = session.SessionId,
+                        ["session_id"] = requestedSessionId ?? string.Empty,
                     };
                     return FinalizeToolUnderGate(def.Name, args, ctx, new ToolOutcome(true, denyObj));
                 }
 
+                var acquired = AcquireOrCreateBrowserSession(profile, requestedSessionId, rules, out var sessErr);
+                if (acquired == null)
+                {
+                    return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied(sessErr ?? "browser_session_error"));
+                }
+
+                session = acquired;
+                Directory.CreateDirectory(shotDir);
+                if (HasReparsePointInPath(shotDir))
+                {
+                    return FinalizeToolUnderGate(def.Name, args, ctx, ToolOutcome.Denied("reparse_point_denied", "screenshot directory contains reparse point"));
+                }
+
+                _lastBrowserScreenshotAt = now;
+                _browserScreenshotCount++;
                 session.LastScreenshotAt = now;
                 session.ScreenshotCount++;
-                var shotDir = ResolveBrowserScreenshotDir();
-                Directory.CreateDirectory(shotDir);
                 outputPath = Path.Combine(shotDir, $"shot-{session.SessionId}-{session.ScreenshotCount:D3}.png");
             }
         }

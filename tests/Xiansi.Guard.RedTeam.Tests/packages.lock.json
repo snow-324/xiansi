@@ -298,6 +298,17 @@
       "xiansi.common": {
         "type": "Project"
       },
+      "xiansi.core": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.Data.Sqlite": "[10.0.15, )",
+          "Microsoft.Extensions.AI": "[11.0.1, )",
+          "ModelContextProtocol.Core": "[2.4.0, )",
+          "Xiansi.Common": "[1.0.0, )",
+          "Xiansi.Llm": "[1.0.0, )",
+          "sqlite-vec": "[0.1.7-alpha.2.1, )"
+        }
+      },
       "xiansi.guard": {
         "type": "Project",
         "dependencies": {
@@ -392,6 +403,12 @@
         "dependencies": {
           "System.ClientModel": "1.16.0"
         }
+      },
+      "sqlite-vec": {
+        "type": "CentralTransitive",
+        "requested": "[0.1.7-alpha.2.1, )",
+        "resolved": "0.1.7-alpha.2.1",
+        "contentHash": "JCN6wMW9cX7e6tO6BZRBEdLT1qq8cRlQ5AdPvl6ZRjTKOJ2JjQXYI+wIAMb4EOXiDbbpt0IIv5rkkbPOMlrkRQ=="
       }
     }
   }

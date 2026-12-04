@@ -1536,9 +1536,9 @@ public static partial class BridgeValidator
             foreach (var item in portsElem.EnumerateArray())
             {
                 count++;
-                if (count > 64)
+                if (count > 16)
                 {
-                    return "allowed_ports 最多包含 64 个端口";
+                    return "allowed_ports 最多包含 16 个端口";
                 }
 
                 if (!TryGetExactInt64(item, out var port) || port < 1 || port > 65535)

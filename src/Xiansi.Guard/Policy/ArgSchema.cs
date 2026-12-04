@@ -10,6 +10,7 @@ public enum ArgType
     Boolean,
     StringArray,
     Number,
+    IntOrStringArray,
 }
 
 /// <summary>单个参数的约束。</summary>
@@ -133,6 +134,51 @@ public sealed class ArgSchema
                     {
                         return e;
                     }
+                }
+
+                return null;
+
+            case ArgType.IntOrStringArray:
+                if (v.ValueKind != JsonValueKind.Array)
+                {
+                    return "arg_type";
+                }
+
+                var mixedCount = v.GetArrayLength();
+                if (mixedCount < spec.MinItems)
+                {
+                    return "arg_too_few_items";
+                }
+
+                if (mixedCount > spec.MaxItems)
+                {
+                    return "arg_too_many_items";
+                }
+
+                foreach (var item in v.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Number && item.TryGetInt64(out var num))
+                    {
+                        if (num < spec.Min || num > spec.Max)
+                        {
+                            return "arg_range";
+                        }
+
+                        continue;
+                    }
+
+                    if (item.ValueKind == JsonValueKind.String)
+                    {
+                        var se = CheckString(spec, item.GetString()!);
+                        if (se != null)
+                        {
+                            return se;
+                        }
+
+                        continue;
+                    }
+
+                    return "arg_type";
                 }
 
                 return null;

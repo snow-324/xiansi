@@ -243,6 +243,12 @@ public sealed class GuardOutboundProxy : IProxySessionHost, IAsyncDisposable, ID
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, activeConn.Cts.Token);
                 var ct = linkedCts.Token;
 
+                if (head.HasProtocolViolation)
+                {
+                    await DenyAsync(clientStream, 403, "invalid_http_control_chars", ct).ConfigureAwait(false);
+                    return;
+                }
+
                 bool isConnect = string.Equals(method, "CONNECT", StringComparison.OrdinalIgnoreCase);
                 string rawHost;
                 string? originPath = null;
@@ -777,7 +783,61 @@ public sealed class GuardOutboundProxy : IProxySessionHost, IAsyncDisposable, ID
         string HttpVersion,
         Dictionary<string, List<string>> Headers,
         List<(string Name, string Value)> RawHeaders,
-        byte[] TrailingBytes);
+        byte[] TrailingBytes,
+        bool HasProtocolViolation);
+
+    private static bool ContainsBareCrOrLfOrIllegalControl(string headText)
+    {
+        for (int i = 0; i < headText.Length; i++)
+        {
+            var ch = headText[i];
+            if (ch == '\r')
+            {
+                if (i + 1 >= headText.Length || headText[i + 1] != '\n')
+                {
+                    return true;
+                }
+
+                i++;
+                continue;
+            }
+
+            if (ch == '\n')
+            {
+                return true;
+            }
+
+            if ((ch < 0x20 && ch != '\t') || ch >= 0x7F)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsValidAsciiPrintableToken(string s, bool allowSpace = false)
+    {
+        if (string.IsNullOrEmpty(s))
+        {
+            return false;
+        }
+
+        foreach (var ch in s)
+        {
+            if (allowSpace && ch is ' ' or '\t')
+            {
+                continue;
+            }
+
+            if (ch < 0x21 || ch >= 0x7F)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     private static async Task<HttpRequestHead?> ReadHttpRequestHeadAsync(Stream stream, int maxBytes, CancellationToken ct)
     {
@@ -809,6 +869,7 @@ public sealed class GuardOutboundProxy : IProxySessionHost, IAsyncDisposable, ID
         var headText = Encoding.ASCII.GetString(buf, 0, headerEnd);
         var trailingLen = total - (headerEnd + 4);
         var trailing = trailingLen > 0 ? buf.AsSpan(headerEnd + 4, trailingLen).ToArray() : [];
+        var hasViolation = ContainsBareCrOrLfOrIllegalControl(headText);
 
         var lines = headText.Split("\r\n");
         if (lines.Length == 0)
@@ -820,6 +881,13 @@ public sealed class GuardOutboundProxy : IProxySessionHost, IAsyncDisposable, ID
         if (reqParts.Length < 3)
         {
             return null;
+        }
+
+        if (!IsValidAsciiPrintableToken(reqParts[0])
+            || !IsValidAsciiPrintableToken(reqParts[1])
+            || !IsValidAsciiPrintableToken(reqParts[2]))
+        {
+            hasViolation = true;
         }
 
         var headers = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
@@ -835,11 +903,17 @@ public sealed class GuardOutboundProxy : IProxySessionHost, IAsyncDisposable, ID
             var colon = line.IndexOf(':');
             if (colon <= 0)
             {
+                hasViolation = true;
                 continue;
             }
 
             var name = line[..colon].Trim();
             var value = line[(colon + 1)..].Trim();
+            if (!IsValidAsciiPrintableToken(name) || (value.Length > 0 && !IsValidAsciiPrintableToken(value, allowSpace: true)))
+            {
+                hasViolation = true;
+            }
+
             rawHeaders.Add((name, value));
             if (!headers.TryGetValue(name, out var list))
             {
@@ -850,7 +924,7 @@ public sealed class GuardOutboundProxy : IProxySessionHost, IAsyncDisposable, ID
             list.Add(value);
         }
 
-        return new HttpRequestHead(reqParts[0], reqParts[1], reqParts[2], headers, rawHeaders, trailing);
+        return new HttpRequestHead(reqParts[0], reqParts[1], reqParts[2], headers, rawHeaders, trailing, hasViolation);
     }
 
     internal static int IndexOfHeaderEnd(ReadOnlySpan<byte> span)

@@ -52,7 +52,8 @@ public sealed partial class ChromiumHeadlessDriver : IBrowserDriver
 
         if (!ok || exitCode != 0)
         {
-            return new BrowserPageResult(false, url, string.Empty, string.Empty, 0, "browser_navigation_failed", $"exit={exitCode} {stderr}");
+            var errCode = stderr == "browser_job_assign_failed" ? "browser_job_assign_failed" : "browser_navigation_failed";
+            return new BrowserPageResult(false, url, string.Empty, string.Empty, 0, errCode, $"exit={exitCode} {stderr}");
         }
 
         var (title, plainText) = ExtractTitleAndTextFromHtml(stdout);
@@ -104,7 +105,8 @@ public sealed partial class ChromiumHeadlessDriver : IBrowserDriver
 
         if (!ok || exitCode != 0 || !File.Exists(outputFilePath))
         {
-            return new BrowserScreenshotResult(false, string.Empty, 0, 0, 0, string.Empty, "browser_screenshot_failed", $"exit={exitCode} {stderr}");
+            var errCode = stderr == "browser_job_assign_failed" ? "browser_job_assign_failed" : "browser_screenshot_failed";
+            return new BrowserScreenshotResult(false, string.Empty, 0, 0, 0, string.Empty, errCode, $"exit={exitCode} {stderr}");
         }
 
         var fileBytes = await File.ReadAllBytesAsync(outputFilePath, ct).ConfigureAwait(false);
@@ -159,7 +161,12 @@ public sealed partial class ChromiumHeadlessDriver : IBrowserDriver
                 return (false, string.Empty, "process_start_returned_null", -1, false, false);
             }
 
-            job.TryAssign(proc);
+            if (!job.HasJob || !job.TryAssign(proc))
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                return (false, string.Empty, "browser_job_assign_failed", -1, false, false);
+            }
+
             _active[id] = (proc, job);
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);

@@ -267,6 +267,12 @@ public static class ProxyPolicy
                 return true;
             }
 
+            if (IsIpv6TransitionOrDeprecatedReserved(b, out var extraReason))
+            {
+                reason = extraReason;
+                return true;
+            }
+
             reason = string.Empty;
             return false;
         }
@@ -374,6 +380,49 @@ public static class ProxyPolicy
     private static bool IsIpv6DiscardPrefix(byte[] b) =>
         b[0] == 0x01 && b[1] == 0x00 && b[2] == 0 && b[3] == 0 &&
         b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0;
+
+    private static bool IsIpv6TransitionOrDeprecatedReserved(byte[] b, out string reason)
+    {
+        ReadOnlySpan<byte> s = b;
+        if (s[..12].SequenceEqual((ReadOnlySpan<byte>)[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+        {
+            reason = "ipv6_ipv4_compatible_deprecated";
+            return true;
+        }
+
+        if (s[..2].SequenceEqual((ReadOnlySpan<byte>)[0x20, 0x02]))
+        {
+            reason = "ipv6_6to4_2002_16";
+            return true;
+        }
+
+        if (s[..6].SequenceEqual((ReadOnlySpan<byte>)[0x00, 0x64, 0xFF, 0x9B, 0x00, 0x01]))
+        {
+            reason = "ipv6_nat64_local_64_ff9b_1_48";
+            return true;
+        }
+
+        if (s[..12].SequenceEqual((ReadOnlySpan<byte>)[0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0]))
+        {
+            reason = "ipv6_ipv4_translated_rfc2765";
+            return true;
+        }
+
+        if (s[..4].SequenceEqual((ReadOnlySpan<byte>)[0x20, 0x01, 0x00, 0x00]))
+        {
+            reason = "ipv6_teredo_2001_0_32";
+            return true;
+        }
+
+        if (b[0] == 0xFE && (b[1] & 0xC0) == 0xC0)
+        {
+            reason = "ipv6_site_local_fec0_10";
+            return true;
+        }
+
+        reason = string.Empty;
+        return false;
+    }
 
     private static bool IsForbiddenIpv4(IPAddress ipv4, out string reason)
     {
