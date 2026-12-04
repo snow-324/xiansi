@@ -267,6 +267,7 @@ export function MemoryPage() {
           <div className={s.col}>
             {history.map((h) => {
               const isHead = currentCommit === h.commit;
+              const filesChangedCount = Array.isArray(h.files_changed) ? h.files_changed.length : h.files_changed;
               return (
                 <Card key={h.commit} className={s.card} data-testid={`memory-commit-${h.commit.slice(0, 7)}`}>
                   <div className={s.row}>
@@ -279,7 +280,7 @@ export function MemoryPage() {
                       </Badge>
                     )}
                     <Text size={200} className={s.hint}>
-                      {formatTime(h.timestamp)} · 变更 {h.files_changed} 个文件
+                      {formatTime(h.timestamp)} · 变更 {filesChangedCount} 个文件
                     </Text>
                     {!isHead && (
                       <Button
