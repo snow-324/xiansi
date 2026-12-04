@@ -5,6 +5,8 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Xiansi.Core.Cycles;
 using Xiansi.Core.Deliverables;
+using Xiansi.Core.Memory;
+using Xiansi.Core.Modes;
 using Xiansi.Core.Skills;
 using Xiansi.Llm;
 
@@ -34,6 +36,12 @@ public sealed partial class CoreRequestHandler
     private readonly LlmConfigStore _configStore;
     private readonly SkillStore? _skills;
     private readonly DeliverableStore? _deliverables;
+    private readonly MemoryStore? _memory;
+    private readonly CoreMemoryGitStore? _coreMemory;
+    private readonly GameListStore? _gameList;
+    private readonly Func<int>? _builtinGameCount;
+    private readonly Func<string?>? _activeGameProvider;
+    private readonly TimeProvider _clock;
 
     public CoreRequestHandler(
         CycleStore cycles,
@@ -41,7 +49,13 @@ public sealed partial class CoreRequestHandler
         LlmRouter llm,
         LlmConfigStore configStore,
         SkillStore? skills = null,
-        DeliverableStore? deliverables = null)
+        DeliverableStore? deliverables = null,
+        MemoryStore? memory = null,
+        CoreMemoryGitStore? coreMemory = null,
+        GameListStore? gameList = null,
+        Func<int>? builtinGameCount = null,
+        Func<string?>? activeGameProvider = null,
+        TimeProvider? clock = null)
     {
         _cycles = cycles;
         _budget = budget;
@@ -49,6 +63,12 @@ public sealed partial class CoreRequestHandler
         _configStore = configStore;
         _skills = skills;
         _deliverables = deliverables;
+        _memory = memory;
+        _coreMemory = coreMemory ?? memory?.CoreMemory;
+        _gameList = gameList;
+        _builtinGameCount = builtinGameCount;
+        _activeGameProvider = activeGameProvider;
+        _clock = clock ?? TimeProvider.System;
     }
 
     public CoreRequestOutcome Handle(string method, JsonObject? args)
@@ -75,6 +95,11 @@ public sealed partial class CoreRequestHandler
                 "deliverables.get" => HandleDeliverablesGet(p),
                 "deliverables.approve" => HandleDeliverablesApprove(p),
                 "deliverables.reject" => HandleDeliverablesReject(p),
+                "memory.list" => HandleMemoryList(p),
+                "memory.history" => HandleMemoryHistory(p),
+                "memory.rollback" => HandleMemoryRollback(p),
+                "games.list" => HandleGamesList(p),
+                "games.set" => HandleGamesSet(p),
                 _ => CoreRequestOutcome.Failure("unknown_method", method),
             };
         }
@@ -1201,6 +1226,386 @@ public sealed partial class CoreRequestHandler
             ["resolved_at"] = c.ResolvedAt?.ToString("O"),
             ["resolution_reason"] = c.ResolutionReason,
         };
+    }
+
+    // ------------------------------------------------------------------ memory.* & games.* (M8-2)
+
+    private sealed record MemoryListRow(
+        string Id,
+        string Layer,
+        string Title,
+        string Preview,
+        string FullText,
+        string Source,
+        bool Tainted,
+        DateTimeOffset UpdatedAt);
+
+    private CoreRequestOutcome HandleMemoryList(JsonObject p)
+    {
+        if (_memory == null && _coreMemory == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "记忆系统未启用");
+        }
+
+        var layer = "all";
+        if (p["layer"] is { } layerNode)
+        {
+            if (!TryGetString(layerNode, out var layerStr)
+                || layerStr is not ("core" or "episodic" or "semantic" or "all"))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "layer 必须是 core / episodic / semantic / all");
+            }
+
+            layer = layerStr;
+        }
+
+        string? query = null;
+        if (p["query"] is { } qNode)
+        {
+            if (!TryGetString(qNode, out var qStr) || qStr.Length > 200)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "query 必须是长度不超过 200 的字符串");
+            }
+
+            if (!string.IsNullOrWhiteSpace(qStr))
+            {
+                query = qStr.Trim();
+            }
+        }
+
+        var taintedOnly = false;
+        if (p["tainted_only"] is { } tNode)
+        {
+            if (tNode is not JsonValue tv || !tv.TryGetValue<bool>(out taintedOnly))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "tainted_only 必须是布尔值");
+            }
+        }
+
+        var limit = 50;
+        if (p["limit"] is { } limNode)
+        {
+            if (!TryGetInt(limNode, out var l) || l < 1 || l > 200)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "limit 必须是 1–200 的整数");
+            }
+
+            limit = l;
+        }
+
+        var rows = new List<MemoryListRow>();
+
+        if ((layer is "all" or "core") && _coreMemory != null)
+        {
+            var content = _coreMemory.ReadAll();
+            var latestCommit = _coreMemory.DetailedHistory(1).FirstOrDefault();
+            var updatedAt = latestCommit?.Timestamp
+                ?? (File.Exists(_coreMemory.CoreFilePath)
+                    ? new DateTimeOffset(File.GetLastWriteTimeUtc(_coreMemory.CoreFilePath), TimeSpan.Zero)
+                    : _clock.GetUtcNow());
+            rows.Add(new MemoryListRow(
+                Id: "core:CORE.md",
+                Layer: "core",
+                Title: CoreMemoryGitStore.CoreFileName,
+                Preview: TruncatePreview(content, 240),
+                FullText: content,
+                Source: "user_said",
+                Tainted: false,
+                UpdatedAt: updatedAt));
+        }
+
+        if ((layer is "all" or "episodic") && _memory != null)
+        {
+            foreach (var ep in _memory.RecentEpisodes(500))
+            {
+                rows.Add(new MemoryListRow(
+                    Id: "episode:" + ep.CycleId,
+                    Layer: "episodic",
+                    Title: $"周期 {ep.CycleId}（{ep.Source}）",
+                    Preview: TruncatePreview(ep.Summary, 240),
+                    FullText: ep.Summary,
+                    Source: MapProvenance(ep.Provenance),
+                    Tainted: ep.Tainted,
+                    UpdatedAt: ep.CreatedAt));
+            }
+        }
+
+        if ((layer is "all" or "semantic") && _memory != null)
+        {
+            foreach (var f in _memory.ActiveFacts())
+            {
+                rows.Add(new MemoryListRow(
+                    Id: "fact:" + f.Id,
+                    Layer: "semantic",
+                    Title: f.Subject,
+                    Preview: TruncatePreview(f.Fact, 240),
+                    FullText: $"{f.Subject} {f.Fact}",
+                    Source: MapProvenance(f.Provenance),
+                    Tainted: f.Tainted,
+                    UpdatedAt: f.UpdatedAt));
+            }
+
+            foreach (var pr in _memory.ActiveProjects())
+            {
+                var body = string.IsNullOrWhiteSpace(pr.ProgressNote) ? pr.Goal : $"{pr.Goal} {pr.ProgressNote}";
+                rows.Add(new MemoryListRow(
+                    Id: "project:" + pr.Id,
+                    Layer: "semantic",
+                    Title: pr.Title,
+                    Preview: TruncatePreview(body, 240),
+                    FullText: $"{pr.Title} {body}",
+                    Source: MapProvenance(pr.Provenance),
+                    Tainted: pr.Tainted,
+                    UpdatedAt: pr.UpdatedAt));
+            }
+
+            foreach (var l in _memory.ActiveLessons(500))
+            {
+                rows.Add(new MemoryListRow(
+                    Id: "lesson:" + l.Id,
+                    Layer: "semantic",
+                    Title: "经验教训",
+                    Preview: TruncatePreview(l.Lesson, 240),
+                    FullText: $"{l.Lesson} {l.Evidence}",
+                    Source: MapProvenance(l.Provenance),
+                    Tainted: l.Tainted,
+                    UpdatedAt: l.CreatedAt));
+            }
+
+            foreach (var st in _memory.PendingPromotions())
+            {
+                rows.Add(new MemoryListRow(
+                    Id: "staged:" + st.Id,
+                    Layer: "semantic",
+                    Title: $"待审批升格（{st.TargetLayer}）",
+                    Preview: TruncatePreview(st.Content, 240),
+                    FullText: $"{st.Content} {st.Evidence ?? string.Empty}",
+                    Source: MapProvenance(st.Provenance),
+                    Tainted: st.Tainted,
+                    UpdatedAt: st.CreatedAt));
+            }
+        }
+
+        IEnumerable<MemoryListRow> filtered = rows;
+        if (taintedOnly)
+        {
+            filtered = filtered.Where(r => r.Tainted);
+        }
+
+        if (query != null)
+        {
+            var terms = query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            filtered = filtered.Where(r =>
+            {
+                var haystack = $"{r.Id}\n{r.Title}\n{r.FullText}";
+                return terms.All(t => haystack.Contains(t, StringComparison.OrdinalIgnoreCase));
+            });
+        }
+
+        var ordered = filtered.OrderByDescending(r => r.UpdatedAt).ToList();
+        var itemsArr = new JsonArray();
+        foreach (var r in ordered.Take(limit))
+        {
+            itemsArr.Add(new JsonObject
+            {
+                ["id"] = r.Id,
+                ["layer"] = r.Layer,
+                ["title"] = r.Title,
+                ["preview"] = r.Preview,
+                ["source"] = r.Source,
+                ["tainted"] = r.Tainted,
+                ["updated_at"] = r.UpdatedAt.ToUniversalTime().ToString("O"),
+            });
+        }
+
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["total"] = ordered.Count,
+            ["items"] = itemsArr,
+        });
+    }
+
+    private CoreRequestOutcome HandleMemoryHistory(JsonObject p)
+    {
+        if (_coreMemory == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "核心记忆仓库未启用");
+        }
+
+        var limit = 20;
+        if (p["limit"] is { } limNode)
+        {
+            if (!TryGetInt(limNode, out var l) || l < 1 || l > 50)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "limit 必须是 1–50 的整数");
+            }
+
+            limit = l;
+        }
+
+        var currentCommit = _coreMemory.HeadCommit();
+        var history = _coreMemory.DetailedHistory(limit);
+        var items = new JsonArray();
+        foreach (var h in history)
+        {
+            var files = new JsonArray();
+            foreach (var f in h.FilesChanged)
+            {
+                files.Add(f);
+            }
+
+            items.Add(new JsonObject
+            {
+                ["commit"] = h.Commit,
+                ["timestamp"] = h.Timestamp.ToUniversalTime().ToString("O"),
+                ["message"] = h.Message,
+                ["files_changed"] = files,
+            });
+        }
+
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["current_commit"] = currentCommit,
+            ["items"] = items,
+        });
+    }
+
+    private CoreRequestOutcome HandleMemoryRollback(JsonObject p)
+    {
+        if (_coreMemory == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "核心记忆仓库未启用");
+        }
+
+        if (!TryGetString(p["commit"], out var commit) || !CoreMemoryGitStore.IsValidCommitHash(commit))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "commit 必须是 7–40 位十六进制提交哈希");
+        }
+
+        string? reason = null;
+        if (p["reason"] is { } rNode)
+        {
+            if (!TryGetString(rNode, out var rStr) || rStr.Length > 200)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "reason 必须是长度不超过 200 的字符串");
+            }
+
+            reason = rStr;
+        }
+
+        try
+        {
+            var result = _coreMemory.RollbackPreservingHistory(commit, reason, _clock);
+            return CoreRequestOutcome.Success(new JsonObject
+            {
+                ["ok"] = true,
+                ["rolled_back_to"] = result.RolledBackTo,
+                ["new_commit"] = result.NewCommit,
+                ["updated_at"] = result.UpdatedAt.ToUniversalTime().ToString("O"),
+            });
+        }
+        catch (KeyNotFoundException)
+        {
+            return CoreRequestOutcome.Failure("commit_not_found", "指定的提交不存在");
+        }
+        catch (InvalidOperationException ex) when (ex.Message == "tainted_content_rejected")
+        {
+            return CoreRequestOutcome.Failure("tainted_content_rejected", "严禁将受污染内容回滚或升格为干净核心记忆");
+        }
+    }
+
+    private CoreRequestOutcome HandleGamesList(JsonObject p)
+    {
+        if (_gameList == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "游戏清单服务未启用");
+        }
+
+        _ = p;
+        var (custom, updatedAt) = _gameList.Get();
+        var arr = new JsonArray();
+        foreach (var proc in custom)
+        {
+            arr.Add(proc);
+        }
+
+        var activeGame = _activeGameProvider?.Invoke();
+        if (string.IsNullOrWhiteSpace(activeGame))
+        {
+            activeGame = null;
+        }
+
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["builtin_count"] = _builtinGameCount?.Invoke() ?? 0,
+            ["custom_processes"] = arr,
+            ["active_game"] = activeGame,
+            ["updated_at"] = updatedAt.ToUniversalTime().ToString("O"),
+        });
+    }
+
+    private CoreRequestOutcome HandleGamesSet(JsonObject p)
+    {
+        if (_gameList == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "游戏清单服务未启用");
+        }
+
+        if (p["custom_processes"] is not JsonArray arr)
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "custom_processes 必须是字符串数组");
+        }
+
+        var list = new List<string>(arr.Count);
+        foreach (var item in arr)
+        {
+            if (!TryGetString(item, out var proc))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "custom_processes 每项都必须是字符串");
+            }
+
+            list.Add(proc);
+        }
+
+        var (ok, normalized, updatedAt, error) = _gameList.Set(list);
+        if (!ok)
+        {
+            return CoreRequestOutcome.Failure("invalid_params", error ?? "游戏进程清单校验失败");
+        }
+
+        var outArr = new JsonArray();
+        foreach (var proc in normalized)
+        {
+            outArr.Add(proc);
+        }
+
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["ok"] = true,
+            ["custom_processes"] = outArr,
+            ["updated_at"] = updatedAt.ToUniversalTime().ToString("O"),
+        });
+    }
+
+    private static string MapProvenance(MemoryProvenance provenance) => provenance switch
+    {
+        MemoryProvenance.UserSaid => "user_said",
+        MemoryProvenance.LocalObservation => "local_observation",
+        MemoryProvenance.ExternalWeb => "external_web",
+        MemoryProvenance.ExternalPlatform => "external_platform",
+        MemoryProvenance.ModelInference => "model_inference",
+        _ => "external_web",
+    };
+
+    private static string TruncatePreview(string text, int maxChars)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        var compact = text.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ').Trim();
+        return compact.Length <= maxChars ? compact : compact[..maxChars] + "…";
     }
 
     // ------------------------------------------------------------------ JSON 读取辅助

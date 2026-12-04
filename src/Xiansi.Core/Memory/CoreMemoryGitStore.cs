@@ -1,7 +1,20 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Xiansi.Core.Memory;
+
+public sealed record CoreMemoryCommitInfo(
+    string Commit,
+    DateTimeOffset Timestamp,
+    string Message,
+    IReadOnlyList<string> FilesChanged);
+
+public sealed record CoreMemoryRollbackResult(
+    string RolledBackTo,
+    string NewCommit,
+    DateTimeOffset UpdatedAt);
 
 /// <summary>
 /// 核心记忆 Markdown + 独立 Git 仓库管理（总方案第 7 节）：
@@ -10,7 +23,7 @@ namespace Xiansi.Core.Memory;
 /// - 「主人红线区」在反思整合期间严格只读（按标记块原样锁定，任何非主人调用都无法改写）；
 /// - 整合前后各做一次 git 提交，支持按提交哈希或回滚上一次整合。
 /// </summary>
-public sealed class CoreMemoryGitStore
+public sealed partial class CoreMemoryGitStore
 {
     public const string CoreFileName = "CORE.md";
     public const string RedlinesStartMarker = "<!-- OWNER_REDLINES_START -->";
@@ -19,6 +32,9 @@ public sealed class CoreMemoryGitStore
 
     public const string DefaultAuthorName = "闲思";
     public const string DefaultAuthorEmail = "xiansi@localhost";
+
+    private static readonly Regex CommitHashRx = CommitHashRegex();
+    private static readonly Regex TaintedMarkerRx = TaintedMarkerRegex();
 
     private readonly string _memoryDir;
     private readonly string _corePath;
@@ -176,15 +192,122 @@ public sealed class CoreMemoryGitStore
         return list;
     }
 
+    public static bool IsValidCommitHash(string? commitHash) =>
+        !string.IsNullOrEmpty(commitHash) && CommitHashRx.IsMatch(commitHash);
+
+    public static bool ContainsTaintedMarker(string? text) =>
+        !string.IsNullOrEmpty(text) && TaintedMarkerRx.IsMatch(text);
+
+    public IReadOnlyList<CoreMemoryCommitInfo> DetailedHistory(int max = 20)
+    {
+        var clamped = Math.Clamp(max, 1, 50);
+        var raw = RunGit("log", $"-n{clamped}", "--name-only", "--pretty=format:%x1e%H%x1f%cI%x1f%s");
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return [];
+        }
+
+        var list = new List<CoreMemoryCommitInfo>();
+        foreach (var entry in raw.Split('\x1e', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var lines = entry.Split('\n', StringSplitOptions.None);
+            if (lines.Length == 0)
+            {
+                continue;
+            }
+
+            var header = lines[0].TrimEnd('\r').Split('\x1f', 3);
+            if (header.Length < 3)
+            {
+                continue;
+            }
+
+            var commit = header[0].Trim();
+            var ts = DateTimeOffset.TryParse(header[1].Trim(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsedTs)
+                ? parsedTs.ToUniversalTime()
+                : DateTimeOffset.UtcNow;
+            var message = header[2];
+
+            var files = new List<string>();
+            for (var i = 1; i < lines.Length; i++)
+            {
+                var f = lines[i].Trim();
+                if (!string.IsNullOrEmpty(f))
+                {
+                    files.Add(f);
+                }
+            }
+
+            list.Add(new CoreMemoryCommitInfo(commit, ts, message, files));
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// 受控回滚核心记忆：
+    /// 1) 严格校验 commit 为 7–40 位纯十六进制哈希（拒绝 <c>-</c> 开头、路径字符、非十六进制等参数注入）；
+    /// 2) 读取目标提交的 <c>CORE.md</c> 并拦截任何含污点标记的内容，严禁将 <c>tainted=true</c> 内容升格为干净核心记忆；
+    /// 3) 恢复目标树内容并产生新提交以完整保留历史，不破坏既有提交链。
+    /// </summary>
+    public CoreMemoryRollbackResult RollbackPreservingHistory(string commitHash, string? reason = null, TimeProvider? clock = null)
+    {
+        if (!IsValidCommitHash(commitHash))
+        {
+            throw new ArgumentException("Invalid commit hash format", nameof(commitHash));
+        }
+
+        string resolved;
+        try
+        {
+            resolved = RunGit("rev-parse", "--verify", "--end-of-options", $"{commitHash}^{{commit}}").Trim();
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new KeyNotFoundException($"Commit not found: {commitHash}", ex);
+        }
+
+        if (!IsValidCommitHash(resolved))
+        {
+            throw new KeyNotFoundException($"Commit not found: {commitHash}");
+        }
+
+        var commitSubject = RunGit("show", "-s", "--pretty=format:%s", "--end-of-options", resolved).Trim();
+        var targetContent = RunGit("show", $"{resolved}:{CoreFileName}");
+        if (ContainsTaintedMarker(commitSubject) || ContainsTaintedMarker(targetContent))
+        {
+            throw new InvalidOperationException("tainted_content_rejected");
+        }
+
+        EnsureWithinTokenCap(targetContent);
+        WriteCoreFile(targetContent);
+
+        var cleanReason = string.IsNullOrWhiteSpace(reason)
+            ? null
+            : reason.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        if (cleanReason is { Length: > 200 })
+        {
+            cleanReason = cleanReason[..200];
+        }
+
+        var shortHash = resolved[..Math.Min(7, resolved.Length)];
+        var commitMessage = string.IsNullOrEmpty(cleanReason)
+            ? $"rollback: restore {shortHash}"
+            : $"rollback: restore {shortHash} ({cleanReason})";
+        var newCommit = Commit(commitMessage, allowEmpty: true);
+        var now = (clock ?? TimeProvider.System).GetUtcNow();
+        return new CoreMemoryRollbackResult(resolved, newCommit, now);
+    }
+
     /// <summary>回滚核心记忆到指定提交（git reset --hard，仅作用于本记忆仓库）。</summary>
     public void RollbackTo(string commitHash)
     {
-        if (string.IsNullOrWhiteSpace(commitHash))
+        if (!IsValidCommitHash(commitHash))
         {
-            throw new ArgumentException("Commit hash required", nameof(commitHash));
+            throw new ArgumentException("Commit hash must be 7-40 hex chars", nameof(commitHash));
         }
 
-        RunGit("reset", "--hard", commitHash.Trim());
+        RunGit("reset", "--hard", "--end-of-options", commitHash);
     }
 
     private void EnsureInitialized()
@@ -368,6 +491,12 @@ public sealed class CoreMemoryGitStore
 
         return stdout;
     }
+
+    [GeneratedRegex(@"^[0-9a-fA-F]{7,40}$", RegexOptions.CultureInvariant)]
+    private static partial Regex CommitHashRegex();
+
+    [GeneratedRegex(@"(?i)(?:\btainted\s*[:=]\s*true\b|\[TAINTED\])", RegexOptions.CultureInvariant)]
+    private static partial Regex TaintedMarkerRegex();
 }
 
 /// <summary>

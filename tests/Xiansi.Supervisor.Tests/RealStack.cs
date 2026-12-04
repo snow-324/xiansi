@@ -15,7 +15,7 @@ public sealed record LaunchRecord(string Kind, int Pid, DateTimeOffset At);
 public sealed class RealStack : IDisposable
 {
     private static readonly Regex LaunchRx = new(@"^(?<t>\S+) \[launch\] (?<k>guard|core|shell) pid=(?<p>\d+)", RegexOptions.Compiled);
-    private static readonly Regex SupRx = new(@"^(?<t>\S+) \[supervisor_start\] pid=(?<p>\d+) reason=(?<r>\w+)", RegexOptions.Compiled);
+    private static readonly Regex SupRx = new(@"^(?<t>\S+) \[supervisor_start\] pid=(?<p>\d+)(?: mode=\w+)? reason=(?<r>\w+)", RegexOptions.Compiled);
 
     private readonly M2Temp _t;
     private readonly string[] _args;
