@@ -222,7 +222,6 @@ export interface CardActionSummary {
   /** `free_zone_purge_after_retention`（自由区：到期清除）、`non_free_recycled_after_retention`（其他分区：到期移进回收站）。 */
   snapshot_policy?: string;
   /** 后果代码：`into_free_zone`、`autostart_location`、`creates_executable`、`overwrites_existing`、`modifies_non_free_file`、`exceeds_snapshot_limit`、`reads_forbidden_zone`。 */
-  /** 后果代码：`into_free_zone`、`autostart_location`、`creates_executable`、`overwrites_existing`、`modifies_non_free_file`、`exceeds_snapshot_limit`、`reads_forbidden_zone`。 */
   consequences: string[];
   /** `run_command` 关键权限卡片：解释器（PowerShell / Cmd / Bash）。 */
   shell?: string;
@@ -324,7 +323,6 @@ export interface PermissionStatus {
   /** 全权限自动回到沙箱的时间；`null` 表示一直开着（或当前是沙箱）。 */
   expires_at: IsoTime | null;
   emergency_stopped: boolean;
-  integrity_locked: boolean;
   integrity_locked: boolean;
   lock_reason: string | null;
   /** `mode.set(full_access)` 在未配置机外见证时附带 `["remote_witness_not_configured"]`。 */
@@ -804,6 +802,65 @@ export interface MethodMap {
   'deliverables.approve': { params: { deliverable_id: string; reason?: string }; result: { deliverable: DeliverableCard } };
   /** [Core] `deliverables.reject`：拒绝成果卡片。 */
   'deliverables.reject': { params: { deliverable_id: string; reason?: string }; result: { deliverable: DeliverableCard } };
+
+  // ---------------------------------------------------------------- 虚拟桌面只读画中画 [Guard · VD-2]
+  /** [Guard] `vd.status`：查询虚拟桌面运行/暂停状态、当前程序与最近 UIA 动作。 */
+  'vd.status': { params: Record<string, never>; result: VirtualDesktopStatus };
+  /** [Guard] `vd.frame`：拉取最新隐藏桌面只读画面帧。 */
+  'vd.frame': { params: { max_width?: number }; result: VirtualDesktopFrame };
+  /** [Guard] `vd.pause`：进入人工暂停态（Guard 强制拦截后续大脑 `vd_*` 写调用）。 */
+  'vd.pause': { params: { reason?: string }; result: VirtualDesktopControlResult };
+  /** [Guard] `vd.resume`：恢复虚拟桌面运行。 */
+  'vd.resume': { params: Record<string, never>; result: VirtualDesktopControlResult };
+  /** [Guard] `vd.stop`：立即强杀全部虚拟桌面进程树并销毁隐藏桌面。 */
+  'vd.stop': { params: { reason?: string }; result: VirtualDesktopControlResult };
+}
+
+export interface VirtualDesktopActionInfo {
+  tool?: string;
+  action?: string;
+  element_id?: string | null;
+  status?: string;
+  error_code?: string | null;
+  summary?: string | null;
+  at?: IsoTime | null;
+}
+
+export interface VirtualDesktopStatus {
+  active: boolean;
+  paused: boolean;
+  session_id: string | null;
+  target_app: string | null;
+  window_title: string | null;
+  last_snapshot_id: string | null;
+  frame_count: number;
+  last_action: VirtualDesktopActionInfo | string | null;
+  last_error?: string | null;
+  updated_at: IsoTime | null;
+}
+
+export interface VirtualDesktopFrame {
+  available: boolean;
+  session_id: string | null;
+  snapshot_id: string | null;
+  frame_path?: string | null;
+  mime_type?: string | null;
+  data_url?: string | null;
+  image_base64?: string | null;
+  width: number;
+  height: number;
+  sha256: string | null;
+  window_title: string | null;
+  captured_at: IsoTime | null;
+}
+
+export interface VirtualDesktopControlResult {
+  ok?: boolean;
+  active: boolean;
+  paused: boolean;
+  session_id: string | null;
+  reason?: string | null;
+  updated_at?: IsoTime | null;
 }
 
 export interface NetProxyStatus {
@@ -959,10 +1016,15 @@ export const METHOD_NAMES = [
   'deliverables.get',
   'deliverables.approve',
   'deliverables.reject',
+  'vd.status',
+  'vd.frame',
+  'vd.pause',
+  'vd.resume',
+  'vd.stop',
 ] as const satisfies readonly MethodName[];
 
-/** 方法总数（M6-4：新增 3 个 Guard 出站代理方法 + 10 个 Core 技能/成果方法，38 → 51）。 */
-export const METHOD_COUNT = 51;
+/** 方法总数（VD-2：新增 5 个 Guard 虚拟桌面画中画与控制方法，51 → 56）。 */
+export const METHOD_COUNT = 56;
 
 /** 编译期检查：`MethodMap` 里的每个方法都列进了 `METHOD_NAMES`（漏列一个，这一行就过不了类型检查）。 */
 export const METHOD_TABLE_COMPLETE: Exclude<MethodName, (typeof METHOD_NAMES)[number]> extends never ? true : false = true;

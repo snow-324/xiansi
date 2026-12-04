@@ -94,6 +94,11 @@ public static partial class BridgeValidator
         "deliverables.get",
         "deliverables.approve",
         "deliverables.reject",
+        "vd.status",
+        "vd.frame",
+        "vd.pause",
+        "vd.resume",
+        "vd.stop",
     };
 
     public static readonly IReadOnlySet<string> GuardMethods = new HashSet<string>(StringComparer.Ordinal)
@@ -127,6 +132,11 @@ public static partial class BridgeValidator
         "net_proxy.status",
         "net_proxy.rules.get",
         "net_proxy.rules.set",
+        "vd.status",
+        "vd.frame",
+        "vd.pause",
+        "vd.resume",
+        "vd.stop",
     };
 
     private static readonly HashSet<string> SkillStatuses = new(StringComparer.Ordinal)
@@ -398,7 +408,13 @@ public static partial class BridgeValidator
         or "witness.test"
         or "proxy.get"
         or "net_proxy.status"
-        or "net_proxy.rules.get" => RequireEmptyObject(p),
+        or "net_proxy.rules.get"
+        or "vd.status"
+        or "vd.resume" => RequireEmptyObject(p),
+
+        "vd.frame" => ValidateVdFrame(p),
+        "vd.pause" => ValidateVdOptionalReason(p),
+        "vd.stop" => ValidateVdOptionalReason(p),
 
         "net_proxy.rules.set" => ValidateNetProxyRulesSet(p),
         "skills.list" => ValidateSkillsList(p),
@@ -1797,6 +1813,48 @@ public static partial class BridgeValidator
             if (reason.Length > 500 || reason.Any(char.IsControl))
             {
                 return "reason 不得含控制字符且不超过 500 字";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateVdFrame(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "max_width") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("max_width", out var mwElem))
+        {
+            if (!TryGetExactInt64(mwElem, out var mw) || mw < 320 || mw > 1920)
+            {
+                return "max_width 必须是 320–1920 的整数";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateVdOptionalReason(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "reason") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("reason", out var rElem))
+        {
+            if (rElem.ValueKind != JsonValueKind.String)
+            {
+                return "reason 必须是字符串";
+            }
+
+            var reason = rElem.GetString()!;
+            if (reason.Length > 200 || reason.Any(char.IsControl))
+            {
+                return "reason 不得含控制字符且不超过 200 字";
             }
         }
 

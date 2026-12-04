@@ -39,7 +39,7 @@
 
 1. **来源**：只处理 `e.Source` 以控制台虚拟主机开头的消息（建议 `https://console.xiansi.example/`，用 `SetVirtualHostNameToFolderMapping` 映射到 `ui/dist`，`CoreWebView2HostResourceAccessKind.Deny`）。
 2. **导航**：`NavigationStarting` 里拒绝所有不在虚拟主机下的地址；`NewWindowRequested` 一律 `Handled = true` 不开窗。关闭 `AreHostObjectsAllowed`、`AreDefaultContextMenusEnabled`，发布版关闭 `AreDevToolsEnabled`。
-3. **白名单**：`method` 必须在 `METHOD_NAMES` 里（33 个）；`params` 按 `contract.ts` 严格校验类型、必填项、长度和取值范围，**不允许多余字段**。不认识的方法回 `unknown_method`，参数不对回 `invalid_params`。
+3. **白名单**：`method` 必须在 `METHOD_NAMES` 里（56 个，其中 Guard 34 个）；`params` 按 `contract.ts` 严格校验类型、必填项、长度和取值范围，**不允许多余字段**。不认识的方法回 `unknown_method`，参数不对回 `invalid_params`。
    - `reviewer.set` 照 `docs/handoff/Guard-审查配置.md`「新接口契约」第 2 节校验（`mode: "off"` 不许带别的字段；`api_key` 只在 `key_action = set` 时出现、`key_env_var` 只在 `key_action = env` 时出现）。
    - **模型接口地址**（`models.set` 的 `config.base_url`、`reviewer.set` 的 `base_url`）：只允许 `https`；`http` 只允许 `127.0.0.1`、`[::1]`、`localhost`；其他协议一律拒绝。控制台表单已经先查过一遍（`ui/src/validation/baseUrl.ts`），Shell 不能因此省掉自己这一遍。
 4. **原样转发**：标 `[Guard]` 的方法把 `params` 原样交给审批管道的同名方法，Guard 的结果原样放进 `result`；Guard 拒绝时把 Guard 的 `code` 放进 `error.code`。
@@ -48,7 +48,7 @@
 
 ## 3. 方法映射
 
-### 3.1 直接转发给 Guard 审批管道（`ApprovalPipeClient.CallAsync`，21 个）
+### 3.1 直接转发给 Guard 审批管道（`ApprovalPipeClient.CallAsync`，34 个）
 
 | 契约方法 | 审批管道方法 | 备注 |
 |---|---|---|
@@ -81,6 +81,11 @@
 | `net_proxy.status` | `net_proxy.status` | M6-4 新增。不带参数；查询 Guard 受控出站代理运行状态、端口与活跃会话数 |
 | `net_proxy.rules.get` | `net_proxy.rules.get` | M6-4 新增。不带参数；读取平台浏览器域名白名单、自由区黑名单与允许端口 |
 | `net_proxy.rules.set` | `net_proxy.rules.set` | M6-4 新增。更新出站代理域名白/黑名单与允许端口（1–65535）；触发提权确认 |
+| `vd.status` | `vd.status` | VD-2 新增。不带参数；查询虚拟桌面运行/暂停状态、当前程序与最近 UIA 动作 |
+| `vd.frame` | `vd.frame` | VD-2 新增。可选 `max_width?`（320–1920）；拉取最新隐藏桌面只读画面帧 |
+| `vd.pause` | `vd.pause` | VD-2 新增。可选 `reason?`（≤ 200 字）；进入人工暂停态，Guard 强制拦截大脑写操作 |
+| `vd.resume` | `vd.resume` | VD-2 新增。不带参数；恢复虚拟桌面运行 |
+| `vd.stop` | `vd.stop` | VD-2 新增。可选 `reason?`（≤ 200 字）；立即强杀全部虚拟桌面进程树并销毁隐藏桌面 |
 
 审批管道里另有 `rules.create/list/disable`、`maintenance.run`、`status`：控制台 M4 没用到（规则管理在 M8 完整界面），Shell 的白名单**不要**放进这几个。
 
