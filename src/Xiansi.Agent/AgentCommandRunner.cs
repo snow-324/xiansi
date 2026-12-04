@@ -265,12 +265,31 @@ public sealed class AgentCommandRunner
             return new AgentCommandResult(false, -1, "", "", false, false, false, false, "process_start_failed");
         }
 
+        var assigned = false;
         try
         {
-            job.TryAssignProcess(proc.Handle);
+            assigned = job.TryAssignProcess(proc.Handle);
         }
         catch
         {
+            assigned = false;
+        }
+
+        if (!assigned)
+        {
+            job.KillTree(1);
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+            }
+
+            return new AgentCommandResult(false, -1, "", "", false, false, false, false, "job_assign_failed");
         }
 
         try

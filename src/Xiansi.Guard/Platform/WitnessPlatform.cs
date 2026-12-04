@@ -16,7 +16,7 @@ using Xiansi.Guard.Policy;
 namespace Xiansi.Guard.Platform;
 
 /// <summary>高敏操作提权确认请求（ADR-036 第 5 节预留，M7-3 接入真实 Xiansi.Confirm High IL 校验）。</summary>
-public sealed record ElevatedConfirmationRequest(string Action, string Summary, string? ConfigHash = null, string? ActionId = null);
+public sealed record ElevatedConfirmationRequest(string Action, string Summary, string? ConfigHash = null, string? ActionId = null, string? ParamsHash = null);
 
 /// <summary>高敏操作提权确认结果。</summary>
 public sealed record ElevatedConfirmationResult(bool Allowed, string? Reason = null, string? ActionId = null, DateTimeOffset? ExpiresAt = null);
@@ -259,15 +259,13 @@ public sealed unsafe class WindowsEventLogWitness(string sourceName = WindowsEve
             var wrapped = "<Events>" + stdout + "</Events>";
             var doc = new XmlDocument { XmlResolver = null };
             doc.LoadXml(wrapped);
-            var nodes = doc.SelectNodes("//*[local-name()='EventData']/*[local-name()='Data']");
-            if (nodes != null)
+            var events = doc.SelectNodes("//*[local-name()='Event']");
+            if (events != null)
             {
-                foreach (XmlNode n in nodes)
+                foreach (XmlNode ev in events)
                 {
-                    if (!string.IsNullOrWhiteSpace(n.InnerText))
-                    {
-                        results.Add(n.InnerText);
-                    }
+                    var dataNode = ev.SelectSingleNode(".//*[local-name()='EventData']/*[local-name()='Data']");
+                    results.Add(dataNode?.InnerText ?? string.Empty);
                 }
             }
 

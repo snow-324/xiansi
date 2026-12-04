@@ -332,10 +332,22 @@ public sealed partial class GuardEngine
             _db.Exec("INSERT INTO delete_requests(at) VALUES($a)", null, ("$a", GuardDb.Ts(Now)));
 
             var categories = classification.Categories.Select(c => c.ToString()).ToArray();
-            var scriptsSnap = classification.Scripts
-                .Where(s => s.Exists && s.Sha256 != null)
-                .Select(s => new { path = s.Path, sha256 = s.Sha256 })
-                .ToArray();
+            var scriptsSnap = new List<object>();
+            foreach (var s in classification.Scripts)
+            {
+                if (!s.Exists)
+                {
+                    continue;
+                }
+
+                var sha = !string.IsNullOrWhiteSpace(s.Sha256)
+                    ? s.Sha256
+                    : TryComputeStreamingSha256(s.Path);
+                if (!string.IsNullOrWhiteSpace(sha))
+                {
+                    scriptsSnap.Add(new { path = s.Path, sha256 = sha });
+                }
+            }
 
             var summaryObj = new JsonObject
             {
@@ -418,6 +430,19 @@ public sealed partial class GuardEngine
         finally
         {
             Monitor.Exit(_gate);
+        }
+    }
+
+    private static string? TryComputeStreamingSha256(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(Win32.Long(path), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return Convert.ToHexStringLower(SHA256.HashData(fs));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 
@@ -532,18 +557,26 @@ public sealed partial class GuardEngine
                     var actualSha = Convert.ToHexStringLower(SHA256.HashData(fs));
                     if (!string.Equals(actualSha, s.Sha256, StringComparison.OrdinalIgnoreCase))
                     {
-                        AuditNow("command_script_toctou_mismatch", "guard", new
+                        lock (_gate)
                         {
-                            script = s.Path,
-                            expected_sha256 = s.Sha256,
-                            actual_sha256 = actualSha,
-                        });
+                            AuditNow("command_script_toctou_mismatch", "guard", new
+                            {
+                                script = s.Path,
+                                expected_sha256 = s.Sha256,
+                                actual_sha256 = actualSha,
+                            });
+                        }
+
                         return ToolOutcome.Denied("script_toctou_mismatch", "script content changed between classification and execution");
                     }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    AuditNow("command_script_toctou_mismatch", "guard", new { script = s.Path, error = ex.GetType().Name });
+                    lock (_gate)
+                    {
+                        AuditNow("command_script_toctou_mismatch", "guard", new { script = s.Path, error = ex.GetType().Name });
+                    }
+
                     return ToolOutcome.Denied("script_toctou_mismatch", "failed to lock script for verification");
                 }
             }

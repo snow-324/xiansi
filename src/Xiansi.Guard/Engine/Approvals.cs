@@ -46,7 +46,7 @@ public sealed partial class GuardEngine
                 new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
             (e, a) => e.ApCreateRule(a)),
         new("rules.list", new ArgSchema(), (e, a) => e.ApListRules()),
-        new("rules.disable", new ArgSchema(Id("rule_id"), new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), (e, a) => e.ApDisableRule(a.Str("rule_id"), a.OptStr("action_id"))),
+        new("rules.disable", new ArgSchema(Id("rule_id"), new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), (e, a) => e.ApDisableRule(a)),
         new("mode.get", new ArgSchema(), (e, a) => e.ApModeGet()),
         new("mode.set", new ArgSchema(new ArgSpec("mode", ArgType.String) { Enum = ["sandbox", "full_access"] }, new ArgSpec("hours", ArgType.Integer, false) { Min = 1, Max = 168 }, new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
             (e, a) => e.ApModeSet(a)),
@@ -54,9 +54,9 @@ public sealed partial class GuardEngine
         new("emergency.resume", new ArgSchema(), (e, a) => e.ApMode(new ModeCommand(ModeCommandKind.Resume, ShellActor))),
         new("breakers.reset", new ArgSchema(new ArgSpec("name", ArgType.String) { Enum = [BreakerDeleteFlood, BreakerRepeatedError] }),
             (e, a) => e.ApResetBreaker(a.Str("name"))),
-        new("settings.set_pre_quarantine", new ArgSchema(new ArgSpec("enabled", ArgType.Boolean), new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), (e, a) => e.ApPreQuarantine(a.OptBool("enabled") == true, a.OptStr("action_id"))),
+        new("settings.set_pre_quarantine", new ArgSchema(new ArgSpec("enabled", ArgType.Boolean), new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), (e, a) => e.ApPreQuarantine(a)),
         new("integrity.verify", new ArgSchema(), (e, a) => e.ApIntegrityVerify()),
-        new("integrity.accept", new ArgSchema(new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), (e, a) => e.ApIntegrityAccept(a.OptStr("action_id"))),
+        new("integrity.accept", new ArgSchema(new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), (e, a) => e.ApIntegrityAccept(a)),
         new("decisions.list", new ArgSchema(new ArgSpec("limit", ArgType.Integer, false) { Min = 1, Max = 1000 }), (e, a) => e.ApDecisions(a)),
         new("alerts.list", new ArgSchema(), (e, a) => e.ApAlerts()),
         new("alerts.ack", new ArgSchema(new ArgSpec("alert_id", ArgType.Integer) { Min = 1 }), (e, a) => e.ApAckAlert(a.OptInt("alert_id")!.Value)),
@@ -113,6 +113,12 @@ public sealed partial class GuardEngine
         if (method == "witness.test")
         {
             return ApproveWitnessTestOutsideGate(args);
+        }
+
+        // RT-M7-14：获批的 run_command 卡片在 _gate 锁外执行命令，避免长达 300s 的命令阻塞其他工具与急停审批
+        if (method == "cards.confirm")
+        {
+            return ApproveCardConfirmOutsideGateIfCommand(args);
         }
 
         // 要求 2：emergency.stop 进来后，先不拿 _gate、用原子操作设停止标记，再拿锁持久化并写审计
@@ -316,7 +322,12 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApCreateRule(ToolArgs a)
     {
-        if (CheckElevatedConfirmation("rules.create", "新增自动确认规则", actionId: a.OptStr("action_id")) is { } elevDeny)
+        if (EnsureBaselineIntactBeforeConfigWrite(null, out _) is { } integrityDeny)
+        {
+            return integrityDeny;
+        }
+
+        if (CheckElevatedConfirmation("rules.create", "新增自动确认规则", actionId: a.OptStr("action_id"), paramsHash: ComputeElevatedParamsHash("rules.create", a)) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -346,9 +357,15 @@ public sealed partial class GuardEngine
     private ToolOutcome ApListRules() =>
         ToolOutcome.Ok(new JsonObject { ["rules"] = JsonSerializer.SerializeToNode(LoadRules()) });
 
-    private ToolOutcome ApDisableRule(string id, string? actionId = null)
+    private ToolOutcome ApDisableRule(ToolArgs a)
     {
-        if (CheckElevatedConfirmation("rules.disable", "停用自动确认规则 " + id, actionId: actionId) is { } elevDeny)
+        if (EnsureBaselineIntactBeforeConfigWrite(null, out _) is { } integrityDeny)
+        {
+            return integrityDeny;
+        }
+
+        var id = a.Str("rule_id");
+        if (CheckElevatedConfirmation("rules.disable", "停用自动确认规则 " + id, actionId: a.OptStr("action_id"), paramsHash: ComputeElevatedParamsHash("rules.disable", a)) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -375,9 +392,14 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApModeSet(ToolArgs a)
     {
+        if (EnsureBaselineIntactBeforeConfigWrite(null, out _) is { } integrityDeny)
+        {
+            return integrityDeny;
+        }
+
         var full = a.Str("mode") == "full_access";
         var hours = a.OptInt("hours");
-        if (full && CheckElevatedConfirmation("mode.set", hours is { } h0 ? $"打开全权限模式（{h0} 小时）" : "打开全权限模式", actionId: a.OptStr("action_id")) is { } elevDeny)
+        if (full && CheckElevatedConfirmation("mode.set", hours is { } h0 ? $"打开全权限模式（{h0} 小时）" : "打开全权限模式", actionId: a.OptStr("action_id"), paramsHash: ComputeElevatedParamsHash("mode.set", a)) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -439,9 +461,15 @@ public sealed partial class GuardEngine
         return ToolOutcome.Ok(new JsonObject { ["name"] = name });
     }
 
-    private ToolOutcome ApPreQuarantine(bool enabled, string? actionId = null)
+    private ToolOutcome ApPreQuarantine(ToolArgs a)
     {
-        if (CheckElevatedConfirmation("settings.set_pre_quarantine", enabled ? "开启预隔离" : "关闭预隔离", actionId: actionId) is { } elevDeny)
+        if (EnsureBaselineIntactBeforeConfigWrite(null, out _) is { } integrityDeny)
+        {
+            return integrityDeny;
+        }
+
+        var enabled = a.OptBool("enabled") == true;
+        if (CheckElevatedConfirmation("settings.set_pre_quarantine", enabled ? "开启预隔离" : "关闭预隔离", actionId: a.OptStr("action_id"), paramsHash: ComputeElevatedParamsHash("settings.set_pre_quarantine", a)) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -489,11 +517,11 @@ public sealed partial class GuardEngine
     /// 你在控制台确认完整性问题后：以当前综合配置文件重新登记哈希，推进见证代际并写「重新锚定」记录后解锁。
     /// 断链不会被修复，只会被标注，事后仍可取证。
     /// </summary>
-    private ToolOutcome ApIntegrityAccept(string? actionId = null)
+    private ToolOutcome ApIntegrityAccept(ToolArgs a)
     {
         var (cfg, guardHash) = GuardConfigFile.Load(_settings.ConfigPath);
         var compositeHash = ComputeCompositeConfigHash(guardHash);
-        if (CheckElevatedConfirmation("integrity.accept", "确认配置基线并解除完整性锁定", compositeHash, actionId) is { } elevDeny)
+        if (CheckElevatedConfirmation("integrity.accept", "确认配置基线并解除完整性锁定", compositeHash, a.OptStr("action_id"), ComputeElevatedParamsHash("integrity.accept", a)) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -777,12 +805,12 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApReviewerSet(ToolArgs a)
     {
-        if (EnsureBaselineIntactBeforeConfigWrite("reviewer") is { } integrityDeny)
+        if (EnsureBaselineIntactBeforeConfigWrite("reviewer", out var guardHash) is { } integrityDeny)
         {
             return integrityDeny;
         }
 
-        if (CheckElevatedConfirmation("reviewer.set", "修改审查模型配置", actionId: a.OptStr("action_id")) is { } elevDeny)
+        if (CheckElevatedConfirmation("reviewer.set", "修改审查模型配置", actionId: a.OptStr("action_id"), paramsHash: ComputeElevatedParamsHash("reviewer.set", a)) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -809,9 +837,14 @@ public sealed partial class GuardEngine
                 return ToolOutcome.Denied(offRes.ErrorCode ?? "internal_error", offRes.ErrorMessage);
             }
 
-            var (_, guardHashOff) = GuardConfigFile.Load(_settings.ConfigPath);
-            UpdateCompositeConfigBaseline(null, guardHashOff);
-            AuditNow("reviewer_config_changed", ShellActor, new { action = "off", configured = false, key_status = "none" });
+            using (var tx = _db.Begin())
+            {
+                UpdateCompositeConfigBaseline(tx, guardHash);
+                _audit.Append(tx, "reviewer_config_changed", ShellActor, new { action = "off", configured = false, key_status = "none" });
+                tx.Commit();
+                _audit.FlushAnchor();
+            }
+
             EmitCheckpoint("reviewer.set", flushRemoteImmediately: false);
             return BuildReviewerConfigOutcome(offRes.View!);
         }
@@ -889,23 +922,28 @@ public sealed partial class GuardEngine
         }
 
         var view = res.View!;
-        var (_, guardHashSet) = GuardConfigFile.Load(_settings.ConfigPath);
-        UpdateCompositeConfigBaseline(null, guardHashSet);
-        AuditNow("reviewer_config_changed", ShellActor, new
+        using (var tx = _db.Begin())
         {
-            action = "set",
-            configured = view.Configured,
-            protocol = view.Protocol,
-            base_url = view.BaseUrl,
-            model = view.Model,
-            input_price_per_million_cny = view.InputPricePerMillionCny,
-            output_price_per_million_cny = view.OutputPricePerMillionCny,
-            timeout_seconds = view.TimeoutSeconds,
-            use_system_proxy = view.UseSystemProxy,
-            key_action = keyAction,
-            key_status = view.KeyStatus,
-            key_env_var = view.KeyEnvVar,
-        });
+            UpdateCompositeConfigBaseline(tx, guardHash);
+            _audit.Append(tx, "reviewer_config_changed", ShellActor, new
+            {
+                action = "set",
+                configured = view.Configured,
+                protocol = view.Protocol,
+                base_url = view.BaseUrl,
+                model = view.Model,
+                input_price_per_million_cny = view.InputPricePerMillionCny,
+                output_price_per_million_cny = view.OutputPricePerMillionCny,
+                timeout_seconds = view.TimeoutSeconds,
+                use_system_proxy = view.UseSystemProxy,
+                key_action = keyAction,
+                key_status = view.KeyStatus,
+                key_env_var = view.KeyEnvVar,
+            });
+            tx.Commit();
+            _audit.FlushAnchor();
+        }
+
         EmitCheckpoint("reviewer.set", flushRemoteImmediately: false);
         return BuildReviewerConfigOutcome(view);
     }

@@ -10,6 +10,8 @@ public sealed class ToolArgs
 
     public ToolArgs(IReadOnlyDictionary<string, JsonElement>? raw) => _raw = raw ?? new Dictionary<string, JsonElement>();
 
+    internal IReadOnlyDictionary<string, JsonElement> Raw => _raw;
+
     public string Str(string name) => _raw[name].GetString()!;
 
     public string? OptStr(string name) => _raw.TryGetValue(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;

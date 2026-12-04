@@ -157,7 +157,8 @@ public sealed record ElevatedActionRecord(
     DateTimeOffset ExpiresAt,
     bool Confirmed,
     bool Consumed,
-    string? ConfirmedBySid);
+    string? ConfirmedBySid,
+    string? ParamsHash = null);
 
 public sealed record ElevatedSubmitResult(bool Ok, string Code, string? Detail = null);
 
@@ -188,14 +189,14 @@ public sealed class ElevatedConfirmationStore
 
     public string InstalledUserSid { get; }
 
-    public ElevatedActionRecord CreatePending(string action, string summary, string? configHash = null)
+    public ElevatedActionRecord CreatePending(string action, string summary, string? configHash = null, string? paramsHash = null)
     {
         lock (_lock)
         {
             PruneExpiredLocked();
             var now = _clock.GetUtcNow();
             var id = "A" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
-            var rec = new ElevatedActionRecord(id, action, summary, configHash, now, now + _ttl, Confirmed: false, Consumed: false, ConfirmedBySid: null);
+            var rec = new ElevatedActionRecord(id, action, summary, configHash, now, now + _ttl, Confirmed: false, Consumed: false, ConfirmedBySid: null, ParamsHash: paramsHash);
             _actions[id] = rec;
             return rec;
         }
@@ -259,7 +260,7 @@ public sealed class ElevatedConfirmationStore
         }
     }
 
-    public ElevatedSubmitResult TryConsumeConfirmed(string actionId, string expectedAction, string? expectedConfigHash = null)
+    public ElevatedSubmitResult TryConsumeConfirmed(string actionId, string expectedAction, string? expectedConfigHash = null, string? expectedParamsHash = null)
     {
         lock (_lock)
         {
@@ -288,9 +289,16 @@ public sealed class ElevatedConfirmationStore
                 return new ElevatedSubmitResult(false, "action_mismatch");
             }
 
-            if (expectedConfigHash != null && !string.Equals(rec.ConfigHash, expectedConfigHash, StringComparison.OrdinalIgnoreCase))
+            if ((expectedConfigHash != null || rec.ConfigHash != null)
+                && !string.Equals(rec.ConfigHash, expectedConfigHash, StringComparison.OrdinalIgnoreCase))
             {
                 return new ElevatedSubmitResult(false, "config_hash_mismatch");
+            }
+
+            if ((expectedParamsHash != null || rec.ParamsHash != null)
+                && !string.Equals(rec.ParamsHash, expectedParamsHash, StringComparison.OrdinalIgnoreCase))
+            {
+                return new ElevatedSubmitResult(false, "params_hash_mismatch");
             }
 
             _actions[actionId] = rec with { Consumed = true };
@@ -321,11 +329,11 @@ public sealed class StoreBackedElevatedConfirmationVerifier(ElevatedConfirmation
     {
         if (string.IsNullOrWhiteSpace(request.ActionId))
         {
-            var pending = store.CreatePending(request.Action, request.Summary, request.ConfigHash);
+            var pending = store.CreatePending(request.Action, request.Summary, request.ConfigHash, request.ParamsHash);
             return new ElevatedConfirmationResult(false, "requires_elevation", pending.ActionId, pending.ExpiresAt);
         }
 
-        var consumed = store.TryConsumeConfirmed(request.ActionId, request.Action, request.ConfigHash);
+        var consumed = store.TryConsumeConfirmed(request.ActionId, request.Action, request.ConfigHash, request.ParamsHash);
         return consumed.Ok
             ? new ElevatedConfirmationResult(true)
             : new ElevatedConfirmationResult(false, consumed.Code);

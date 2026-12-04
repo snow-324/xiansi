@@ -34,7 +34,7 @@ internal static class CmdCommandParser
     private static readonly HashSet<string> SlashSplittableBuiltIns = new(StringComparer.OrdinalIgnoreCase)
     {
         "del", "erase", "rd", "rmdir", "copy", "move", "xcopy", "ren", "rename",
-        "cd", "chdir", "pushd", "dir", "type", "set", "start", "call", "if", "for",
+        "cd", "chdir", "pushd", "dir", "type", "set", "start", "call", "if", "for", "cmd",
     };
 
     public static CmdParseResult Parse(string command, IReadOnlyDictionary<string, string> env)
@@ -593,8 +593,28 @@ internal static class CmdCommandParser
         List<string> headerPaths)
     {
         var current = tokens;
-        while (current.Count > 0 && TryUnwrapOnce(ref current, ref inControlFlow, findings, headerPaths))
+        while (current.Count > 0)
         {
+            current = SplitGluedSlashSwitches(current);
+
+            if (string.Equals(current[0].Value, "call", StringComparison.OrdinalIgnoreCase) && current.Count > 1)
+            {
+                var tail = current.GetRange(1, current.Count - 1);
+                if (TrySplitUnquotedSeparators(tail, out var parts))
+                {
+                    foreach (var part in parts)
+                    {
+                        UnwrapControlConstructs(part, redirections, pipeIdx, posInPipe, rawText, inControlFlow, commands, findings, headerPaths);
+                    }
+
+                    return;
+                }
+            }
+
+            if (!TryUnwrapOnce(ref current, ref inControlFlow, findings, headerPaths))
+            {
+                break;
+            }
         }
 
         if (TrySplitElseBranch(current, out var leftBranch, out var rightBranch))
@@ -603,8 +623,6 @@ internal static class CmdCommandParser
             UnwrapControlConstructs(rightBranch, [], pipeIdx, posInPipe, rawText, true, commands, findings, headerPaths);
             return;
         }
-
-        current = SplitGluedSlashSwitches(current);
 
         // 检查剩余参数中的无意义 ^ 混淆
         for (var i = 1; i < current.Count; i++)
@@ -684,13 +702,43 @@ internal static class CmdCommandParser
         return copy;
     }
 
-    private static List<CmdToken> SplitGluedSlashSwitches(List<CmdToken> tokens)
+    private static bool TrySplitUnquotedSeparators(List<CmdToken> tokens, out List<List<CmdToken>> parts)
     {
-        if (tokens.Count == 0 || tokens[0].WasQuoted)
+        parts = [];
+        var current = new List<CmdToken>();
+        var foundSep = false;
+        foreach (var tok in tokens)
         {
-            return tokens;
+            if (!tok.WasQuoted && (tok.Value is "&" or "&&" or "|" or "||"))
+            {
+                foundSep = true;
+                if (current.Count > 0)
+                {
+                    parts.Add(current);
+                    current = [];
+                }
+
+                continue;
+            }
+
+            current.Add(tok);
         }
 
+        if (!foundSep)
+        {
+            return false;
+        }
+
+        if (current.Count > 0)
+        {
+            parts.Add(current);
+        }
+
+        return parts.Count > 0;
+    }
+
+    private static List<CmdToken> SplitGluedSlashSwitches(List<CmdToken> tokens)
+    {
         var head = tokens[0].Value;
         var slash = head.IndexOf('/');
         if (slash <= 0 || head.Contains('\\', StringComparison.Ordinal) || head.Contains(':', StringComparison.Ordinal))
@@ -924,6 +972,7 @@ internal static class CmdCommandParser
     private static List<CmdToken> ExtractStartTarget(List<CmdToken> tokens, List<string> headerPaths)
     {
         var idx = 1;
+        var skippedTitle = false;
         while (idx < tokens.Count)
         {
             var v = tokens[idx].Value;
@@ -951,9 +1000,10 @@ internal static class CmdCommandParser
                 continue;
             }
 
-            // start ["title"] program [args...]: 仅当后面还有参数时，首引号串才是窗口标题
-            if (tokens[idx].WasQuoted && idx + 1 < tokens.Count)
+            // start ["title"] program [args...]: 最多跳过一个带引号窗口标题，后续引号参数属于可执行文件
+            if (!skippedTitle && tokens[idx].WasQuoted && idx + 1 < tokens.Count)
             {
+                skippedTitle = true;
                 idx++;
                 continue;
             }

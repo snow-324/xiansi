@@ -25,11 +25,6 @@ internal static class ShellCommandEvaluator
         "--arg-file", "--eof", "--max-args", "--max-lines", "--max-procs", "--max-chars", "--delimiter", "--replace",
     };
 
-    private static readonly HashSet<string> Base64DecodeFlags = new(StringComparer.Ordinal)
-    {
-        "-d", "-D", "--decode",
-    };
-
     private static readonly HashSet<string> HelpOnlyFlags = new(StringComparer.OrdinalIgnoreCase)
     {
         "/?", "--help", "-h", "--version",
@@ -121,7 +116,6 @@ internal static class ShellCommandEvaluator
         {
             var pipeHasFetcher = false;
             var pipeHasExec = false;
-            var pipeHasDecoderOrTextStream = false;
             var pipeTargetIsShell = false;
             var inControlFlow = false;
 
@@ -247,19 +241,30 @@ internal static class ShellCommandEvaluator
                     }
                 }
 
-                if (IsStreamProducerForShell(lower, evalArgs))
-                {
-                    pipeHasDecoderOrTextStream = true;
-                }
-
                 // 检查 bash <(curl ...) / sh <(wget ...)
                 if (pipeTargetIsShell && HasNetworkProcessSubstitution(argTokens))
                 {
                     ctx.AddFinding(RiskCategory.RemoteExec, "rx_download_to_exec", cmd.RawText, "通过进程替换直接执行远程下载脚本");
                 }
 
+                // 检查 <<< here-string 与 < 输入重定向送入解释器
+                var effectiveHereDoc = cmd.HereDocBody;
+                foreach (var r in cmd.Redirections)
+                {
+                    if (r.Operator == "<<<" && effectiveHereDoc is null)
+                    {
+                        effectiveHereDoc = r.Target;
+                    }
+                    else if ((r.Operator == "<" || r.Operator == "0<")
+                        && CommonCommandRules.IsExecutionEngineName(lower)
+                        && r.Target.Length > 0)
+                    {
+                        ctx.InspectLocalExecutionTarget(r.Target, CommandShell.Bash, depth, lower);
+                    }
+                }
+
                 var beforePureOverwrite = ctx.PureOverwriteStatements;
-                EvaluateBashSingle(rawCmd, lower, evalArgs, group.Count > 1, inControlFlow, cmd.HereDocBody, depth, ctx, flow, bashAliases);
+                EvaluateBashSingle(rawCmd, lower, evalArgs, group.Count > 1, inControlFlow, effectiveHereDoc, depth, ctx, flow, bashAliases);
                 if (redirConcreteOverwrite && ctx.PureOverwriteStatements == beforePureOverwrite && !inControlFlow)
                 {
                     ctx.PureOverwriteStatements++;
@@ -271,9 +276,9 @@ internal static class ShellCommandEvaluator
                 ctx.AddFinding(RiskCategory.RemoteExec, "rx_download_to_exec", group[0].RawText, "bash 管道将网络拉取内容直接送入解释器执行");
             }
 
-            if (pipeHasDecoderOrTextStream && pipeTargetIsShell && group.Count > 1)
+            if (pipeTargetIsShell && group.Count > 1)
             {
-                ctx.AddFinding(RiskCategory.Obfuscated, "obf_bash_pipe_to_shell", group[0].RawText, "bash 将编码解码或拼接文本直接经管道送入 shell 执行");
+                ctx.AddFinding(RiskCategory.Obfuscated, "obf_bash_pipe_to_shell", group[0].RawText, "bash 管道输出直接送入 shell 解释器执行");
             }
         }
 
@@ -285,7 +290,7 @@ internal static class ShellCommandEvaluator
 
     private static readonly HashSet<string> EnvValueFlags = new(StringComparer.Ordinal)
     {
-        "-u", "--unset", "-S", "--split-string",
+        "-u", "--unset",
     };
 
     private static readonly HashSet<string> NiceValueFlags = new(StringComparer.Ordinal)
@@ -326,6 +331,17 @@ internal static class ShellCommandEvaluator
                     {
                         startIdx++;
                         break;
+                    }
+
+                    if (tok == "-S" || tok == "--split-string")
+                    {
+                        if (startIdx + 1 < tokens.Count)
+                        {
+                            ctx.ClassifyNested(CommandShell.Bash, tokens[startIdx + 1].Value, depth + 1);
+                        }
+
+                        startIdx += 2;
+                        continue;
                     }
 
                     if (EnvValueFlags.Contains(tok))
@@ -1285,7 +1301,7 @@ internal static class ShellCommandEvaluator
             }
 
             ctx.AddFinding(RiskCategory.Delete, "del_redirect_overwrite", r.RawText, "cmd 输出重定向 > 直接覆盖目标文件");
-            if (!inControlFlow && norm.Kind == NormalizedPathKind.FileSystem && !norm.HasWildcard)
+            if (!inControlFlow && !IsDynamicOverwriteTarget(r.Target) && norm.Kind == NormalizedPathKind.FileSystem && !norm.HasWildcard)
             {
                 ctx.AddOverwritePath(norm.Value);
                 recordedOverwrite = true;
@@ -1333,7 +1349,7 @@ internal static class ShellCommandEvaluator
             }
 
             ctx.AddFinding(RiskCategory.Delete, "del_redirect_overwrite", r.RawText, "bash 输出重定向 > 直接覆盖目标文件");
-            if (!inControlFlow && norm.Kind == NormalizedPathKind.FileSystem && !norm.HasWildcard)
+            if (!inControlFlow && !IsDynamicOverwriteTarget(r.Target) && norm.Kind == NormalizedPathKind.FileSystem && !norm.HasWildcard)
             {
                 ctx.AddOverwritePath(norm.Value);
                 recordedOverwrite = true;
@@ -1370,12 +1386,20 @@ internal static class ShellCommandEvaluator
         return false;
     }
 
+    private static bool IsDynamicOverwriteTarget(string rawTarget) =>
+        rawTarget.Contains('%', StringComparison.Ordinal) || rawTarget.Contains('$', StringComparison.Ordinal);
+
     private static string? ResolveCopyMoveTargetFile(
         string dest,
         string? singleSource,
         CommandShell shell,
         CommandClassifier.ClassificationContext ctx)
     {
+        if (IsDynamicOverwriteTarget(dest))
+        {
+            return null;
+        }
+
         var norm = CommandPathNormalizer.Normalize(dest, shell, ctx.WorkingDirectory, ctx.Environment);
         if (norm.Kind != NormalizedPathKind.FileSystem || norm.HasWildcard)
         {
@@ -1406,11 +1430,14 @@ internal static class ShellCommandEvaluator
 
     private static bool RecordCmdOrBashOverwrite(string target, CommandShell shell, CommandClassifier.ClassificationContext ctx)
     {
-        var norm = CommandPathNormalizer.Normalize(target, shell, ctx.WorkingDirectory, ctx.Environment);
-        if (norm.Kind == NormalizedPathKind.FileSystem && !norm.HasWildcard)
+        if (!IsDynamicOverwriteTarget(target))
         {
-            ctx.AddOverwritePath(norm.Value);
-            return true;
+            var norm = CommandPathNormalizer.Normalize(target, shell, ctx.WorkingDirectory, ctx.Environment);
+            if (norm.Kind == NormalizedPathKind.FileSystem && !norm.HasWildcard)
+            {
+                ctx.AddOverwritePath(norm.Value);
+                return true;
+            }
         }
 
         ctx.OverwritePlanInvalidated = true;
@@ -1464,22 +1491,6 @@ internal static class ShellCommandEvaluator
         {
             ctx.ClassifyNested(CommandShell.Bash, psub, depth + 1);
         }
-    }
-
-    private static bool IsStreamProducerForShell(string lower, IReadOnlyList<EvalArg> args)
-    {
-        if (lower == "base64")
-        {
-            foreach (var a in args)
-            {
-                if (Base64DecodeFlags.Contains(a.Value))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return lower == "printf" || lower == "echo" || lower == "xxd";
     }
 
     private static bool HasNetworkProcessSubstitution(IReadOnlyList<BashToken> argTokens)

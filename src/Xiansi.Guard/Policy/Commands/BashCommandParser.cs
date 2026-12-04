@@ -44,6 +44,7 @@ internal static class BashCommandParser
         var posInPipe = 0;
         string? pendingHereDocDelimiter = null;
         var pendingHereDocStripTabs = false;
+        int? pendingHereDocCommandIndex = null;
         string? capturedHereDoc = null;
         var stmtStart = 0;
         var i = 0;
@@ -63,9 +64,18 @@ internal static class BashCommandParser
                 i++;
                 if (pendingHereDocDelimiter is not null)
                 {
-                    capturedHereDoc = ReadHereDocBody(command, ref i, pendingHereDocDelimiter, pendingHereDocStripTabs);
+                    var body = ReadHereDocBody(command, ref i, pendingHereDocDelimiter, pendingHereDocStripTabs);
                     pendingHereDocDelimiter = null;
                     pendingHereDocStripTabs = false;
+                    if (pendingHereDocCommandIndex is { } hdIdx)
+                    {
+                        commands[hdIdx] = commands[hdIdx] with { HereDocBody = body };
+                        pendingHereDocCommandIndex = null;
+                    }
+                    else
+                    {
+                        capturedHereDoc = body;
+                    }
                 }
 
                 FlushCommand(currentTokens, currentRedirs, capturedHereDoc, pipeIdx, posInPipe, command[stmtStart..lineEnd], commands, localEnv);
@@ -88,7 +98,13 @@ internal static class BashCommandParser
 
             if (ch == ';')
             {
+                var countBefore = commands.Count;
                 FlushCommand(currentTokens, currentRedirs, capturedHereDoc, pipeIdx, posInPipe, command[stmtStart..i], commands, localEnv);
+                if (pendingHereDocDelimiter is not null && pendingHereDocCommandIndex is null && commands.Count > countBefore)
+                {
+                    pendingHereDocCommandIndex = commands.Count - 1;
+                }
+
                 capturedHereDoc = null;
                 pipeIdx++;
                 posInPipe = 0;
@@ -704,6 +720,15 @@ internal static class BashCommandParser
 
             isDynamic = true;
             var name = s[start..end];
+            if (string.Equals(name, "IFS", StringComparison.Ordinal))
+            {
+                findings.Add(new CommandFinding(
+                    RiskCategory.Obfuscated,
+                    "obf_bash_ifs_split",
+                    ReviewSummaryBuilder.TruncateEvidence(s[index..end]),
+                    "bash 使用 $IFS 动态拆词绕过参数边界"));
+            }
+
             var expanded = CommandPathNormalizer.LookupEnv(env, name);
             sb.Append(expanded ?? s[index..end]);
             index = end;

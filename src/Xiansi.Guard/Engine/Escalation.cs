@@ -474,4 +474,183 @@ public sealed partial class GuardEngine
 
         return ToolOutcome.Ok(body);
     }
+
+    /// <summary>
+    /// RT-M7-14：审批确认 <c>cards.confirm</c> 时，若目标为 <c>run_command</c> 关键权限卡片，
+    /// 仅在 <c>_gate</c> 锁内完成状态转换与落库，将命令执行（最长 300s）移出 <c>_gate</c>，
+    /// 避免阻塞急停、状态查询及其他并发工具调用。
+    /// </summary>
+    private ToolOutcome ApproveCardConfirmOutsideGateIfCommand(IReadOnlyDictionary<string, JsonElement>? rawArgs)
+    {
+        var a = new ToolArgs(rawArgs);
+        var cardId = a.Str("card_id");
+        var isPermanent = a.OptBool("permanent") == true;
+
+        CardRow executing;
+        Policy.Commands.CommandShell shell;
+        string command;
+        string workingDir;
+        int timeoutSec;
+        List<Policy.Commands.ScriptRef> scripts;
+
+        lock (_gate)
+        {
+            if (isPermanent)
+            {
+                return FinalizeApprovalAudit("cards.confirm", rawArgs, ApCard(cardId, CardEvent.RequestPermanent, null));
+            }
+
+            var card = LoadCard(cardId);
+            if (card == null)
+            {
+                return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied("card_not_found"));
+            }
+
+            if (card.Kind != CardKind.Escalation || !string.Equals(card.Origin, "escalation:run_command", StringComparison.Ordinal))
+            {
+                ToolOutcome nonCmdOutcome;
+                try
+                {
+                    nonCmdOutcome = ExecuteCard(card, CardEvent.Confirm, ShellActor, null);
+                }
+                catch (GuardIoException ex)
+                {
+                    nonCmdOutcome = ToolOutcome.Denied(ex.Code);
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or JsonException or Microsoft.Data.Sqlite.SqliteException)
+                {
+                    nonCmdOutcome = ToolOutcome.Denied("internal_error", ex.GetType().Name + ": " + ex.Message);
+                }
+
+                return FinalizeApprovalAudit("cards.confirm", rawArgs, nonCmdOutcome);
+            }
+
+            var step = CardMachine.Next(card.State, card.Location, card.Action, CardEvent.Confirm, card.IsDir, CardKind.Escalation);
+            if (step == null)
+            {
+                return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied("invalid_state", card.State.ToString()));
+            }
+
+            if (step.State != CardState.Executing)
+            {
+                var done = card with { State = step.State, Action = step.Action };
+                using var tx = _db.Begin();
+                UpdateCard(tx, done);
+                Decide(tx, done, CardEvent.Confirm.ToString(), ShellActor, step.State.ToString());
+                _audit.Append(tx, "escalation_confirm", ShellActor, new { card_id = card.Id, state = step.State.ToString() });
+                tx.Commit();
+                _audit.FlushAnchor();
+                var b = done.ToJson();
+                b["status"] = done.State.ToString();
+                return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Ok(b));
+            }
+
+            if (IsEmergencyStoppedFast())
+            {
+                return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied(ModeMachine.Stopped));
+            }
+
+            var mode = TickMode();
+            if (ModeMachine.BlockReason(mode) is { } block)
+            {
+                return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied(block));
+            }
+
+            if (mode.Mode != PermissionMode.FullAccess)
+            {
+                return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied(ActionMatrix.RequiresFullAccess));
+            }
+
+            if (_svc.CommandExecutor == null)
+            {
+                return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied(ActionMatrix.NotImplemented));
+            }
+
+            using var doc = JsonDocument.Parse(card.Payload!);
+            var p = doc.RootElement;
+            var cmdArgs = p.GetProperty("args").EnumerateObject().ToDictionary(x => x.Name, x => x.Value.Clone(), StringComparer.Ordinal);
+            var ca = new ToolArgs(cmdArgs);
+            command = ca.Str("command");
+            shell = ParseCommandShell(ca.OptStr("shell"));
+            workingDir = ca.Str("working_dir");
+            timeoutSec = (int)Math.Clamp(ca.OptInt("timeout_seconds") ?? 60, 1, 300);
+
+            scripts = [];
+            if (p.TryGetProperty("scripts", out var scriptsEl) && scriptsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in scriptsEl.EnumerateArray())
+                {
+                    var sp = item.TryGetProperty("path", out var pEl) ? pEl.GetString() : null;
+                    var sha = item.TryGetProperty("sha256", out var hEl) ? hEl.GetString() : null;
+                    if (!string.IsNullOrWhiteSpace(sp) && !string.IsNullOrWhiteSpace(sha))
+                    {
+                        scripts.Add(new Policy.Commands.ScriptRef(sp, Exists: true, Size: 0, Sha256: sha, FromInternet: false, Policy.Commands.ScriptVerdict.Clean));
+                    }
+                }
+            }
+
+            executing = card with { State = CardState.Executing, Action = step.Action };
+            using (var tx = _db.Begin())
+            {
+                if (IsEmergencyStoppedFast())
+                {
+                    return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied(ModeMachine.Stopped));
+                }
+
+                UpdateCard(tx, executing);
+                Decide(tx, executing, CardEvent.Confirm.ToString(), ShellActor, "executing");
+                tx.Commit();
+            }
+        }
+
+        // 在 _gate 锁外执行命令，不阻塞急停、其他工具与审批调用
+        ToolOutcome outcome;
+        string? changed = null;
+        try
+        {
+            ThrowIfEmergencyStopped();
+            outcome = ExecuteCommandWithScriptLocks(shell, command, workingDir, timeoutSec, scripts, []);
+            if (outcome.IsError && outcome.Code == "script_toctou_mismatch")
+            {
+                changed = "script_toctou_mismatch";
+                outcome = ToolOutcome.Denied("escalation_target_changed", "script_toctou_mismatch");
+            }
+        }
+        catch (GuardIoException ex)
+        {
+            outcome = ToolOutcome.Denied(ex.Code);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            outcome = ToolOutcome.Denied("internal_error", ex.GetType().Name + ": " + ex.Message);
+        }
+
+        lock (_gate)
+        {
+            var evDone = outcome.IsError
+                ? (changed != null || IsTargetChange(outcome.Code) ? CardEvent.Mismatch : CardEvent.Failed)
+                : CardEvent.Succeeded;
+            var next = CardMachine.Next(CardState.Executing, executing.Location, executing.Action, evDone, executing.IsDir, CardKind.Escalation)!;
+            var final = executing with
+            {
+                State = next.State,
+                Action = CardAction.None,
+                LastError = outcome.IsError ? outcome.Code + (changed != null ? ":" + changed : "") : null,
+                Result = outcome.Body.ToJsonString(),
+            };
+            using (var tx = _db.Begin())
+            {
+                UpdateCard(tx, final);
+                Decide(tx, final, "executed", ShellActor, final.State.ToString());
+                _audit.Append(tx, "escalation_" + final.State.ToString().ToLowerInvariant(), ShellActor, new { card_id = executing.Id, tool = "run_command", code = outcome.Code });
+                tx.Commit();
+                _audit.FlushAnchor();
+            }
+
+            var body = final.ToJson();
+            body["status"] = final.State.ToString();
+            body["result"] = outcome.Body.DeepClone();
+            return FinalizeApprovalAudit("cards.confirm", rawArgs, new ToolOutcome(outcome.IsError, body));
+        }
+    }
 }

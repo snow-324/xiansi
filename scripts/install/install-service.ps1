@@ -168,6 +168,10 @@ else {
 
 # 步骤 2：部署程序文件到 C:\Program Files\Xiansi\
 Write-Step "[步骤 2/6] 部署程序文件到 $ProgramDir 并收紧目录权限（仅 SYSTEM/Administrators 可写，Users 只读执行）"
+if (Test-IsReparsePoint -Path $ProgramDir) {
+    Write-Error "安装已中止：检测到程序目录 $ProgramDir 为符号链接或联接点（防抢注保护）。"
+    exit 2
+}
 if (-not $DryRun) {
     if (Test-Path -LiteralPath $ProgramDir) {
         Remove-Item -LiteralPath $ProgramDir -Recurse -Force
@@ -184,7 +188,8 @@ Invoke-Native -FilePath "icacls.exe" -ArgumentList @($ProgramDir, "/inheritance:
 # 步骤 3：严格按 ADR-036 S11 顺序注册并加固 Windows 服务（先 sc create + sc sidtype unrestricted，再做数据目录 icacls）
 Write-Step "[步骤 3/6] 按 ADR-036 S11 顺序注册并加固 Windows 服务 $ServiceName"
 $guardInstalledExe = Join-Path (Join-Path $ProgramDir "Guard") "Xiansi.Guard.exe"
-$binPathCmd = "\`"$guardInstalledExe\`" service --data \`"$DataDir\`" --user-sid $UserSid"
+$guardConfigPath = Join-Path (Join-Path $DataDir "config") "guard.json"
+$binPathCmd = "\`"$guardInstalledExe\`" service --data \`"$DataDir\`" --config \`"$guardConfigPath\`" --user-sid $UserSid"
 if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
     $binPathCmd = "$binPathCmd --proxy \`"$Proxy\`""
 }
@@ -232,8 +237,8 @@ Invoke-Native -FilePath "sc.exe" -ArgumentList @("failure", $ServiceName, "reset
 Invoke-Native -FilePath "sc.exe" -ArgumentList @("failureflag", $ServiceName, "1") | Out-Null
 
 # 步骤 4：创建 Guard 独占数据目录与最小权限 ACL（必须在 sc create + sc sidtype unrestricted 之后）
-Write-Step "[步骤 4/6] 创建独占数据目录 $DataDir 及 state/quarantine/snapshots/audit 子目录并配置 icacls"
-$subDirs = @("state", "quarantine", "snapshots", "audit")
+Write-Step "[步骤 4/6] 创建独占数据目录 $DataDir 及 config/state/quarantine/snapshots/audit 子目录并配置 icacls"
+$subDirs = @("config", "state", "quarantine", "snapshots", "audit")
 if (-not $DryRun) {
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
     foreach ($sub in $subDirs) {

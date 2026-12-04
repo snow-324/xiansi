@@ -183,6 +183,9 @@ $normData = [System.IO.Path]::GetFullPath($DataDir).TrimEnd('\')
 if ($normProgram -ieq $normData) {
     throw "安全中止：ProgramDir 与 DataDir 相同（$normProgram），拒绝清理以避免误删数据目录。"
 }
+if ($normData.StartsWith($normProgram + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "安全中止：ProgramDir（$normProgram）为 DataDir（$normData）的父目录，拒绝清理以避免误删数据目录。"
+}
 
 if ($DryRun) {
     Write-Step "计划清理程序目录：$ProgramDir（不触碰数据目录 $DataDir）"

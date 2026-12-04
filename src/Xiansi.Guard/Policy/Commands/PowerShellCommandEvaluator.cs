@@ -298,6 +298,10 @@ internal static class PowerShellCommandEvaluator
             {
                 pipelineHasGetService = true;
                 pipelineGetServiceFilteredSafe = IsGetServiceFilteredAwayFromSelf(elem.Args, ctx);
+                if (!pipelineGetServiceFilteredSafe)
+                {
+                    state.HasServiceController = true;
+                }
             }
             else if (string.Equals(resolved, "Where-Object", StringComparison.OrdinalIgnoreCase))
             {
@@ -558,7 +562,7 @@ internal static class PowerShellCommandEvaluator
         if (string.Equals(resolved, "Invoke-CimMethod", StringComparison.OrdinalIgnoreCase)
             || string.Equals(resolved, "Invoke-WmiMethod", StringComparison.OrdinalIgnoreCase))
         {
-            EvaluateCimWmiMethod(elem, ctx);
+            EvaluateCimWmiMethod(elem, ctx, state);
             return;
         }
 
@@ -927,6 +931,26 @@ internal static class PowerShellCommandEvaluator
         {
             flow.HasLocalExecution = true;
             ctx.InspectLocalExecutionTarget(filePath, CommandShell.PowerShell, depth);
+
+            var argList = ExtractNamedParamValue(elem.Args, "ArgumentList", out var dynArgList, state);
+            if (argList is not null || dynArgList)
+            {
+                var startArgs = new List<EvalArg>();
+                if (argList is not null)
+                {
+                    foreach (var part in argList.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        startArgs.Add(new EvalArg(part, part, false));
+                    }
+                }
+                else
+                {
+                    startArgs.Add(new EvalArg("$dynamic", "$dynamic", true));
+                }
+
+                var leafNoExt = CommandClassifier.StripExtension(CommandClassifier.ExtractLeafName(filePath));
+                CommonCommandRules.EvaluateExternalCommand(filePath, leafNoExt, startArgs, CommandShell.PowerShell, depth, ctx, flow);
+            }
         }
     }
 
@@ -1131,11 +1155,21 @@ internal static class PowerShellCommandEvaluator
         }
     }
 
-    private static void EvaluateCimWmiMethod(PsPipelineElement elem, CommandClassifier.ClassificationContext ctx)
+    private static void EvaluateCimWmiMethod(PsPipelineElement elem, CommandClassifier.ClassificationContext ctx, PsEvalState state)
     {
-        var methodName = ExtractNamedParamValue(elem.Args, "MethodName", out _, PsEvalState.Empty)
-            ?? ExtractNamedParamValue(elem.Args, "Name", out _, PsEvalState.Empty);
-        var className = ExtractNamedParamValue(elem.Args, "ClassName", out _, PsEvalState.Empty);
+        var methodName = ExtractNamedParamValue(elem.Args, "MethodName", out var dynMethod, state);
+        if (methodName is null && !dynMethod)
+        {
+            methodName = ExtractNamedParamValue(elem.Args, "Name", out dynMethod, state);
+        }
+
+        var className = ExtractNamedParamValue(elem.Args, "ClassName", out _, state);
+
+        if (dynMethod)
+        {
+            ctx.AddFinding(RiskCategory.Obfuscated, "obf_ps_dynamic_command", elem.RawText, "CIM/WMI 调用使用动态方法名");
+            return;
+        }
 
         if (string.Equals(methodName, "Terminate", StringComparison.OrdinalIgnoreCase))
         {
@@ -1201,10 +1235,15 @@ internal static class PowerShellCommandEvaluator
         {
             InspectPipeStreamCreation(elem.Args, ctx);
         }
-        else if (typeOrCom.Contains("StreamWriter", StringComparison.OrdinalIgnoreCase))
+        else if (typeOrCom.Contains("StreamWriter", StringComparison.OrdinalIgnoreCase)
+            || typeOrCom.Contains("FileStream", StringComparison.OrdinalIgnoreCase))
         {
-            ctx.AddFinding(RiskCategory.Delete, "del_dotnet_delete", elem.RawText, "构造 StreamWriter 截断或覆盖目标文件");
+            ctx.AddFinding(RiskCategory.Delete, "del_dotnet_delete", elem.RawText, "构造 StreamWriter/FileStream 截断或覆盖目标文件");
             InspectCommandPathArgs("New-Object", elem.Args, ctx, state, checkStartupWrite: true);
+        }
+        else if (typeOrCom.Contains("ProcessStartInfo", StringComparison.OrdinalIgnoreCase))
+        {
+            ctx.AddFinding(RiskCategory.Obfuscated, "obf_dotnet_process_start", elem.RawText, "构造 ProcessStartInfo 启动外部进程");
         }
         else if (typeOrCom.Contains("ServiceController", StringComparison.OrdinalIgnoreCase))
         {
@@ -1322,9 +1361,16 @@ internal static class PowerShellCommandEvaluator
             }
 
             var method = call.MethodName!;
-            if (call.IsStatic && call.TypeName is not null)
+            if (call.IsStatic)
             {
-                EvaluateStaticMemberCall(call, method, ctx, flow, state);
+                if (call.TypeName is not null)
+                {
+                    EvaluateStaticMemberCall(call, method, ctx, flow, state);
+                }
+                else
+                {
+                    ctx.AddFinding(RiskCategory.Obfuscated, "obf_ps_dynamic_command", call.RawText, "PowerShell 通过变量或动态类型调用静态方法");
+                }
             }
             else
             {
@@ -1420,6 +1466,20 @@ internal static class PowerShellCommandEvaluator
             return;
         }
 
+        if (string.Equals(shortType, "Environment", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(method, "SetEnvironmentVariable", StringComparison.OrdinalIgnoreCase))
+        {
+            ctx.AddFinding(RiskCategory.System, "sys_env_modify", call.RawText, "调用 [Environment]::SetEnvironmentVariable 修改环境变量");
+            return;
+        }
+
+        if (string.Equals(shortType, "Type", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(method, "GetType", StringComparison.OrdinalIgnoreCase))
+        {
+            ctx.AddFinding(RiskCategory.Obfuscated, "obf_dotnet_reflection", call.RawText, "调用 [Type]::GetType 动态解析类型");
+            return;
+        }
+
         if (string.Equals(method, "new", StringComparison.OrdinalIgnoreCase))
         {
             if (shortType.EndsWith("NamedPipeClientStream", StringComparison.OrdinalIgnoreCase)
@@ -1431,10 +1491,15 @@ internal static class PowerShellCommandEvaluator
             {
                 state.HasServiceController = true;
             }
-            else if (shortType.EndsWith("StreamWriter", StringComparison.OrdinalIgnoreCase))
+            else if (shortType.EndsWith("StreamWriter", StringComparison.OrdinalIgnoreCase)
+                || shortType.EndsWith("FileStream", StringComparison.OrdinalIgnoreCase))
             {
-                ctx.AddFinding(RiskCategory.Delete, "del_dotnet_delete", call.RawText, "调用 [StreamWriter]::new 截断或覆盖目标文件");
+                ctx.AddFinding(RiskCategory.Delete, "del_dotnet_delete", call.RawText, "调用 [StreamWriter/FileStream]::new 截断或覆盖目标文件");
                 InspectMemberCallPaths(call.Arguments, ctx, state);
+            }
+            else if (shortType.EndsWith("ProcessStartInfo", StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.AddFinding(RiskCategory.Obfuscated, "obf_dotnet_process_start", call.RawText, "调用 [ProcessStartInfo]::new 启动外部进程");
             }
 
             return;

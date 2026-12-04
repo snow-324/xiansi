@@ -537,7 +537,7 @@ public sealed class CommandClassifier : ICommandClassifier
                     norm.Value,
                     facts.Kind == LocalPathKind.File,
                     facts.Size,
-                    null,
+                    facts.Sha256,
                     fromInternet,
                     ScriptVerdict.Unverifiable));
                 return;

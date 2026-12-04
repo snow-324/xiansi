@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using Xiansi.Guard.Platform;
@@ -89,9 +91,65 @@ public sealed partial class GuardEngine
     internal long CurrentWitnessEpoch() =>
         long.TryParse(_db.GetMeta("witness_epoch"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var ep) ? ep : 0;
 
-    private ToolOutcome? CheckElevatedConfirmation(string action, string summary, string? configHash = null, string? actionId = null)
+    internal static string ComputeElevatedParamsHash(string action, ToolArgs? args)
     {
-        var res = _svc.ElevatedConfirmation.Verify(new ElevatedConfirmationRequest(action, summary, configHash, actionId));
+        using var ms = new MemoryStream();
+        using (var w = new Utf8JsonWriter(ms))
+        {
+            w.WriteStartObject();
+            w.WriteString("action", action);
+            w.WritePropertyName("params");
+            w.WriteStartObject();
+            if (args != null)
+            {
+                foreach (var kv in args.Raw
+                    .Where(kv => !string.Equals(kv.Key, "action_id", StringComparison.Ordinal))
+                    .OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                {
+                    w.WritePropertyName(kv.Key);
+                    WriteCanonicalJsonElement(w, kv.Value);
+                }
+            }
+
+            w.WriteEndObject();
+            w.WriteEndObject();
+        }
+
+        return Convert.ToHexStringLower(SHA256.HashData(ms.ToArray()));
+    }
+
+    private static void WriteCanonicalJsonElement(Utf8JsonWriter w, JsonElement el)
+    {
+        switch (el.ValueKind)
+        {
+            case JsonValueKind.Object:
+                w.WriteStartObject();
+                foreach (var prop in el.EnumerateObject().OrderBy(p => p.Name, StringComparer.Ordinal))
+                {
+                    w.WritePropertyName(prop.Name);
+                    WriteCanonicalJsonElement(w, prop.Value);
+                }
+
+                w.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                w.WriteStartArray();
+                foreach (var item in el.EnumerateArray())
+                {
+                    WriteCanonicalJsonElement(w, item);
+                }
+
+                w.WriteEndArray();
+                break;
+            default:
+                el.WriteTo(w);
+                break;
+        }
+    }
+
+    private ToolOutcome? CheckElevatedConfirmation(string action, string summary, string? configHash = null, string? actionId = null, string? paramsHash = null)
+    {
+        var res = _svc.ElevatedConfirmation.Verify(new ElevatedConfirmationRequest(action, summary, configHash, actionId, paramsHash));
         if (res.Allowed)
         {
             return null;
@@ -115,20 +173,22 @@ public sealed partial class GuardEngine
     }
 
     /// <summary>
-    /// 修改安全配置（reviewer.set / witness.set）前的前置完整性检查：
+    /// 修改安全配置或敏感策略（reviewer.set / witness.set / proxy.set / rules.* / settings.set_pre_quarantine / mode.set）前的前置完整性检查：
     /// 1) 若当前已处于完整性锁定态，直接拒绝；
-    /// 2) 校验除本次待覆写目标文件之外的其余磁盘配置文件（必含 guard.json）哈希是否与已确认基线一致，
-    ///    不一致则立即锁定并拒绝写入，防止借 reviewer.set / witness.set 洗白被篡改的 guard.json 或其他配置文件。
+    /// 2) 校验除本次待覆写目标文件之外的其余磁盘配置文件（必含 guard.json、reviewer.json、witness.json、proxy.json）哈希是否与已确认基线一致，
+    ///    分项 meta 缺失时回退核验综合 config_hash；不一致则立即锁定并拒绝写入，防止洗白被篡改的配置文件。
     /// </summary>
-    private ToolOutcome? EnsureBaselineIntactBeforeConfigWrite(string targetConfig)
+    private ToolOutcome? EnsureBaselineIntactBeforeConfigWrite(string? targetConfig, out string guardHash)
     {
+        guardHash = string.Empty;
         var mode = LoadMode(null);
         if (mode.IntegrityLocked || IsIntegrityLockedFast())
         {
             return ToolOutcome.Denied(ModeMachine.Locked);
         }
 
-        var (_, guardHash) = GuardConfigFile.Load(_settings.ConfigPath);
+        var (_, loadedGuardHash) = GuardConfigFile.Load(_settings.ConfigPath);
+        guardHash = loadedGuardHash;
         var known = _db.GetMeta("config_hash");
         var confirmed = _db.GetMeta("baseline_confirmed") == "1";
         if (!confirmed || known == null)
@@ -137,8 +197,14 @@ public sealed partial class GuardEngine
             return ToolOutcome.Denied(ModeMachine.Locked);
         }
 
+        var anySubMetaMissing = false;
+
         var knownGuard = _db.GetMeta("guard_config_hash");
-        if (knownGuard != null && !string.Equals(guardHash, knownGuard, StringComparison.OrdinalIgnoreCase))
+        if (knownGuard == null)
+        {
+            anySubMetaMissing = true;
+        }
+        else if (!string.Equals(guardHash, knownGuard, StringComparison.OrdinalIgnoreCase))
         {
             LockIntegrity("config_hash_mismatch");
             return ToolOutcome.Denied(ModeMachine.Locked);
@@ -148,7 +214,11 @@ public sealed partial class GuardEngine
         {
             var currentReviewer = ComputeOptionalFileHash(ReviewerConfigFilePath()) ?? "<missing>";
             var knownReviewer = _db.GetMeta("reviewer_config_hash");
-            if (knownReviewer != null && !string.Equals(currentReviewer, knownReviewer, StringComparison.OrdinalIgnoreCase))
+            if (knownReviewer == null)
+            {
+                anySubMetaMissing = true;
+            }
+            else if (!string.Equals(currentReviewer, knownReviewer, StringComparison.OrdinalIgnoreCase))
             {
                 LockIntegrity("config_hash_mismatch");
                 return ToolOutcome.Denied(ModeMachine.Locked);
@@ -159,7 +229,36 @@ public sealed partial class GuardEngine
         {
             var currentWitness = _witnessConfigStore.ComputeFileHash() ?? "<missing>";
             var knownWitness = _db.GetMeta("witness_config_hash");
-            if (knownWitness != null && !string.Equals(currentWitness, knownWitness, StringComparison.OrdinalIgnoreCase))
+            if (knownWitness == null)
+            {
+                anySubMetaMissing = true;
+            }
+            else if (!string.Equals(currentWitness, knownWitness, StringComparison.OrdinalIgnoreCase))
+            {
+                LockIntegrity("config_hash_mismatch");
+                return ToolOutcome.Denied(ModeMachine.Locked);
+            }
+        }
+
+        if (targetConfig != "proxy")
+        {
+            var currentProxy = _explicitProxyStore.ComputeFileHash() ?? "<missing>";
+            var knownProxy = _db.GetMeta("proxy_config_hash");
+            if (knownProxy == null)
+            {
+                anySubMetaMissing = true;
+            }
+            else if (!string.Equals(currentProxy, knownProxy, StringComparison.OrdinalIgnoreCase))
+            {
+                LockIntegrity("config_hash_mismatch");
+                return ToolOutcome.Denied(ModeMachine.Locked);
+            }
+        }
+
+        if (anySubMetaMissing || targetConfig == null)
+        {
+            var composite = ComputeCompositeConfigHash(guardHash);
+            if (!string.Equals(composite, known, StringComparison.OrdinalIgnoreCase))
             {
                 LockIntegrity("config_hash_mismatch");
                 return ToolOutcome.Denied(ModeMachine.Locked);
@@ -201,8 +300,9 @@ public sealed partial class GuardEngine
                 expectExistingWitness: expectExistingWitness,
                 scanTruncated: scanTruncated);
 
-            // 找到合法 MAC 锚点，或已读完该来源全部日志，或已达最大扫描窗口时结束扫描
-            if (eval.HighestValidEpoch > 0 || eval.HighestValidSeq > 0 || !hitWindowCap || isLastWindow)
+            // 找到合法 MAC 锚点，或（无历史见证预期且已读完），或已达最大扫描窗口时结束扫描；
+            // 若 expectExistingWitness=true 但当前窗口未找到合法锚点（例如被空白/无效事件挤出 200 窗口），必须继续扩大窗口。
+            if (eval.HighestValidEpoch > 0 || eval.HighestValidSeq > 0 || (!hitWindowCap && !expectExistingWitness) || isLastWindow)
             {
                 break;
             }
@@ -431,12 +531,12 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApWitnessSet(ToolArgs a)
     {
-        if (EnsureBaselineIntactBeforeConfigWrite("witness") is { } integrityDeny)
+        if (EnsureBaselineIntactBeforeConfigWrite("witness", out var guardHash) is { } integrityDeny)
         {
             return integrityDeny;
         }
 
-        if (CheckElevatedConfirmation("witness.set", "修改机外见证配置", actionId: a.OptStr("action_id")) is { } elevDeny)
+        if (CheckElevatedConfirmation("witness.set", "修改机外见证配置", actionId: a.OptStr("action_id"), paramsHash: ComputeElevatedParamsHash("witness.set", a)) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -453,10 +553,9 @@ public sealed partial class GuardEngine
             }
 
             _witnessConfigStore.Clear();
-            var (_, guardHashOff) = GuardConfigFile.Load(_settings.ConfigPath);
             using (var tx = _db.Begin())
             {
-                UpdateCompositeConfigBaseline(tx, guardHashOff);
+                UpdateCompositeConfigBaseline(tx, guardHash);
                 _db.Exec("UPDATE witness_queue SET state='cancelled' WHERE state='pending'", tx);
                 _db.SetMeta("witness_remote_first_fail_at", string.Empty, tx);
                 _db.SetMeta("witness_remote_24h_alerted", "0", tx);
@@ -480,7 +579,6 @@ public sealed partial class GuardEngine
         }
 
         _witnessConfigStore.Save(check);
-        var (_, guardHash) = GuardConfigFile.Load(_settings.ConfigPath);
         using (var tx = _db.Begin())
         {
             UpdateCompositeConfigBaseline(tx, guardHash);

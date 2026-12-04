@@ -18,12 +18,12 @@ public sealed partial class GuardEngine
 
     private ToolOutcome ApProxySet(ToolArgs a)
     {
-        if (EnsureBaselineIntactBeforeConfigWrite("proxy") is { } integrityDeny)
+        if (EnsureBaselineIntactBeforeConfigWrite("proxy", out var guardHash) is { } integrityDeny)
         {
             return integrityDeny;
         }
 
-        if (CheckElevatedConfirmation("proxy.set", "修改 Guard 显式出站代理配置", actionId: a.OptStr("action_id")) is { } elevDeny)
+        if (CheckElevatedConfirmation("proxy.set", "修改 Guard 显式出站代理配置", actionId: a.OptStr("action_id"), paramsHash: ComputeElevatedParamsHash("proxy.set", a)) is { } elevDeny)
         {
             return elevDeny;
         }
@@ -37,10 +37,9 @@ public sealed partial class GuardEngine
             }
 
             _explicitProxyStore.Clear();
-            var (_, guardHashOff) = GuardConfigFile.Load(_settings.ConfigPath);
             using (var tx = _db.Begin())
             {
-                UpdateCompositeConfigBaseline(tx, guardHashOff);
+                UpdateCompositeConfigBaseline(tx, guardHash);
                 _audit.Append(tx, "proxy_config_changed", ShellActor, new { action = "off", configured = false });
                 tx.Commit();
                 _audit.FlushAnchor();
@@ -64,7 +63,6 @@ public sealed partial class GuardEngine
         }
 
         _explicitProxyStore.Save(check.NormalizedProxyUrl, check.ProxyDisplay);
-        var (_, guardHash) = GuardConfigFile.Load(_settings.ConfigPath);
         using (var tx = _db.Begin())
         {
             UpdateCompositeConfigBaseline(tx, guardHash);
