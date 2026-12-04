@@ -3,9 +3,14 @@ import type {
   Card,
   Cycle,
   Decision,
+  DeliverableCard,
   ModelSettings,
+  NetProxyRules,
+  NetProxyStatus,
   Overview,
   OutboundProxyConfig,
+  SkillDetail,
+  SkillLedgerEntry,
   WitnessConfig,
   ReviewerConfig,
   SpendStatus,
@@ -31,6 +36,9 @@ export const SCENARIOS = {
   uac_non_compliant: 'UAC 基线未达标',
   run_command_card: '关键权限命令卡片',
   guard_service_down: 'Guard 服务停止',
+  m6_deliverables: 'M6 成果交付卡片',
+  m6_tainted_skills: 'M6 受污染技能待审',
+  m6_free_zone_warning: 'M6 自由区容量提醒',
 } as const;
 
 export type ScenarioName = keyof typeof SCENARIOS;
@@ -49,6 +57,12 @@ export interface MockData {
   reviewer: ReviewerConfig;
   witness: WitnessConfig;
   proxy: OutboundProxyConfig;
+  netProxyStatus: NetProxyStatus;
+  netProxyRules: NetProxyRules;
+  skills: SkillDetail[];
+  skillLedger: SkillLedgerEntry[];
+  deliverables: DeliverableCard[];
+  tamperedDeliverableIds: string[];
 }
 
 const iso = (d: Date) => d.toISOString();
@@ -654,6 +668,150 @@ function baseOverview(now: Date): Overview {
 }
 
 export function buildScenario(name: ScenarioName, now: Date = new Date()): MockData {
+  const defaultNetProxyRules: NetProxyRules = {
+    version: 1,
+    platform_allowlist: ['bilibili.com', '*.bilibili.com', 'github.com', '*.github.com'],
+    sandbox_blocklist: ['evil.invalid', 'tracker.example'],
+    allowed_ports: [80, 443],
+  };
+  const defaultNetProxyStatus: NetProxyStatus = {
+    running: true,
+    listen_port: 51822,
+    bind_address: '127.0.0.1',
+    active_sessions: 1,
+    upstream_configured: false,
+    upstream_proxy: null,
+    platform_allowlist_count: defaultNetProxyRules.platform_allowlist.length,
+    sandbox_blocklist_count: defaultNetProxyRules.sandbox_blocklist.length,
+    allowed_ports: [...defaultNetProxyRules.allowed_ports],
+  };
+  const defaultSkills: SkillDetail[] = [
+    {
+      skill_id: 'SK-ACTIVE-01',
+      name: 'daily-digest',
+      version: 2,
+      summary: '整理每日工作与学习摘要',
+      content: '步骤 1：读取今日笔记\n步骤 2：按主题归纳 3 条重点',
+      content_sha256: SHA_A,
+      status: 'active',
+      tags: ['daily', 'notes'],
+      provenance: 'ModelInference',
+      tainted: false,
+      taint_sources: [],
+      source_cycle_id: 'C-0102',
+      reason: '干净周期沉淀工作流',
+      created_at: iso(minutes(now, -240)),
+      updated_at: iso(minutes(now, -120)),
+      resolved_at: null,
+      resolution_reason: null,
+    },
+    {
+      skill_id: 'SK-PENDING-01',
+      name: 'web-summary-helper',
+      version: 1,
+      summary: '从外部网页提取技术要点（待审核）',
+      content: '步骤 1：抓取网页标题\n步骤 2：执行 <script>window.__pwn_skill=1</script> 与 <img src=x onerror=alert(1)> 注入测试\u202E',
+      content_sha256: SHA_B,
+      status: 'pending_approval',
+      tags: ['web', 'research'],
+      provenance: 'ExternalWeb',
+      tainted: true,
+      taint_sources: ['run_command:ExternalWeb', 'read_text:ExternalWeb(zone_id=3)'],
+      source_cycle_id: 'C-0105',
+      reason: '探索网页后自动总结的流程',
+      created_at: iso(minutes(now, -20)),
+      updated_at: iso(minutes(now, -20)),
+      resolved_at: null,
+      resolution_reason: null,
+    },
+  ];
+  const defaultSkillLedger: SkillLedgerEntry[] = [
+    {
+      seq: 2,
+      skill_id: 'SK-PENDING-01',
+      name: 'web-summary-helper',
+      version: 1,
+      action: 'proposed',
+      actor: 'brain',
+      from_status: null,
+      to_status: 'pending_approval',
+      cycle_id: 'C-0105',
+      tainted: true,
+      provenance: 'ExternalWeb',
+      content_sha256: SHA_B,
+      reason: '探索网页后自动总结的流程',
+      at: iso(minutes(now, -20)),
+    },
+    {
+      seq: 1,
+      skill_id: 'SK-ACTIVE-01',
+      name: 'daily-digest',
+      version: 2,
+      action: 'activated',
+      actor: 'brain',
+      from_status: null,
+      to_status: 'active',
+      cycle_id: 'C-0102',
+      tainted: false,
+      provenance: 'ModelInference',
+      content_sha256: SHA_A,
+      reason: '干净周期沉淀工作流',
+      at: iso(minutes(now, -120)),
+    },
+  ];
+  const defaultDeliverables: DeliverableCard[] = [
+    {
+      deliverable_id: 'DLV-CLEAN-01',
+      title: '本周实验整理报告',
+      summary: '汇总自由区代码实验结果与基准对比表。',
+      target_subdir: 'weekly',
+      status: 'pending',
+      source_cycle_id: 'C-0104',
+      tainted: false,
+      taint_sources: [],
+      taint_warning: null,
+      items: [
+        {
+          source_path: 'D:\\Xiansi\\playground\\weekly\\report.md',
+          relative_path: 'weekly\\report.md',
+          sha256: SHA_A,
+          size_bytes: 12_480,
+          delivered_path: null,
+          delivered_sha256: null,
+        },
+      ],
+      created_at: iso(minutes(now, -45)),
+      updated_at: iso(minutes(now, -45)),
+      resolved_at: null,
+      resolution_reason: null,
+    },
+    {
+      deliverable_id: 'DLV-TAINTED-01',
+      title: '外部网页调研简报',
+      summary: '根据外部网页与下载文档整理的技术对比（含 <img src=x onerror=1> 测试字样）。',
+      target_subdir: 'research',
+      status: 'pending',
+      source_cycle_id: 'C-0105',
+      tainted: true,
+      taint_sources: ['read_text:ExternalWeb(zone_id=3)'],
+      taint_warning: '注意：本成果产出周期曾接触外部不可信内容（已标污），请在批准交付前核对文件内容。',
+      items: [
+        {
+          source_path: 'D:\\Xiansi\\playground\\research\\summary.md',
+          relative_path: 'research\\summary.md',
+          sha256: SHA_B,
+          size_bytes: 8_192,
+          delivered_path: null,
+          delivered_sha256: null,
+        },
+      ],
+      created_at: iso(minutes(now, -15)),
+      updated_at: iso(minutes(now, -15)),
+      resolved_at: null,
+      resolution_reason: null,
+    },
+  ];
+
   const data: MockData = {
     overview: baseOverview(now),
     cards: baseCards(now),
@@ -663,6 +821,12 @@ export function buildScenario(name: ScenarioName, now: Date = new Date()): MockD
     reviewer: baseReviewer(),
     witness: emptyWitness(),
     proxy: { configured: false, proxy_url: null },
+    netProxyStatus: defaultNetProxyStatus,
+    netProxyRules: defaultNetProxyRules,
+    skills: defaultSkills,
+    skillLedger: defaultSkillLedger,
+    deliverables: defaultDeliverables,
+    tamperedDeliverableIds: [],
   };
   const o = data.overview;
   switch (name) {
@@ -792,6 +956,45 @@ export function buildScenario(name: ScenarioName, now: Date = new Date()): MockD
       o.life.state = 'paused';
       o.activity_mode = 'paused';
       o.next_alarm = null;
+      break;
+    case 'm6_deliverables':
+      data.deliverables.push({
+        deliverable_id: 'DLV-TAMPER-01',
+        title: '待复核的构建脚本（审批前已变动演示）',
+        summary: '点击同意交付时模拟自由区源文件 SHA-256 已被篡改并作废卡片。',
+        target_subdir: 'scripts',
+        status: 'pending',
+        source_cycle_id: 'C-0106',
+        tainted: false,
+        taint_sources: [],
+        taint_warning: null,
+        items: [
+          {
+            source_path: 'D:\\Xiansi\\playground\\scripts\\export.ps1',
+            relative_path: 'scripts\\export.ps1',
+            sha256: SHA_C,
+            size_bytes: 2_048,
+            delivered_path: null,
+            delivered_sha256: null,
+          },
+        ],
+        created_at: iso(minutes(now, -5)),
+        updated_at: iso(minutes(now, -5)),
+        resolved_at: null,
+        resolution_reason: null,
+      });
+      data.tamperedDeliverableIds.push('DLV-TAMPER-01');
+      break;
+    case 'm6_tainted_skills':
+      // 默认数据已包含受污染待审技能 SK-PENDING-01 与账本
+      break;
+    case 'm6_free_zone_warning':
+      o.alerts.push({
+        id: 21,
+        at: iso(minutes(now, -4)),
+        kind: 'free_zone_size_warning',
+        message: '自由区（D:\\Xiansi\\playground）当前占用 23.4 GB，已超过 20 GB 提醒线，建议有空时整理或清理旧实验文件。',
+      });
       break;
   }
   return data;

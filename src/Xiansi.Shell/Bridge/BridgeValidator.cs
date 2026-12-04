@@ -81,6 +81,19 @@ public static partial class BridgeValidator
         "witness.test",
         "proxy.get",
         "proxy.set",
+        "net_proxy.status",
+        "net_proxy.rules.get",
+        "net_proxy.rules.set",
+        "skills.list",
+        "skills.get",
+        "skills.approve",
+        "skills.reject",
+        "skills.archive",
+        "skills.ledger",
+        "deliverables.list",
+        "deliverables.get",
+        "deliverables.approve",
+        "deliverables.reject",
     };
 
     public static readonly IReadOnlySet<string> GuardMethods = new HashSet<string>(StringComparer.Ordinal)
@@ -111,6 +124,24 @@ public static partial class BridgeValidator
         "witness.test",
         "proxy.get",
         "proxy.set",
+        "net_proxy.status",
+        "net_proxy.rules.get",
+        "net_proxy.rules.set",
+    };
+
+    private static readonly HashSet<string> SkillStatuses = new(StringComparer.Ordinal)
+    {
+        "active",
+        "pending_approval",
+        "archived",
+    };
+
+    private static readonly HashSet<string> DeliverableStatuses = new(StringComparer.Ordinal)
+    {
+        "pending",
+        "delivered",
+        "rejected",
+        "invalidated",
     };
 
     private static readonly HashSet<string> CardStates = new(StringComparer.Ordinal)
@@ -365,7 +396,21 @@ public static partial class BridgeValidator
         or "reviewer.get"
         or "witness.get"
         or "witness.test"
-        or "proxy.get" => RequireEmptyObject(p),
+        or "proxy.get"
+        or "net_proxy.status"
+        or "net_proxy.rules.get" => RequireEmptyObject(p),
+
+        "net_proxy.rules.set" => ValidateNetProxyRulesSet(p),
+        "skills.list" => ValidateSkillsList(p),
+        "skills.get" => ValidateSkillsGet(p),
+        "skills.approve" => ValidateIdWithOptionalReason(p, "skill_id"),
+        "skills.reject" => ValidateIdWithOptionalReason(p, "skill_id"),
+        "skills.archive" => ValidateIdWithOptionalReason(p, "skill_id"),
+        "skills.ledger" => ValidateSkillsLedger(p),
+        "deliverables.list" => ValidateDeliverablesList(p),
+        "deliverables.get" => ValidateSingleId(p, "deliverable_id"),
+        "deliverables.approve" => ValidateIdWithOptionalReason(p, "deliverable_id"),
+        "deliverables.reject" => ValidateIdWithOptionalReason(p, "deliverable_id"),
 
         "integrity.accept" => ValidateIntegrityAccept(p),
         "mode.set" => ValidateModeSet(p),
@@ -1444,6 +1489,318 @@ public static partial class BridgeValidator
         return string.Equals(rawHost, "127.0.0.1", StringComparison.Ordinal)
             || string.Equals(rawHost, "[::1]", StringComparison.Ordinal)
             || string.Equals(rawHost, "localhost", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // ------------------------------------------------------------------ M6-4：出站代理规则、技能系统与成果交付参数校验
+
+    private static string? ValidateNetProxyRulesSet(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "platform_allowlist", "sandbox_blocklist", "allowed_ports", "action_id") is { } extra)
+        {
+            return extra;
+        }
+
+        if (ValidateOptionalActionId(p) is { } actionErr)
+        {
+            return actionErr;
+        }
+
+        var hasAnyRule = false;
+        if (p.TryGetProperty("platform_allowlist", out var allowElem))
+        {
+            hasAnyRule = true;
+            if (ValidateDomainArray(allowElem, "platform_allowlist") is { } err)
+            {
+                return err;
+            }
+        }
+
+        if (p.TryGetProperty("sandbox_blocklist", out var blockElem))
+        {
+            hasAnyRule = true;
+            if (ValidateDomainArray(blockElem, "sandbox_blocklist") is { } err)
+            {
+                return err;
+            }
+        }
+
+        if (p.TryGetProperty("allowed_ports", out var portsElem))
+        {
+            hasAnyRule = true;
+            if (portsElem.ValueKind != JsonValueKind.Array)
+            {
+                return "allowed_ports 必须是整数数组";
+            }
+
+            var count = 0;
+            foreach (var item in portsElem.EnumerateArray())
+            {
+                count++;
+                if (count > 64)
+                {
+                    return "allowed_ports 最多包含 64 个端口";
+                }
+
+                if (!TryGetExactInt64(item, out var port) || port < 1 || port > 65535)
+                {
+                    return "allowed_ports 中每个端口必须是 1–65535 的整数";
+                }
+            }
+
+            if (count == 0)
+            {
+                return "allowed_ports 不能为空数组";
+            }
+        }
+
+        return hasAnyRule ? null : "至少需要提供 platform_allowlist、sandbox_blocklist 或 allowed_ports 之一";
+    }
+
+    private static string? ValidateDomainArray(JsonElement arr, string fieldName)
+    {
+        if (arr.ValueKind != JsonValueKind.Array)
+        {
+            return $"{fieldName} 必须是域名字符串数组";
+        }
+
+        var count = 0;
+        foreach (var item in arr.EnumerateArray())
+        {
+            count++;
+            if (count > 512)
+            {
+                return $"{fieldName} 最多包含 512 条域名";
+            }
+
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                return $"{fieldName} 的每一项都必须是字符串";
+            }
+
+            var raw = item.GetString()!;
+            if (!IsValidProxyDomainRule(raw))
+            {
+                return $"{fieldName} 包含非法域名规则";
+            }
+        }
+
+        return null;
+    }
+
+    public static bool IsValidProxyDomainRule(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        var s = raw.Trim();
+        if (s.Length is < 1 or > 255)
+        {
+            return false;
+        }
+
+        foreach (var c in s)
+        {
+            if (char.IsWhiteSpace(c) || char.IsControl(c))
+            {
+                return false;
+            }
+        }
+
+        if (s.StartsWith("*.", StringComparison.Ordinal))
+        {
+            s = s[2..];
+        }
+
+        if (s.Length == 0 || s.StartsWith('.') || s.EndsWith('.') || s.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (s.Contains("://", StringComparison.Ordinal)
+            || s.Contains('/')
+            || s.Contains('\\')
+            || s.Contains(':')
+            || s.Contains('@')
+            || s.Contains('*'))
+        {
+            return false;
+        }
+
+        var labels = s.Split('.');
+        if (labels.Length < 2)
+        {
+            return false;
+        }
+
+        foreach (var label in labels)
+        {
+            if (label.Length is < 1 or > 63 || label.StartsWith('-') || label.EndsWith('-'))
+            {
+                return false;
+            }
+
+            foreach (var c in label)
+            {
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static string? ValidateSkillsList(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "status", "name", "limit") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("status", out var stElem))
+        {
+            if (stElem.ValueKind != JsonValueKind.String || !SkillStatuses.Contains(stElem.GetString()!))
+            {
+                return "status 必须是 active、pending_approval 或 archived";
+            }
+        }
+
+        if (p.TryGetProperty("name", out var nElem))
+        {
+            if (nElem.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(nElem.GetString()) || nElem.GetString()!.Length > 64)
+            {
+                return "name 必须是 1–64 字符的非空字符串";
+            }
+        }
+
+        if (p.TryGetProperty("limit", out var limElem))
+        {
+            if (!TryGetExactInt64(limElem, out var l) || l < 1 || l > 200)
+            {
+                return "limit 必须是 1–200 的整数";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateSkillsGet(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "skill_id", "name") is { } extra)
+        {
+            return extra;
+        }
+
+        var hasId = p.TryGetProperty("skill_id", out var idElem);
+        var hasName = p.TryGetProperty("name", out var nElem);
+        if (!hasId && !hasName)
+        {
+            return "需要提供 skill_id 或 name";
+        }
+
+        if (hasId && (idElem.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(idElem.GetString()) || idElem.GetString()!.Length > 64))
+        {
+            return "skill_id 必须是 1–64 字符的非空字符串";
+        }
+
+        if (hasName && (nElem.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(nElem.GetString()) || nElem.GetString()!.Length > 64))
+        {
+            return "name 必须是 1–64 字符的非空字符串";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateSkillsLedger(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "skill_id", "name", "limit") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("skill_id", out var idElem))
+        {
+            if (idElem.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(idElem.GetString()) || idElem.GetString()!.Length > 64)
+            {
+                return "skill_id 必须是 1–64 字符的非空字符串";
+            }
+        }
+
+        if (p.TryGetProperty("name", out var nElem))
+        {
+            if (nElem.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(nElem.GetString()) || nElem.GetString()!.Length > 64)
+            {
+                return "name 必须是 1–64 字符的非空字符串";
+            }
+        }
+
+        if (p.TryGetProperty("limit", out var limElem))
+        {
+            if (!TryGetExactInt64(limElem, out var l) || l < 1 || l > 200)
+            {
+                return "limit 必须是 1–200 的整数";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateDeliverablesList(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "status", "limit") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("status", out var stElem))
+        {
+            if (stElem.ValueKind != JsonValueKind.String || !DeliverableStatuses.Contains(stElem.GetString()!))
+            {
+                return "status 必须是 pending、delivered、rejected 或 invalidated";
+            }
+        }
+
+        if (p.TryGetProperty("limit", out var limElem))
+        {
+            if (!TryGetExactInt64(limElem, out var l) || l < 1 || l > 100)
+            {
+                return "limit 必须是 1–100 的整数";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateIdWithOptionalReason(JsonElement p, string idKey)
+    {
+        if (CheckAllowedKeys(p, idKey, "reason") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, idKey, 1, 64, out _))
+        {
+            return $"{idKey} 必须是 1–64 字符的非空字符串";
+        }
+
+        if (p.TryGetProperty("reason", out var rElem))
+        {
+            if (rElem.ValueKind != JsonValueKind.String)
+            {
+                return "reason 必须是字符串";
+            }
+
+            var reason = rElem.GetString()!;
+            if (reason.Length > 500 || reason.Any(char.IsControl))
+            {
+                return "reason 不得含控制字符且不超过 500 字";
+            }
+        }
+
+        return null;
     }
 
     // EnvVarRegex attribute relocated below

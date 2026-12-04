@@ -21,8 +21,10 @@ import { EmergencyControl } from './components/EmergencyControl';
 import { CommandBox } from './components/CommandBox';
 import { OverviewPage } from './pages/OverviewPage';
 import { CardsPage } from './pages/CardsPage';
+import { DeliverablesPanel } from './pages/DeliverablesPanel';
 import { JournalPage } from './pages/JournalPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { SkillsPanel } from './pages/SkillsPanel';
 import { UntrustedText } from './text/UntrustedText';
 
 const useStyles = makeStyles({
@@ -72,7 +74,7 @@ const useStyles = makeStyles({
 /** 模拟场景工具条：只在 `npm run dev` 里存在，产物里这一行会被整个删掉。 */
 const DevToolbar = import.meta.env.DEV || import.meta.env.VITE_XIANSI_DEMO === '1' ? lazy(() => import('./components/DevToolbar')) : null;
 
-export type PageName = 'overview' | 'cards' | 'journal' | 'settings';
+export type PageName = 'overview' | 'cards' | 'deliverables' | 'skills' | 'journal' | 'settings';
 
 export function App({ bridge }: { bridge: Bridge | null }) {
   const { theme } = useSystemTheme();
@@ -137,6 +139,8 @@ function Shell() {
             待确认卡片{' '}
             {pendingTotal > 0 && <CounterBadge count={pendingTotal} size="small" color="danger" aria-label={`${pendingTotal} 张待确认`} />}
           </Tab>
+          <Tab value="deliverables">成果交付</Tab>
+          <Tab value="skills">技能管理</Tab>
           <Tab value="journal">思考日志</Tab>
           <Tab value="settings">设置</Tab>
         </TabList>
@@ -173,6 +177,8 @@ function Shell() {
         </div>
         {page === 'overview' && <OverviewPage overview={overview} onOpen={setPage} />}
         {page === 'cards' && <CardsPage />}
+        {page === 'deliverables' && <DeliverablesPanel />}
+        {page === 'skills' && <SkillsPanel />}
         {page === 'journal' && <JournalPage />}
         {page === 'settings' && <SettingsPage overview={overview} />}
       </main>

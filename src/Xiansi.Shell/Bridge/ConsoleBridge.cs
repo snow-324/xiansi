@@ -86,6 +86,7 @@ public sealed class ConsoleBridge : IDisposable
         "settings.set_pre_quarantine",
         "witness.set",
         "proxy.set",
+        "net_proxy.rules.set",
     };
     private static readonly TimeSpan DefaultPollInterval = TimeSpan.FromSeconds(5);
 
@@ -114,6 +115,7 @@ public sealed class ConsoleBridge : IDisposable
         "breakers.reset",
         "witness.set",
         "proxy.set",
+        "net_proxy.rules.set",
         "integrity.accept",
         "settings.set_pre_quarantine",
         "reviewer.set",
@@ -284,6 +286,16 @@ public sealed class ConsoleBridge : IDisposable
             case "spend.revoke_override":
             case "models.get":
             case "models.set":
+            case "skills.list":
+            case "skills.get":
+            case "skills.approve":
+            case "skills.reject":
+            case "skills.archive":
+            case "skills.ledger":
+            case "deliverables.list":
+            case "deliverables.get":
+            case "deliverables.approve":
+            case "deliverables.reject":
                 return await ForwardToCoreAsync(req, ct).ConfigureAwait(false);
 
             default:
