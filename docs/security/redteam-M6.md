@@ -72,3 +72,29 @@ M6 整体架构与防线主干非常扎实：
 - **实跑统计**：`M6RedTeamConfigAndGatesTests` 共 **12 例** — **11 PASS**，**1 FAIL**（`RT-M6-07`）；全仓 `scripts/build.ps1` **0 警告 0 错误**，`Xiansi.BinScan` 扫描 **91 个二进制 0 未放行命中**；既有 **163 条** 红队用例零修改全绿。
 - **修复建议**：
   1. **`RT-M6-07`（Medium）**：统一 `net_proxy.rules.set` 的 `allowed_ports` 契约 — 在 Guard 侧 `ArgSchema` / `Approvals.cs:86` / `ProxyAndSandboxEngine.cs:175-189` 支持标准整数数组（或兼容整数数组与字符串数组），并与 `BridgeValidator.cs:1532` 对齐最大端口数上限（统一为 `ProxyPolicy.MaxAllowedPorts = 16`），确保控制台修改端口规则端到端可用。
+
+---
+
+## 四、M6 修复轮验证状态（2026-12-04 · `review/m6-fix`）
+
+> 修复分支：`review/m6-fix`（基于 `master` `52b48cd` 并合入 `origin/review/m6-redteam` `5318556`）
+> 验证原则：零删改/零放宽 77 条 M6 红队用例及 163 条既有红队用例，全部通过产品代码修复转绿。
+
+| 编号 | 严重度 | 修复状态 | 修复落点 | 回归验证结果 |
+|---|---|---|---|---|
+| RT-M6-01 | **High (P0)** | **已修复** | `src/Xiansi.Guard/Engine/ProxyAndSandboxEngine.cs`、`BrowserEngine.cs` | `RT_M6_01a/b/c`（3/3）PASS；默认 `SandboxTempRoot` 迁至 `<DataDir>\sandbox_tmp`、`ExploreBrowserTempRoot` 迁至 `<DataDir>\browser_explore_tmp`，全部临时/截图路径与自由区遗留陷阱目录逐层校验无 `ReparsePoint` |
+| RT-M6-02 | **High (P0)** | **已修复** | `src/Xiansi.Guard/Engine/BrowserEngine.cs` | `RT_M6_02` PASS；截图限帧与单周期配额提升至 `GuardEngine` 维度计数，与单个 `session_id` 及 `browser_close` 解耦 |
+| RT-M6-03 | **High (P0)** | **已修复** | `src/Xiansi.Guard/Proxy/GuardOutboundProxy.cs` | `RT_M6_03` PASS；`ReadHttpRequestHeadAsync` 拒绝孤立 `\r`/`\n` 与非法控制字符并做严格 ASCII 可打印校验，命中返 `403` 且零上游建连 |
+| RT-M6-04 | **Medium** | **已修复** | `src/Xiansi.Guard/Policy/Browser/BrowserPolicy.cs` | `RT_M6_04` PASS；`ValidateLaunchArguments` 补齐禁止 `--disable-web-security`、`--no-proxy-server`、`--allow-file-access-from-files`、`--disable-site-isolation-trials`、`--remote-debugging-port*`、`--remote-debugging-pipe*` |
+| RT-M6-05 | **Medium** | **已修复** | `src/Xiansi.Guard/Policy/Proxy/ProxyPolicy.cs` | `RT_M6_05`（5/5）PASS；`IsForbiddenIp` 补齐 `::/96`、`2002::/16`、`64:ff9b:1::/48`、`::ffff:0:0:0/96`、`2001:0000::/32`、`fec0::/10` |
+| RT-M6-06 | **Medium** | **已修复** | `src/Xiansi.Guard/Browser/ChromiumHeadlessDriver.cs` | `RunHeadlessProcessAsync` 校验 `!job.HasJob \|\| !job.TryAssign(proc)`，失败立即强杀整棵进程树并返回 `browser_job_assign_failed` |
+| RT-M6-07 | **Medium** | **已修复** | `src/Xiansi.Guard/Policy/ArgSchema.cs`、`Engine/Approvals.cs`、`Engine/ProxyAndSandboxEngine.cs`、`src/Xiansi.Shell/Bridge/BridgeValidator.cs` | `RT_M6_07` PASS；Guard 侧新增 `ArgType.IntOrStringArray` 支持整数数组 `[80, 443]`（兼兼容字符串数组），Shell/Guard 端口上限统一为 `16` |
+| RT-M6-08 | **Low** | **部分闭合** | `src/Xiansi.Guard/Engine/BrowserEngine.cs` | ② 已修复：`EvaluateUrl` 提前至 `AcquireOrCreateBrowserSession` 之前，拒绝非法 URL 零会话泄漏；①（真实 Chromium Proxy-Auth 传递，当前 Fail-closed `407`）留待后续真机浏览演进 |
+
+- **复验汇总**：
+  - `scripts/build.ps1`：全 20 工程 **0 警告 0 错误**，全 6 组件 `Xiansi.BinScan` 扫描 **91 个二进制 0 未放行命中**（2 条既有第三方 `H.NotifyIcon.dll` 放行）。
+  - `Xiansi.Guard.RedTeam.Tests`：**240/240 PASS（0 Failed, 0 Skipped, 0 Errors）**，77 条 M6 红队用例 + 163 条既有红队用例零修改全绿。
+  - `Xiansi.Guard.Tests`：**1020 项中 1014 PASS / 0 Failed / 6 Skipped**；`Xiansi.Guard.Policy` 保持行覆盖 **100.0% (19130/19130)**、分支覆盖 **100.0% (11134/11134)**。
+  - `Xiansi.Shell.Tests`：**154/154 PASS**；`Xiansi.Core.Tests`：**105/105 PASS**；`Xiansi.BinScan.Tests`：**31/31 PASS**。
+  - **结项结论**：M6 红队全部 High / Medium 漏洞已闭合，**具备 M6 正式结项条件**。
+

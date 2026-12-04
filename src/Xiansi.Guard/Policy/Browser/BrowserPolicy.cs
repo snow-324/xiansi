@@ -143,8 +143,7 @@ public static class BrowserPolicy
 
         foreach (var arg in args)
         {
-            if (arg.Equals("--no-sandbox", StringComparison.OrdinalIgnoreCase)
-                || arg.Equals("--disable-setuid-sandbox", StringComparison.OrdinalIgnoreCase))
+            if (IsForbiddenLaunchArg(arg))
             {
                 violation = $"forbidden_arg:{arg}";
                 return false;
@@ -195,6 +194,16 @@ public static class BrowserPolicy
         violation = null;
         return true;
     }
+
+    private static bool IsForbiddenLaunchArg(string arg) =>
+        arg.Equals("--no-sandbox", StringComparison.OrdinalIgnoreCase)
+        || arg.Equals("--disable-setuid-sandbox", StringComparison.OrdinalIgnoreCase)
+        || arg.Equals("--disable-web-security", StringComparison.OrdinalIgnoreCase)
+        || arg.Equals("--no-proxy-server", StringComparison.OrdinalIgnoreCase)
+        || arg.Equals("--allow-file-access-from-files", StringComparison.OrdinalIgnoreCase)
+        || arg.Equals("--disable-site-isolation-trials", StringComparison.OrdinalIgnoreCase)
+        || arg.StartsWith("--remote-debugging-port", StringComparison.OrdinalIgnoreCase)
+        || arg.StartsWith("--remote-debugging-pipe", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsLoopbackTestHost(string host) =>
         host.Equals("127.0.0.1", StringComparison.Ordinal)

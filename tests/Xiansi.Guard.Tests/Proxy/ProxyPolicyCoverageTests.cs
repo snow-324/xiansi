@@ -191,7 +191,8 @@ public sealed class ProxyPolicyCoverageTests
     [InlineData("2001:db8::1", true, "ipv6_documentation_2001_db8_32")]
     [InlineData("2001:db9::1", false, "")]
     [InlineData("2001:cb8::1", false, "")]
-    [InlineData("2002:db8::1", false, "")]
+    [InlineData("2002:db8::1", true, "ipv6_6to4_2002_16")]
+    [InlineData("2003:db8::1", false, "")]
     [InlineData("100::1", true, "ipv6_discard_100_64")]
     [InlineData("2606:2800:220:1:248:1893:25c8:1946", false, "")]
     public void IsForbiddenIp_covers_all_ipv4_and_ipv6_ssrf_ranges(string ipText, bool expectedForbidden, string expectedReason)
@@ -209,7 +210,7 @@ public sealed class ProxyPolicyCoverageTests
         for (int i = 0; i < 12; i++)
         {
             var mutated = (byte[])nat64Base.Clone();
-            mutated[i] = (byte)(mutated[i] ^ 0x01);
+            mutated[i] = (byte)(mutated[i] ^ 0x02);
             Assert.False(ProxyPolicy.IsForbiddenIp(new IPAddress(mutated), out _));
         }
 

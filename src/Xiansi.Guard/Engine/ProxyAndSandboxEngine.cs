@@ -164,17 +164,24 @@ public sealed partial class GuardEngine
         var blocklist = a.Has("sandbox_blocklist") ? a.Arr("sandbox_blocklist") : current.SandboxBlocklist;
 
         IReadOnlyList<int> ports = current.AllowedPorts;
-        if (a.Has("allowed_ports"))
+        if (a.Has("allowed_ports") && a.Raw.TryGetValue("allowed_ports", out var portsElem) && portsElem.ValueKind == JsonValueKind.Array)
         {
             var parsed = new List<int>();
-            foreach (var rawPort in a.Arr("allowed_ports"))
+            foreach (var item in portsElem.EnumerateArray())
             {
-                if (!int.TryParse(rawPort, NumberStyles.None, CultureInfo.InvariantCulture, out var p))
+                if (item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out var intPort))
                 {
-                    return ToolOutcome.Denied("invalid_args", $"invalid_port:{rawPort}");
+                    parsed.Add(intPort);
                 }
-
-                parsed.Add(p);
+                else if (item.ValueKind == JsonValueKind.String
+                    && int.TryParse(item.GetString(), NumberStyles.None, CultureInfo.InvariantCulture, out var strPort))
+                {
+                    parsed.Add(strPort);
+                }
+                else
+                {
+                    return ToolOutcome.Denied("invalid_args", $"invalid_port:{item.GetRawText()}");
+                }
             }
 
             ports = parsed;
@@ -312,9 +319,20 @@ public sealed partial class GuardEngine
 
         // Phase 2：在 _gate 锁外执行 MXC Probe 与容器运行，避免阻塞急停与审批管道
         var runId = NewId("sbx");
-        var tempBase = _settings.SandboxTempRoot ?? Path.Combine(playgroundRoot, ".xiansi-sandbox-tmp");
+        var tempBase = _settings.SandboxTempRoot ?? Path.Combine(Path.GetFullPath(_settings.DataDir), "sandbox_tmp");
+        var legacyTempTrap = Path.Combine(playgroundRoot, ".xiansi-sandbox-tmp");
+        if (HasReparsePointInPath(tempBase) || IsReparsePointEntry(legacyTempTrap))
+        {
+            return FinalizeToolAuditOnly(def.Name, args, ctx, ToolOutcome.Denied("reparse_point_denied", "sandbox temp directory contains reparse point"));
+        }
+
         var runTempDir = Path.Combine(tempBase, runId);
         Directory.CreateDirectory(runTempDir);
+        if (HasReparsePointInPath(runTempDir))
+        {
+            return FinalizeToolAuditOnly(def.Name, args, ctx, ToolOutcome.Denied("reparse_point_denied", "sandbox run temp directory contains reparse point"));
+        }
+
         Directory.CreateDirectory(Path.Combine(runTempDir, "Temp"));
         Directory.CreateDirectory(Path.Combine(runTempDir, "LocalAppData"));
         Directory.CreateDirectory(Path.Combine(runTempDir, "AppData"));
@@ -491,7 +509,7 @@ public sealed partial class GuardEngine
 
             try
             {
-                if (Directory.Exists(runTempDir))
+                if (Directory.Exists(runTempDir) && !HasReparsePointInPath(runTempDir))
                 {
                     Directory.Delete(runTempDir, recursive: true);
                 }
@@ -500,6 +518,77 @@ public sealed partial class GuardEngine
             {
             }
         }
+    }
+
+    internal static bool IsReparsePointEntry(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || (!Directory.Exists(path) && !File.Exists(path)))
+        {
+            return false;
+        }
+
+        try
+        {
+            var attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                return true;
+            }
+
+            if (Directory.Exists(path) && new DirectoryInfo(path).LinkTarget != null)
+            {
+                return true;
+            }
+
+            if (File.Exists(path) && new FileInfo(path).LinkTarget != null)
+            {
+                return true;
+            }
+        }
+        catch
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static bool HasReparsePointInPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string full;
+        try
+        {
+            full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch
+        {
+            return true;
+        }
+
+        var root = Path.GetPathRoot(full);
+        if (string.IsNullOrEmpty(root))
+        {
+            return false;
+        }
+
+        var current = root;
+        var rest = full.Length > root.Length ? full[root.Length..] : string.Empty;
+        var parts = rest.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        foreach (var part in parts)
+        {
+            current = Path.Combine(current, part);
+            if (IsReparsePointEntry(current))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // ------------------------------------------------------------------ 自由区 20GB 防呆提醒（总方案第 9 节）

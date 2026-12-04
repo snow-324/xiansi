@@ -98,7 +98,7 @@ public sealed partial class GuardEngine
         new("net_proxy.rules.set", new ArgSchema(
                 new ArgSpec("platform_allowlist", ArgType.StringArray, false) { MaxItems = Policy.Proxy.ProxyPolicy.MaxDomainRulesPerList, MaxLength = 256 },
                 new ArgSpec("sandbox_blocklist", ArgType.StringArray, false) { MaxItems = Policy.Proxy.ProxyPolicy.MaxDomainRulesPerList, MaxLength = 256 },
-                new ArgSpec("allowed_ports", ArgType.StringArray, false) { MaxItems = Policy.Proxy.ProxyPolicy.MaxAllowedPorts, MaxLength = 8 },
+                new ArgSpec("allowed_ports", ArgType.IntOrStringArray, false) { Min = 1, Max = 65535, MaxItems = Policy.Proxy.ProxyPolicy.MaxAllowedPorts, MaxLength = 8 },
                 new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
             (e, a) => e.ApNetProxyRulesSet(a)),
     ];
