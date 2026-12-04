@@ -31,6 +31,8 @@ import { KeyValues, Section } from '../components/Section';
 import { formatTime, THRESHOLD_LABELS, TIER_LABELS, yuan } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
 import { checkBaseUrl } from '../validation/baseUrl';
+import { AutoRulesSettings } from './AutoRulesSettings';
+import { GamesSettings } from './GamesSettings';
 import { NetProxyRulesSettings } from './NetProxyRulesSettings';
 import { ReviewerSettings } from './ReviewerSettings';
 import { WitnessAndProxySettings } from './WitnessAndProxySettings';
@@ -55,6 +57,8 @@ export function SettingsPage({ overview }: { overview: Overview | null }) {
       <ReviewerSettings />
       <WitnessAndProxySettings />
       <NetProxyRulesSettings />
+      <GamesSettings />
+      <AutoRulesSettings />
       {overview && <GuardSettings preQuarantine={overview.pre_quarantine} />}
     </div>
   );

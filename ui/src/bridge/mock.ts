@@ -1015,6 +1015,164 @@ export class MockBridge implements Bridge {
           updated_at: nowIso,
         };
       }
+
+      // ---------------------------------------------------------------- M8-3：审计浏览、自动规则、记忆与游戏清单
+      case 'audit.list': {
+        this.guardReady();
+        const limit = typeof p.limit === 'number' ? p.limit : 50;
+        const offset = typeof p.offset === 'number' ? p.offset : 0;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 200) this.fail('invalid_params', 'limit must be 1..200');
+        if (!Number.isInteger(offset) || offset < 0) this.fail('invalid_params', 'offset must be >= 0');
+        let items = [...this.data.auditItems];
+        if (typeof p.action === 'string' && p.action.trim()) {
+          items = items.filter((it) => it.action === p.action);
+        }
+        if (typeof p.outcome === 'string' && p.outcome.trim()) {
+          const want = p.outcome.toLowerCase();
+          items = items.filter((it) => it.outcome.toLowerCase() === want);
+        }
+        if (typeof p.since === 'string' && p.since.trim()) {
+          const sinceMs = Date.parse(p.since);
+          if (Number.isNaN(sinceMs)) this.fail('invalid_params', 'invalid since timestamp');
+          items = items.filter((it) => Date.parse(it.timestamp) >= sinceMs);
+        }
+        return {
+          total: items.length,
+          chain_head_seq: this.data.auditChainHeadSeq,
+          chain_head_hash: this.data.auditChainHeadHash,
+          chain_intact: this.data.auditChainIntact,
+          items: items.slice(offset, offset + limit),
+        };
+      }
+      case 'rules.list': {
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_params', 'rules.list takes no arguments');
+        return { items: this.data.autoRules };
+      }
+      case 'rules.set_enabled': {
+        this.guardReady();
+        if (typeof p.rule_id !== 'string' || !p.rule_id.trim()) this.fail('invalid_params', 'rule_id required');
+        if (typeof p.enabled !== 'boolean') this.fail('invalid_params', 'enabled must be boolean');
+        const rule = this.data.autoRules.find((r) => r.rule_id === p.rule_id);
+        if (!rule) this.fail('rule_not_found', '未找到指定自动放行规则');
+        rule.enabled = p.enabled;
+        const nowIso = this.now().toISOString();
+        return { ok: true, rule_id: rule.rule_id, enabled: rule.enabled, updated_at: nowIso };
+      }
+      case 'rules.delete': {
+        this.guardReady();
+        if (typeof p.rule_id !== 'string' || !p.rule_id.trim()) this.fail('invalid_params', 'rule_id required');
+        const idx = this.data.autoRules.findIndex((r) => r.rule_id === p.rule_id);
+        if (idx < 0) this.fail('rule_not_found', '未找到指定自动放行规则');
+        const [removed] = this.data.autoRules.splice(idx, 1);
+        const nowIso = this.now().toISOString();
+        return { ok: true, rule_id: removed.rule_id, deleted: true, updated_at: nowIso };
+      }
+      case 'memory.list': {
+        this.coreReady();
+        const limit = typeof p.limit === 'number' ? p.limit : 50;
+        const offset = typeof p.offset === 'number' ? p.offset : 0;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 200) this.fail('invalid_params', 'limit must be 1..200');
+        if (!Number.isInteger(offset) || offset < 0) this.fail('invalid_params', 'offset must be >= 0');
+        let items = [...this.data.memories];
+        if (typeof p.layer === 'string') {
+          if (!['core', 'episodic', 'semantic'].includes(p.layer)) this.fail('invalid_params', 'invalid layer');
+          items = items.filter((m) => m.layer === p.layer);
+        }
+        if (typeof p.tainted === 'boolean') {
+          items = items.filter((m) => m.tainted === p.tainted);
+        }
+        if (typeof p.query === 'string' && p.query.trim()) {
+          const q = p.query.trim().toLowerCase();
+          items = items.filter(
+            (m) =>
+              m.title.toLowerCase().includes(q) ||
+              m.preview.toLowerCase().includes(q) ||
+              m.source.toLowerCase().includes(q),
+          );
+        }
+        return {
+          total: items.length,
+          items: items.slice(offset, offset + limit),
+        };
+      }
+      case 'memory.history': {
+        this.coreReady();
+        const limit = typeof p.limit === 'number' ? p.limit : 20;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 50) this.fail('invalid_params', 'limit must be 1..50');
+        return {
+          current_commit: this.data.memoryCurrentCommit,
+          items: this.data.memoryHistory.slice(0, limit),
+        };
+      }
+      case 'memory.rollback': {
+        this.coreReady();
+        if (typeof p.commit !== 'string' || !/^[0-9a-fA-F]{7,40}$/.test(p.commit)) {
+          this.fail('invalid_params', 'commit must be 7..40 hex chars');
+        }
+        const target = this.data.memoryHistory.find((h) => h.commit === p.commit || h.commit.startsWith(p.commit));
+        if (!target) this.fail('commit_not_found', '未找到指定历史提交');
+        const nowIso = this.now().toISOString();
+        const newCommit = `f0${String(this.nextDecision++).padStart(5, '0')}a1b2c3d4`;
+        this.data.memoryCurrentCommit = newCommit;
+        this.data.memoryHistory.unshift({
+          commit: newCommit,
+          timestamp: nowIso,
+          message: `revert(memory): rollback to ${target.commit.slice(0, 7)}${typeof p.reason === 'string' && p.reason.trim() ? ` (${p.reason.trim()})` : ''}`,
+          files_changed: target.files_changed,
+        });
+        return { ok: true, rolled_back_to: target.commit, new_commit: newCommit, updated_at: nowIso };
+      }
+      case 'games.list': {
+        this.coreReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_params', 'games.list takes no arguments');
+        return { ...this.data.games, custom_processes: [...this.data.games.custom_processes] };
+      }
+      case 'games.set': {
+        this.coreReady();
+        if (!Array.isArray(p.custom_processes)) this.fail('invalid_params', 'custom_processes must be an array');
+        const forbidden = new Set([
+          'explorer.exe',
+          'svchost.exe',
+          'csrss.exe',
+          'lsass.exe',
+          'wininit.exe',
+          'winlogon.exe',
+          'services.exe',
+          'smss.exe',
+          'dwm.exe',
+          'taskmgr.exe',
+          'cmd.exe',
+          'powershell.exe',
+          'pwsh.exe',
+          'xiansi.guard.exe',
+          'xiansi.core.exe',
+          'xiansi.supervisor.exe',
+          'xiansi.shell.exe',
+          'xiansi.confirm.exe',
+        ]);
+        const next: string[] = [];
+        for (const item of p.custom_processes) {
+          if (
+            typeof item !== 'string' ||
+            item.length < 5 ||
+            item.length > 64 ||
+            item.includes('..') ||
+            !/^[A-Za-z0-9][A-Za-z0-9._-]{0,59}\.exe$/i.test(item) ||
+            forbidden.has(item.toLowerCase())
+          ) {
+            this.fail('invalid_params', `非法或系统进程名: ${String(item)}`);
+          }
+          next.push(item);
+        }
+        const nowIso = this.now().toISOString();
+        this.data.games = {
+          ...this.data.games,
+          custom_processes: next,
+          updated_at: nowIso,
+        };
+        return { ok: true, custom_processes: next, updated_at: nowIso };
+      }
       case '__unused_reviewer_set_tail' as MethodName: {
         this.guardReady();
         const next = this.reviewerSet(p);

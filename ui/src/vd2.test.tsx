@@ -8,9 +8,9 @@ import { VirtualDesktopPanel } from './pages/VirtualDesktopPanel';
 import { callsOf, mock, renderWith } from './test/helpers';
 
 describe('VD-2 桥接契约与 56 方法一致性', () => {
-  it('METHOD_NAMES 与 METHOD_COUNT 精确为 56，且包含全部 5 个 vd.* 方法', () => {
-    expect(METHOD_COUNT).toBe(56);
-    expect(METHOD_NAMES).toHaveLength(56);
+  it('METHOD_NAMES 与 METHOD_COUNT 精确为 65，且包含全部 5 个 vd.* 方法', () => {
+    expect(METHOD_COUNT).toBe(65);
+    expect(METHOD_NAMES).toHaveLength(65);
     for (const m of ['vd.status', 'vd.frame', 'vd.pause', 'vd.resume', 'vd.stop'] as const) {
       expect(METHOD_NAMES).toContain(m);
     }

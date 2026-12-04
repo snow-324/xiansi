@@ -39,7 +39,7 @@
 
 1. **来源**：只处理 `e.Source` 以控制台虚拟主机开头的消息（建议 `https://console.xiansi.example/`，用 `SetVirtualHostNameToFolderMapping` 映射到 `ui/dist`，`CoreWebView2HostResourceAccessKind.Deny`）。
 2. **导航**：`NavigationStarting` 里拒绝所有不在虚拟主机下的地址；`NewWindowRequested` 一律 `Handled = true` 不开窗。关闭 `AreHostObjectsAllowed`、`AreDefaultContextMenusEnabled`，发布版关闭 `AreDevToolsEnabled`。
-3. **白名单**：`method` 必须在 `METHOD_NAMES` 里（56 个，其中 Guard 34 个）；`params` 按 `contract.ts` 严格校验类型、必填项、长度和取值范围，**不允许多余字段**。不认识的方法回 `unknown_method`，参数不对回 `invalid_params`。
+3. **白名单**：`method` 必须在 `METHOD_NAMES` 里（65 个，其中 Guard 38 个）；`params` 按 `contract.ts` 严格校验类型、必填项、长度和取值范围，**不允许多余字段**。不认识的方法回 `unknown_method`，参数不对回 `invalid_params`。
    - `reviewer.set` 照 `docs/handoff/Guard-审查配置.md`「新接口契约」第 2 节校验（`mode: "off"` 不许带别的字段；`api_key` 只在 `key_action = set` 时出现、`key_env_var` 只在 `key_action = env` 时出现）。
    - **模型接口地址**（`models.set` 的 `config.base_url`、`reviewer.set` 的 `base_url`）：只允许 `https`；`http` 只允许 `127.0.0.1`、`[::1]`、`localhost`；其他协议一律拒绝。控制台表单已经先查过一遍（`ui/src/validation/baseUrl.ts`），Shell 不能因此省掉自己这一遍。
 4. **原样转发**：标 `[Guard]` 的方法把 `params` 原样交给审批管道的同名方法，Guard 的结果原样放进 `result`；Guard 拒绝时把 Guard 的 `code` 放进 `error.code`。
@@ -48,7 +48,7 @@
 
 ## 3. 方法映射
 
-### 3.1 直接转发给 Guard 审批管道（`ApprovalPipeClient.CallAsync`，34 个）
+### 3.1 直接转发给 Guard 审批管道（`ApprovalPipeClient.CallAsync`，38 个）
 
 | 契约方法 | 审批管道方法 | 备注 |
 |---|---|---|
@@ -86,8 +86,12 @@
 | `vd.pause` | `vd.pause` | VD-2 新增。可选 `reason?`（≤ 200 字）；进入人工暂停态，Guard 强制拦截大脑写操作 |
 | `vd.resume` | `vd.resume` | VD-2 新增。不带参数；恢复虚拟桌面运行 |
 | `vd.stop` | `vd.stop` | VD-2 新增。可选 `reason?`（≤ 200 字）；立即强杀全部虚拟桌面进程树并销毁隐藏桌面 |
+| `audit.list` | `audit.list` | M8-3 新增。分页与筛选浏览 MAC 审计链（`limit` 1–200、`offset` >= 0、`action`、`outcome`、`since`） |
+| `rules.list` | `rules.list` | M8-3 新增。不带参数；列出全量自动放行规则与命中统计 |
+| `rules.set_enabled` | `rules.set_enabled` | M8-3 新增。启用或停用指定自动放行规则；高敏配置触发提权确认 |
+| `rules.delete` | `rules.delete` | M8-3 新增。删除指定自动放行规则；高敏配置触发提权确认 |
 
-审批管道里另有 `rules.create/list/disable`、`maintenance.run`、`status`：控制台 M4 没用到（规则管理在 M8 完整界面），Shell 的白名单**不要**放进这几个。
+审批管道里另有 `rules.create/disable`、`maintenance.run`、`status`：Shell 的白名单**不要**放进这几个。
 
 ### 3.2 由 `ShellHost` 实现（4 个）
 
@@ -120,6 +124,11 @@
 | `deliverables.get` | M6-4 新增。按 `deliverable_id` 查询成果卡片详情 |
 | `deliverables.approve` | M6-4 新增。复核源文件 SHA-256 并安全不覆盖复制到成果目录 |
 | `deliverables.reject` | M6-4 新增。拒绝成果卡片并写入账本 |
+| `memory.list` | M8-3 新增。按层（core/episodic/semantic）、污点与关键词浏览分层记忆 |
+| `memory.history` | M8-3 新增。查询 CoreMemoryGitStore 提交历史（`limit` 1–50） |
+| `memory.rollback` | M8-3 新增。将核心记忆回滚到指定 7–40 位十六进制提交 |
+| `games.list` | M8-3 新增。不带参数；查询内置游戏数量、自定义让路进程清单与当前活跃游戏 |
+| `games.set` | M8-3 新增。保存自定义 `.exe` 游戏进程清单（拒绝系统进程、路径与通配符） |
 
 `models.set_reviewer`（「审查模型用大脑的哪一档」）在 M4 收尾**作废**：审查模型改成 Guard 自己的一套独立配置，见 3.1 的 `reviewer.get` / `reviewer.set`。
 
