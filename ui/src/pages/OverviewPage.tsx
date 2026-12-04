@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
+  Badge,
   Button,
   Dialog,
   DialogActions,
@@ -18,18 +19,20 @@ import {
   Text,
   tokens,
 } from '@fluentui/react-components';
-import type { ActivityMode, IntegrityVerifyResult, Overview, SpendThresholdName, VirtualDesktopStatus } from '../bridge/contract';
-import { useAction, useBridge } from '../bridge/react';
+import type { ActivityMode, Cycle, IntegrityVerifyResult, Overview, SpendThresholdName, VirtualDesktopStatus } from '../bridge/contract';
+import { useAction, useBridge, useBridgeEvent } from '../bridge/react';
 import { KeyValues, Section } from '../components/Section';
 import { PermissionModePanel } from '../components/PermissionModePanel';
 import {
   ACTIVITY_HINTS,
   ACTIVITY_LABELS,
   BREAKER_LABELS,
+  CYCLE_STATUS_LABELS,
   formatTime,
   LIFE_LABELS,
   lockReasonLabel,
   THRESHOLD_LABELS,
+  WAKE_SOURCE_LABELS,
   yuan,
 } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
@@ -50,12 +53,53 @@ const useStyles = makeStyles({
   err: { color: tokens.colorPaletteRedForeground1 },
   mono: { fontFamily: tokens.fontFamilyMonospace, overflowWrap: 'anywhere' },
   zoneList: { margin: 0, paddingLeft: tokens.spacingHorizontalL, fontSize: tokens.fontSizeBase200 },
+  msgList: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalS, maxHeight: '320px', overflowY: 'auto' },
+  msgItem: {
+    padding: tokens.spacingHorizontalS,
+    borderRadius: tokens.borderRadiusMedium,
+    backgroundColor: tokens.colorNeutralBackground3,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: tokens.spacingVerticalXXS,
+  },
+  msgHead: { display: 'flex', gap: tokens.spacingHorizontalS, alignItems: 'center', flexWrap: 'wrap' },
 });
+
+function pickCycleReply(c: Cycle): string | null {
+  for (let i = c.steps.length - 1; i >= 0; i--) {
+    const st = c.steps[i];
+    if ((st.phase === 'act' || st.phase === 'reflect' || st.phase === 'sleep') && st.summary.trim()) {
+      return st.summary;
+    }
+  }
+  const last = c.steps[c.steps.length - 1];
+  return last?.summary?.trim() ? last.summary : null;
+}
 
 export function OverviewPage({ overview, onOpen }: { overview: Overview | null; onOpen: (p: PageName) => void }) {
   const s = useStyles();
   const bridge = useBridge();
   const [vdStatus, setVdStatus] = useState<VirtualDesktopStatus | null>(null);
+  const [recentCycles, setRecentCycles] = useState<Cycle[]>([]);
+
+  const loadRecentCycles = useCallback(() => {
+    if (!overview?.connections.core) {
+      setRecentCycles([]);
+      return;
+    }
+    void bridge
+      .call('journal.list', { limit: 6 })
+      .then((res) => setRecentCycles(res.cycles))
+      .catch(() => {});
+  }, [bridge, overview?.connections.core]);
+
+  useEffect(() => {
+    loadRecentCycles();
+  }, [loadRecentCycles, overview?.generated_at]);
+
+  useBridgeEvent('journal.appended', () => {
+    loadRecentCycles();
+  });
 
   useEffect(() => {
     if (!overview?.connections.guard) {
@@ -81,6 +125,53 @@ export function OverviewPage({ overview, onOpen }: { overview: Overview | null; 
   return (
     <div className={s.grid}>
       <AlertsAndBreakers o={o} onOpen={onOpen} />
+      <Section
+        title="最近对话与回复"
+        testId="recent-messages-section"
+        className={s.wide}
+        actions={
+          <Button size="small" onClick={() => onOpen('journal')}>
+            查看完整日志
+          </Button>
+        }
+      >
+        {recentCycles.length === 0 ? (
+          <Text size={200} className={s.hint}>
+            还没有对话记录——在底部输入框发一句话，闲思的回复会实时显示在这里。
+          </Text>
+        ) : (
+          <div className={s.msgList}>
+            {recentCycles.map((c) => {
+              const reply = pickCycleReply(c);
+              return (
+                <div key={c.cycle_id} className={s.msgItem} data-testid={`overview-msg-${c.cycle_id}`}>
+                  <div className={s.msgHead}>
+                    <Text size={200} className={s.hint}>
+                      {formatTime(c.started_at)}
+                    </Text>
+                    <Badge size="small" appearance="tint" color={c.status === 'failed' ? 'danger' : c.status === 'running' ? 'brand' : 'success'}>
+                      {CYCLE_STATUS_LABELS[c.status]}
+                    </Badge>
+                    <Text size={200} weight="semibold">
+                      {WAKE_SOURCE_LABELS[c.wake_source]}
+                    </Text>
+                  </div>
+                  {c.wake_detail && (
+                    <Text size={200}>
+                      <strong>{c.wake_source === 'user_command' ? '你：' : '唤醒：'}</strong>
+                      <UntrustedText text={c.wake_detail} />
+                    </Text>
+                  )}
+                  <Text>
+                    <strong>闲思：</strong>
+                    {reply ? <UntrustedText text={reply} multiline /> : <span className={s.hint}>（正在思考或无输出）</span>}
+                  </Text>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Section>
       <Section title="状态" testId="status-section">
         <span className={s.big} data-testid="life-state">
           {LIFE_LABELS[o.life.state]}
