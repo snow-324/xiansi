@@ -123,3 +123,87 @@ describe('大脑三档模型的 Base URL 在前端就按规则校验（第 3 条
     expect(within(form).queryByText('已保存')).toBeNull();
   });
 });
+
+describe('模型配置升级：获取模型列表、思考强度与可选单价', () => {
+  it('点击「获取模型列表」调用 models.fetch，支持下拉选择并保留手填兜底', async () => {
+    const b = mock();
+    renderWith(<SettingsPage overview={b.data.overview} />, b);
+    const form = await screen.findByTestId('tier-form-triage');
+
+    await userEvent.click(within(form).getByTestId('fetch-models-btn'));
+    await waitFor(() => expect(callsOf(b, 'models.fetch')).toHaveLength(1));
+    expect(callsOf(b, 'models.fetch')[0]).toEqual({
+      protocol: 'openai_compatible',
+      base_url: 'https://api.deepseek.com/v1',
+      tier: 'triage',
+      use_system_proxy: true,
+    });
+
+    const select = await within(form).findByTestId('fetched-models-select');
+    await userEvent.selectOptions(select, 'deepseek-reasoner');
+    const modelInput = within(form).getByTestId('model-name-input') as HTMLInputElement;
+    expect(modelInput.value).toBe('deepseek-reasoner');
+
+    // 手填兜底：覆盖为任意自定义模型 ID
+    await userEvent.clear(modelInput);
+    await userEvent.type(modelInput, 'custom-local-model-v2');
+    expect(modelInput.value).toBe('custom-local-model-v2');
+  });
+
+  it('models.fetch 返回失败时，把错误文案按 UntrustedText 纯文本展示，不执行 HTML', async () => {
+    const b = mock();
+    const origCall = b.call.bind(b);
+    b.call = (async (method: string, params: unknown) => {
+      if (method === 'models.fetch') {
+        return { ok: false, models: [], error: 'upstream 401 <img src=x onerror=alert(1)>\u202E' };
+      }
+      return origCall(method as never, params as never);
+    }) as typeof b.call;
+
+    const { container } = renderWith(<SettingsPage overview={b.data.overview} />, b);
+    const form = await screen.findByTestId('tier-form-triage');
+    await userEvent.click(within(form).getByTestId('fetch-models-btn'));
+
+    const err = await within(form).findByTestId('fetch-models-error');
+    expect(err).toHaveTextContent('upstream 401 <img src=x onerror=alert(1)>⟦U+202E⟧');
+    expect(container.querySelector('img')).toBeNull();
+  });
+
+  it('支持配置思考强度、缓存命中输入单价与思考输出单价并随 models.set 提交', async () => {
+    const b = mock();
+    renderWith(<SettingsPage overview={b.data.overview} />, b);
+    const form = await screen.findByTestId('tier-form-triage');
+
+    const effort = within(form).getByTestId('thinking-effort-select');
+    await userEvent.selectOptions(effort, 'high');
+
+    const cachedIn = within(form).getByTestId('price-cached-in');
+    await userEvent.clear(cachedIn);
+    await userEvent.type(cachedIn, '0.25');
+
+    const reasoningOut = within(form).getByTestId('price-reasoning-out');
+    await userEvent.clear(reasoningOut);
+    await userEvent.type(reasoningOut, '16');
+
+    await userEvent.click(within(form).getByRole('button', { name: '保存这一档' }));
+    await waitFor(() => expect(callsOf(b, 'models.set')).toHaveLength(1));
+
+    const sent = callsOf(b, 'models.set')[0] as {
+      tier: string;
+      config: {
+        thinking_effort?: string;
+        price: {
+          input_per_mtok_cny: number;
+          output_per_mtok_cny: number;
+          cached_input_per_mtok_cny?: number | null;
+          reasoning_output_per_mtok_cny?: number | null;
+        };
+      };
+    };
+    expect(sent.config.thinking_effort).toBe('high');
+    expect(sent.config.price.cached_input_per_mtok_cny).toBe(0.25);
+    expect(sent.config.price.reasoning_output_per_mtok_cny).toBe(16);
+    await within(form).findByText('已保存');
+  });
+});
+

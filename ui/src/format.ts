@@ -6,6 +6,7 @@ import type {
   LifeState,
   ModelTierName,
   SpendThresholdName,
+  ThinkingEffort,
   WakeSource,
   Zone,
 } from './bridge/contract';
@@ -216,6 +217,7 @@ export const PHASE_LABELS: Record<CyclePhase, string> = {
   recall: '回忆',
   decide: '决定',
   act: '行动',
+  reply: '回复',
   reflect: '反思',
   commit: '提交',
   set_alarm: '定闹钟',
@@ -226,6 +228,14 @@ export const TIER_LABELS: Record<ModelTierName, string> = {
   triage: 'triage（分诊，便宜快）',
   main: 'main（主力）',
   deep: 'deep（深度）',
+};
+
+export const THINKING_EFFORT_LABELS: Record<ThinkingEffort, string> = {
+  default: '默认（交由模型决定）',
+  none: '关闭思考（none）',
+  low: '轻度思考（low）',
+  medium: '中等思考（medium）',
+  high: '深度思考（high）',
 };
 
 export const THRESHOLD_LABELS: Record<SpendThresholdName, string> = {

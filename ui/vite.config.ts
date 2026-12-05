@@ -10,7 +10,7 @@ import react from '@vitejs/plugin-react';
 function devCsp(): Plugin {
   const dev =
     "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; " +
-    "connect-src 'self' ws://127.0.0.1:5173; object-src 'none'; base-uri 'none'; form-action 'none'";
+    "connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; form-action 'none'";
   return {
     name: 'xiansi-dev-csp',
     apply: 'serve',
@@ -25,16 +25,17 @@ export default defineConfig({
   base: './',
   plugins: [react(), devCsp()],
   server: {
-    host: '127.0.0.1',
-    port: 5173,
+    host: '0.0.0.0',
+    port: 3000,
     strictPort: true,
-    // 只监听回环地址，不对外开放
-    cors: false,
+    allowedHosts: true,
+    hmr: process.env.DISABLE_HMR !== 'true',
   },
   preview: {
-    host: '127.0.0.1',
-    port: 4173,
+    host: '0.0.0.0',
+    port: 3000,
     strictPort: true,
+    allowedHosts: true,
   },
   build: {
     outDir: 'dist',

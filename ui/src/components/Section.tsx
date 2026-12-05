@@ -1,40 +1,102 @@
-import { makeStyles, tokens } from '@fluentui/react-components';
+import { makeStyles, mergeClasses, Text, tokens } from '@fluentui/react-components';
 import type { ReactNode } from 'react';
 
 const useStyles = makeStyles({
+  // 编辑部简报分节：以克制留白、衬线小标题与 1px 暖细线代替厚重卡片盒子
   section: {
-    backgroundColor: tokens.colorNeutralBackground1,
-    borderRadius: tokens.borderRadiusLarge,
-    border: `1px solid ${tokens.colorNeutralStroke2}`,
-    padding: tokens.spacingHorizontalL,
     display: 'flex',
     flexDirection: 'column',
-    gap: tokens.spacingVerticalS,
+    gap: '14px',
+    paddingTop: '20px',
+    paddingBottom: '8px',
+    borderTop: `1px solid ${tokens.colorNeutralStroke2}`,
+    backgroundColor: 'transparent',
+  },
+  sectionCompact: {
+    paddingTop: '14px',
+    gap: '10px',
+  },
+  head: {
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: tokens.spacingHorizontalM,
+    flexWrap: 'wrap',
+  },
+  titleGroup: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '3px',
     minWidth: 0,
   },
-  head: { display: 'flex', alignItems: 'center', gap: tokens.spacingHorizontalS, flexWrap: 'wrap' },
-  title: { margin: 0, fontSize: tokens.fontSizeBase400, fontWeight: tokens.fontWeightSemibold },
-  actions: { marginLeft: 'auto', display: 'flex', gap: tokens.spacingHorizontalS, flexWrap: 'wrap' },
+  title: {
+    fontSize: '18px',
+    lineHeight: '26px',
+    fontWeight: tokens.fontWeightSemibold,
+    letterSpacing: '-0.01em',
+    color: tokens.colorNeutralForeground1,
+  },
+  subtitle: {
+    fontSize: '13px',
+    lineHeight: '20px',
+    color: tokens.colorNeutralForeground3,
+  },
+  actions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: tokens.spacingHorizontalS,
+    flexWrap: 'wrap',
+  },
+  dl: {
+    display: 'grid',
+    gridTemplateColumns: 'max-content minmax(0, 1fr)',
+    columnGap: tokens.spacingHorizontalL,
+    rowGap: '7px',
+    margin: 0,
+    fontSize: tokens.fontSizeBase200,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  dt: {
+    color: tokens.colorNeutralForeground3,
+    whiteSpace: 'nowrap',
+  },
+  dd: {
+    margin: 0,
+    minWidth: 0,
+    overflowWrap: 'anywhere',
+    color: tokens.colorNeutralForeground1,
+  },
 });
 
 export function Section({
+  id,
   title,
+  subtitle,
   actions,
   children,
   className,
+  compact,
   testId,
 }: {
-  title: ReactNode;
+  id?: string;
+  title: string;
+  subtitle?: string;
   actions?: ReactNode;
   children: ReactNode;
   className?: string;
+  compact?: boolean;
   testId?: string;
 }) {
   const s = useStyles();
   return (
-    <section className={`${s.section} ${className ?? ''}`} data-testid={testId}>
+    <section id={id} className={mergeClasses(s.section, compact && s.sectionCompact, className)} data-testid={testId}>
       <div className={s.head}>
-        <h2 className={s.title}>{title}</h2>
+        <div className={s.titleGroup}>
+          <Text as="h2" className={s.title}>
+            {title}
+          </Text>
+          {subtitle && <Text className={s.subtitle}>{subtitle}</Text>}
+        </div>
         {actions && <div className={s.actions}>{actions}</div>}
       </div>
       {children}
@@ -42,30 +104,24 @@ export function Section({
   );
 }
 
-const useKvStyles = makeStyles({
-  grid: {
-    display: 'grid',
-    gridTemplateColumns: 'max-content minmax(0, 1fr)',
-    columnGap: tokens.spacingHorizontalM,
-    rowGap: tokens.spacingVerticalXS,
-    alignItems: 'baseline',
-    margin: 0,
-  },
-  k: { color: tokens.colorNeutralForeground3, fontSize: tokens.fontSizeBase200, whiteSpace: 'nowrap' },
-  v: { margin: 0, minWidth: 0 },
-});
-
-/** 键值表（卡片字段、设置项）。 */
-export function KeyValues({ items, testId }: { items: Array<[ReactNode, ReactNode] | null | false | undefined | "">; testId?: string }) {
-  const s = useKvStyles();
+export function KeyValues({ items, testId }: { items: Array<[string, ReactNode] | false | null | undefined | ''>; testId?: string }) {
+  const s = useStyles();
+  const rows = items.filter((x): x is [string, ReactNode] => Array.isArray(x));
   return (
-    <dl className={s.grid} data-testid={testId}>
-      {items.filter((x): x is [ReactNode, ReactNode] => !!x).map(([k, v], i) => (
-        <div key={i} style={{ display: 'contents' }}>
-          <dt className={s.k}>{k}</dt>
-          <dd className={s.v}>{v}</dd>
-        </div>
+    <dl className={s.dl} data-testid={testId}>
+      {rows.map(([k, v]) => (
+        <Row key={k} k={k} v={v} />
       ))}
     </dl>
+  );
+}
+
+function Row({ k, v }: { k: string; v: ReactNode }) {
+  const s = useStyles();
+  return (
+    <>
+      <dt className={s.dt}>{k}</dt>
+      <dd className={s.dd}>{v}</dd>
+    </>
   );
 }

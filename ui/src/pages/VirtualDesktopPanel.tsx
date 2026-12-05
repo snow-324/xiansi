@@ -18,7 +18,7 @@ import { formatTime } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
 
 const useStyles = makeStyles({
-  col: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalM },
+  col: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalL },
   row: { display: 'flex', gap: tokens.spacingHorizontalS, alignItems: 'center', flexWrap: 'wrap' },
   spacer: { flexGrow: 1 },
   hint: { color: tokens.colorNeutralForeground3 },
@@ -26,18 +26,19 @@ const useStyles = makeStyles({
   mono: { fontFamily: tokens.fontFamilyMonospace, overflowWrap: 'anywhere' },
   previewWrap: {
     border: `1px solid ${tokens.colorNeutralStroke2}`,
-    borderRadius: tokens.borderRadiusMedium,
+    borderRadius: tokens.borderRadiusLarge,
     backgroundColor: tokens.colorNeutralBackground3,
-    padding: tokens.spacingHorizontalS,
+    padding: tokens.spacingHorizontalM,
     display: 'flex',
     justifyContent: 'center',
     alignItems: 'center',
-    minHeight: '260px',
+    minHeight: '300px',
   },
   previewImg: {
     maxWidth: '100%',
-    maxHeight: '520px',
-    borderRadius: tokens.borderRadiusSmall,
+    maxHeight: '540px',
+    borderRadius: tokens.borderRadiusMedium,
+    boxShadow: tokens.shadow4,
     display: 'block',
   },
 });
@@ -49,7 +50,7 @@ type GuardVirtualDesktopFrame = VirtualDesktopFrame & {
   image_data_url?: string | null;
 };
 
-function resolveFrameImageSrc(frame: VirtualDesktopFrame | null): string | null {
+export function resolveFrameImageSrc(frame: VirtualDesktopFrame | null): string | null {
   if (!frame) return null;
   const f = frame as GuardVirtualDesktopFrame;
   const isAvailable = f.available ?? f.has_frame;
@@ -65,7 +66,7 @@ function resolveFrameImageSrc(frame: VirtualDesktopFrame | null): string | null 
   return null;
 }
 
-function isUiaUnsupportedSurface(status: VirtualDesktopStatus | null): boolean {
+export function isUiaUnsupportedSurface(status: VirtualDesktopStatus | null): boolean {
   if (!status) return false;
   if (status.last_error === 'uia_unsupported_surface') return true;
   if (typeof status.last_action === 'string') {
@@ -77,7 +78,7 @@ function isUiaUnsupportedSurface(status: VirtualDesktopStatus | null): boolean {
   return false;
 }
 
-function formatLastActionText(lastAction: VirtualDesktopActionInfo | string | null): string | null {
+export function formatLastActionText(lastAction: VirtualDesktopActionInfo | string | null): string | null {
   if (!lastAction) return null;
   if (typeof lastAction === 'string') return lastAction;
   const parts: string[] = [];

@@ -7,10 +7,10 @@ import { OverviewPage } from './pages/OverviewPage';
 import { VirtualDesktopPanel } from './pages/VirtualDesktopPanel';
 import { callsOf, mock, renderWith } from './test/helpers';
 
-describe('VD-2 桥接契约与 56 方法一致性', () => {
-  it('METHOD_NAMES 与 METHOD_COUNT 精确为 65，且包含全部 5 个 vd.* 方法', () => {
-    expect(METHOD_COUNT).toBe(65);
-    expect(METHOD_NAMES).toHaveLength(65);
+describe('VD-2 桥接契约与 66 方法一致性', () => {
+  it('METHOD_NAMES 与 METHOD_COUNT 精确为 66，且包含全部 5 个 vd.* 方法', () => {
+    expect(METHOD_COUNT).toBe(66);
+    expect(METHOD_NAMES).toHaveLength(66);
     for (const m of ['vd.status', 'vd.frame', 'vd.pause', 'vd.resume', 'vd.stop'] as const) {
       expect(METHOD_NAMES).toContain(m);
     }
@@ -27,7 +27,7 @@ describe('VD-2 导航与总览页快捷入口', () => {
     expect(await screen.findByTestId('vd-preview-image')).toBeInTheDocument();
   });
 
-  it('总览页展示活跃虚拟桌面状态并支持一键跳转画中画', async () => {
+  it('总览页展示活跃虚拟桌面状态并支持页内展开画中画（不跳转页面）', async () => {
     const b = mock({ scenario: 'vd_active_stream' });
     const onOpen = vi.fn();
     renderWith(<OverviewPage overview={b.data.overview} onOpen={onOpen} />, b);
@@ -35,7 +35,9 @@ describe('VD-2 导航与总览页快捷入口', () => {
     await waitFor(() => expect(within(sec).getByTestId('overview-vd-state')).toHaveTextContent('运行中'));
     expect(within(sec).getByText('季度财务汇总 - 记事本')).toBeInTheDocument();
     await userEvent.click(within(sec).getByRole('button', { name: '打开画中画' }));
-    expect(onOpen).toHaveBeenCalledWith('virtual_desktop');
+    expect(onOpen).not.toHaveBeenCalled();
+    const pop = await screen.findByTestId('vd-inline-popover');
+    expect(await within(pop).findByTestId('vd-preview-image')).toBeInTheDocument();
   });
 });
 
