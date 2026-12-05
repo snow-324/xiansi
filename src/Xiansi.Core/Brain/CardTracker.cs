@@ -48,11 +48,15 @@ public sealed class CardTracker
             }
 
             if (string.Equals(status, "pending_confirmation", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(status, "pending_approval", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(status, "pending_approval", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "pending_card", StringComparison.OrdinalIgnoreCase))
             {
                 var kind = root["kind"]?.GetValue<string>()
-                    ?? (string.Equals(status, "pending_approval", StringComparison.OrdinalIgnoreCase) ? "escalation" : "delete");
+                    ?? (string.Equals(toolName, "bili_publish_video", StringComparison.Ordinal)
+                        ? "bili_publish_video"
+                        : string.Equals(status, "pending_approval", StringComparison.OrdinalIgnoreCase) ? "escalation" : "delete");
                 var path = root["original_path"]?.GetValue<string>()
+                    ?? root["draft_id"]?.GetValue<string>()
                     ?? (root["paths"] is JsonArray arr && arr.Count > 0 ? arr[0]?.GetValue<string>() : null);
                 var now = _clock.GetUtcNow();
                 _db.Exec("""
@@ -92,7 +96,7 @@ public sealed class CardTracker
         _db.Query("""
             SELECT card_id, kind, path, tool, status, cycle_id, last_checked_at, last_result_json, created_at
             FROM tracked_cards
-            WHERE status IN ('pending_confirmation', 'pending_approval', 'Pending', 'AwaitingPermanentConfirm', 'Executing')
+            WHERE status IN ('pending_confirmation', 'pending_approval', 'pending_card', 'Pending', 'AwaitingPermanentConfirm', 'Executing')
             ORDER BY created_at ASC
             """, Map);
 

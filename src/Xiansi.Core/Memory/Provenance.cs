@@ -113,6 +113,16 @@ public sealed class ToolProvenanceRegistry
         r.Register("skill_load", MemoryProvenance.LocalObservation);
         r.Register("skill_propose", MemoryProvenance.ModelInference);
         r.Register("deliverable_propose", MemoryProvenance.LocalObservation);
+        // M9 Phase 1：B 站渠道工具（只读拉取的视频简介、评论、动态及所有平台交互均按外部平台标污）
+        r.Register("bili_status", MemoryProvenance.LocalObservation);
+        r.Register("bili_get_video", MemoryProvenance.ExternalPlatform);
+        r.Register("bili_read_feed", MemoryProvenance.ExternalPlatform);
+        r.Register("bili_like", MemoryProvenance.ExternalPlatform);
+        r.Register("bili_follow", MemoryProvenance.ExternalPlatform);
+        r.Register("bili_post_comment", MemoryProvenance.ExternalPlatform);
+        r.Register("bili_post_dynamic", MemoryProvenance.ExternalPlatform);
+        r.Register("bili_prepare_video_draft", MemoryProvenance.ExternalPlatform);
+        r.Register("bili_publish_video", MemoryProvenance.ExternalPlatform);
         return r;
     }
 
