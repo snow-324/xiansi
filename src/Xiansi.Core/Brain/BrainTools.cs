@@ -128,9 +128,9 @@ public static class BrainToolCatalog
                 "vd_close",
                 "关闭指定或全部虚拟桌面会话，强杀进程树并销毁隐藏桌面句柄。"),
             AIFunctionFactory.Create(
-                ([Description("延迟分钟数，10 到 1440（10 分钟到 24 小时）")] double delay_minutes, [Description("定闹钟的理由（必填，不超过 500 字）")] string reason) => string.Empty,
+                ([Description("从当前本机时间算起的延迟分钟数，10 到 1440（10 分钟到 24 小时）")] double delay_minutes, [Description("定闹钟的理由（必填，不超过 500 字）")] string reason) => string.Empty,
                 SetAlarmToolName,
-                "设定下一次自主唤醒闹钟（10 分钟到 24 小时，必须附理由）。每个周期结束前必须设定。"),
+                "设定下一次自主唤醒闹钟（10 分钟到 24 小时，必须附理由；延迟分钟数从当前本机时间算起）。每个周期结束前必须设定。"),
             AIFunctionFactory.Create(
                 ([Description("技能名称")] string name) => string.Empty,
                 SkillLoadToolName,
