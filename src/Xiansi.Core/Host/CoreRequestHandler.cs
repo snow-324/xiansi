@@ -245,18 +245,24 @@ public sealed partial class CoreRequestHandler
         _ => "failed",
     };
 
-    private static string MapPhase(string step) => step.ToUpperInvariant() switch
+    internal static string MapPhase(string step)
     {
-        "WAKE" => "wake",
-        "SNAPSHOT" => "snapshot",
-        "RECALL" => "recall",
-        "DECIDE" or "DECISION" => "decide",
-        "ACT" or "TOOL" or "LIMIT" or "YIELD" or "RESUME" or "SET_ALARM_TOOL" or "TOOL_DENIED" or "LLM_FALLBACK" => "act",
-        "REFLECT" => "reflect",
-        "COMMIT" => "commit",
-        "SETALARM" or "SET_ALARM" => "set_alarm",
-        _ => "sleep",
-    };
+        var normalized = step.Trim();
+        if (normalized.Length > 0 && !char.IsAsciiDigit(normalized[0]) && normalized[0] != '-'
+            && Enum.TryParse<CycleState>(normalized, ignoreCase: true, out var state)
+            && Enum.IsDefined(state))
+        {
+            return CycleStore.ToPhase(state);
+        }
+
+        return normalized.ToUpperInvariant() switch
+        {
+            "DECISION" => "decide",
+            "TOOL" or "LIMIT" or "YIELD" or "RESUME" or "SET_ALARM_TOOL" or "TOOL_DENIED" or "LLM_FALLBACK" => "act",
+            "SET_ALARM" or "ALARM_FALLBACK" => "set_alarm",
+            _ => "sleep",
+        };
+    }
 
     private static JsonObject? TryParseToolCall(string detail)
     {

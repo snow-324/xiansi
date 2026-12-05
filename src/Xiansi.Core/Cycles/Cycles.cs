@@ -264,6 +264,21 @@ public sealed class CycleStore
         _ => s.ToString().ToLowerInvariant(),
     };
 
+    public static string ToPhase(CycleState state) => state switch
+    {
+        CycleState.Wake => "wake",
+        CycleState.Snapshot => "snapshot",
+        CycleState.Recall => "recall",
+        CycleState.Decide => "decide",
+        CycleState.Act => "act",
+        CycleState.Reply => "reply",
+        CycleState.Reflect => "reflect",
+        CycleState.Commit => "commit",
+        CycleState.SetAlarm => "set_alarm",
+        CycleState.Sleep => "sleep",
+        _ => throw new ArgumentOutOfRangeException(nameof(state), state, "未映射的 CycleState 枚举值"),
+    };
+
     private static CycleRow Row(Microsoft.Data.Sqlite.SqliteDataReader r) =>
         new(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3) != 0, r.GetString(4), r.GetString(5), r.GetInt32(6), r.IsDBNull(7) ? null : r.GetString(7));
 }
