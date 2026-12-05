@@ -486,12 +486,13 @@ public sealed partial class GuardEngine
         var cardId = a.Str("card_id");
         var isPermanent = a.OptBool("permanent") == true;
 
-        CardRow executing;
-        Policy.Commands.CommandShell shell;
-        string command;
-        string workingDir;
-        int timeoutSec;
-        List<Policy.Commands.ScriptRef> scripts;
+        CardRow executing = null!;
+        Policy.Commands.CommandShell shell = default;
+        string command = string.Empty;
+        string workingDir = string.Empty;
+        int timeoutSec = 0;
+        List<Policy.Commands.ScriptRef> scripts = [];
+        CardRow? biliCard = null;
 
         lock (_gate)
         {
@@ -506,7 +507,18 @@ public sealed partial class GuardEngine
                 return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied("card_not_found"));
             }
 
-            if (card.Kind != CardKind.Escalation || !string.Equals(card.Origin, "escalation:run_command", StringComparison.Ordinal))
+            if (card.Kind == CardKind.Escalation
+                && (string.Equals(card.Origin, BiliOriginVideoPublish, StringComparison.Ordinal)
+                    || string.Equals(card.Origin, BiliOriginCoin, StringComparison.Ordinal)))
+            {
+                biliCard = card;
+                executing = card;
+                shell = default;
+                command = string.Empty;
+                workingDir = string.Empty;
+                timeoutSec = 0;
+            }
+            else if (card.Kind != CardKind.Escalation || !string.Equals(card.Origin, "escalation:run_command", StringComparison.Ordinal))
             {
                 ToolOutcome nonCmdOutcome;
                 try
@@ -525,7 +537,9 @@ public sealed partial class GuardEngine
                 return FinalizeApprovalAudit("cards.confirm", rawArgs, nonCmdOutcome);
             }
 
-            var step = CardMachine.Next(card.State, card.Location, card.Action, CardEvent.Confirm, card.IsDir, CardKind.Escalation);
+            if (biliCard == null)
+            {
+                var step = CardMachine.Next(card.State, card.Location, card.Action, CardEvent.Confirm, card.IsDir, CardKind.Escalation);
             if (step == null)
             {
                 return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied("invalid_state", card.State.ToString()));
@@ -601,6 +615,12 @@ public sealed partial class GuardEngine
                 Decide(tx, executing, CardEvent.Confirm.ToString(), ShellActor, "executing");
                 tx.Commit();
             }
+            }
+        }
+
+        if (biliCard != null)
+        {
+            return ApproveBilibiliCardOutsideGate(biliCard, rawArgs);
         }
 
         // 在 _gate 锁外执行命令，不阻塞急停、其他工具与审批调用

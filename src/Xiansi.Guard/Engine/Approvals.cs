@@ -122,6 +122,9 @@ public sealed partial class GuardEngine
         new("vd.pause", new ArgSchema(new ArgSpec("reason", ArgType.String, false) { MinLength = 1, MaxLength = 200 }), (e, a) => e.ApVdPause(a)),
         new("vd.resume", new ArgSchema(), (e, a) => e.ApVdResume()),
         new("vd.stop", new ArgSchema(new ArgSpec("reason", ArgType.String, false) { MinLength = 1, MaxLength = 200 }), (e, a) => e.ApVdStop(a)),
+        new("bili.channel.status", new ArgSchema(), (e, a) => e.ApBiliChannelStatus()),
+        new("bili.channel.login_start", new ArgSchema(), (e, a) => e.ApBiliChannelLoginStart()),
+        new("bili.channel.reset_cooldown", new ArgSchema(), (e, a) => e.ApBiliChannelResetCooldown()),
     ];
 
     /// <summary>审批管道的唯一入口。调用方身份（Shell）由通道层核验。</summary>

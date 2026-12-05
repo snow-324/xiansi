@@ -141,6 +141,59 @@ public static class GuardTools
             new ArgSchema(
                 new ArgSpec("session_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), true,
             (e, a, c) => e.ToolVdClose(a)),
+        new("bili.status", "查看 B 站渠道登录态、风控熔断冷却状态与审批策略。",
+            new ArgSchema(), false,
+            (e, a, c) => e.ToolBilibiliStub()),
+        new("bili.login.start", "在独立持久化平台浏览器中启动 B 站扫码登录。",
+            new ArgSchema(), false,
+            (e, a, c) => e.ToolBilibiliStub()),
+        new("bili.video.get", "通过免登只读代理获取 B 站视频公开详情（/x/web-interface/view，带抖动与短缓存，输出标污）。",
+            new ArgSchema(
+                new ArgSpec("bvid", ArgType.String) { MinLength = 2, MaxLength = 32 }), false,
+            (e, a, c) => e.ToolBilibiliStub()),
+        new("bili.feed.list", "通过持久化平台浏览器拉取 B 站关注动态（输出一律标污）。",
+            new ArgSchema(
+                new ArgSpec("limit", ArgType.Integer, false) { Min = 1, Max = 50 }), false,
+            (e, a, c) => e.ToolBilibiliStub()),
+        new("bili.like", "通过平台浏览器给 B 站视频点赞（默认 auto，受拟人间隔与风控熔断约束）。",
+            new ArgSchema(
+                new ArgSpec("bvid", ArgType.String) { MinLength = 2, MaxLength = 32 }), true,
+            (e, a, c) => e.ToolBilibiliStub()),
+        new("bili.follow", "通过平台浏览器关注 B 站 UP 主（默认 auto，受拟人间隔与风控熔断约束）。",
+            new ArgSchema(
+                new ArgSpec("mid", ArgType.Integer) { Min = 1, Max = long.MaxValue }), true,
+            (e, a, c) => e.ToolBilibiliStub()),
+        new("bili.comment.post", "通过平台浏览器发表 B 站评论（默认 auto，经 L1/L2 双层隐私防火墙与拟人间隔约束）。",
+            new ArgSchema(
+                new ArgSpec("bvid", ArgType.String) { MinLength = 2, MaxLength = 32 },
+                new ArgSpec("content", ArgType.String) { MinLength = 1, MaxLength = 2000 }), true,
+            (e, a, c) => e.ToolBilibiliStub()),
+        new("bili.dynamic.post", "通过平台浏览器发布 B 站文字动态（默认 auto，经 L1/L2 双层隐私防火墙与拟人间隔约束）。",
+            new ArgSchema(
+                new ArgSpec("content", ArgType.String) { MinLength = 1, MaxLength = 4000 }), true,
+            (e, a, c) => e.ToolBilibiliStub()),
+        new("bili.video.prepare_draft", "执行视频前置质检（ffprobe/blackdetect/抽帧VLM）、L1/L2 隐私复核、上传草稿并强断言勾选 AI 合成声明留证。",
+            new ArgSchema(
+                new ArgSpec("video_path", ArgType.String) { MinLength = 3, MaxLength = PathMax },
+                new ArgSpec("title", ArgType.String) { MinLength = 1, MaxLength = 200 },
+                new ArgSpec("description", ArgType.String) { MinLength = 1, MaxLength = 4000 },
+                new ArgSpec("tags", ArgType.StringArray, false) { MaxItems = 12, MaxLength = 40 },
+                new ArgSpec("subtitles", ArgType.String, false) { MaxLength = 32_768 },
+                new ArgSpec("cover_path", ArgType.String, false) { MinLength = 3, MaxLength = PathMax },
+                new ArgSpec("sample_frames", ArgType.Integer, false) { Min = 3, Max = 5 }), true,
+            (e, a, c) => e.ToolBilibiliStub()),
+        new("bili.video.publish", "申请公开发布已质检的 B 站视频草稿（默认 card，必须经主人审批卡片确认后才公开）。",
+            new ArgSchema(
+                new ArgSpec("draft_id", ArgType.String) { MinLength = 1, MaxLength = 128 },
+                Reason), true,
+            (e, a, c) => e.ToolBilibiliStub()),
+        new("bili.coin", "申请给 B 站视频投币（永远硬锁 always_card，不可在配置中降级为 auto）。",
+            new ArgSchema(
+                new ArgSpec("bvid", ArgType.String) { MinLength = 2, MaxLength = 32 },
+                new ArgSpec("count", ArgType.Integer, false) { Min = 1, Max = 2 },
+                new ArgSpec("also_like", ArgType.Boolean, false),
+                Reason), true,
+            (e, a, c) => e.ToolBilibiliStub()),
     ];
 
     public static ToolDef? Find(string name) => All.FirstOrDefault(t => t.Name == name);

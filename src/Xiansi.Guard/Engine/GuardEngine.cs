@@ -45,6 +45,14 @@ public sealed record GuardSettings
     public Policy.VirtualDesktop.VirtualDesktopLimits VirtualDesktopLimits { get; init; } = Policy.VirtualDesktop.VirtualDesktopLimits.Default;
     /// <summary>可选：虚拟桌面帧落盘受控输出目录（默认位于 DataDir\vd_frames）。</summary>
     public string? VirtualDesktopFrameDir { get; init; }
+    /// <summary>M9：出站双层隐私防火墙 L1 敏感词表（如主人真实姓名、学校、城市、QQ 号等）。</summary>
+    public IReadOnlyList<string> OutboundPrivacySensitiveTerms { get; init; } = [];
+    /// <summary>M9：B 站风控（-352 / -412 / 滑块）触发后的冷却时长（默认 15 分钟）。</summary>
+    public TimeSpan BilibiliCooldownDuration { get; init; } = TimeSpan.FromMinutes(15);
+    /// <summary>M9：B 站写操作拟人最小间隔（默认 5 秒）。</summary>
+    public TimeSpan BilibiliMinHumanInterval { get; init; } = TimeSpan.FromSeconds(5);
+    /// <summary>M9：B 站动作审批策略覆盖表（bili.coin 永久硬锁 always_card，忽略降级配置）。</summary>
+    public IReadOnlyDictionary<string, Policy.Bilibili.BilibiliApprovalMode>? BilibiliApprovalOverrides { get; init; }
 }
 
 public sealed class GuardServices
@@ -70,6 +78,11 @@ public sealed class GuardServices
     public Action<string, int>? OnProxyUpstreamConnectAttempt { get; init; }
     public Browser.IBrowserDriver? BrowserDriver { get; init; } = new Browser.ChromiumHeadlessDriver();
     public VirtualDesktop.IVirtualDesktopDriver? VirtualDesktopDriver { get; init; } = new VirtualDesktop.WindowsVirtualDesktopDriver();
+    public Bilibili.BilibiliCircuitBreaker? BilibiliCircuitBreaker { get; init; }
+    public Bilibili.IBilibiliReadOnlyProxy? BilibiliReadOnlyProxy { get; init; }
+    public Bilibili.IBilibiliPlatformBrowser? BilibiliPlatformBrowser { get; init; }
+    public Bilibili.IVideoQualityGate? VideoQualityGate { get; init; }
+    public Bilibili.IOutboundPrivacyFirewall? OutboundPrivacyFirewall { get; init; }
 }
 
 /// <summary>调用方信息（由通道层填写，大脑无法伪造）。</summary>
@@ -150,6 +163,7 @@ public sealed partial class GuardEngine : IDisposable
         _anchorExistedBeforeStart = File.Exists(anchorPath);
         InitWitnessComponents();
         InitProxyAndSandboxComponents();
+        InitBilibiliComponents();
         _configHash = ComputeCompositeConfigHash(configHash);
         _db = new GuardDb(dbPath);
         _audit = new AuditLog(_db, Path.Combine(settings.DataDir, "audit"), svc.Clock);
@@ -578,6 +592,7 @@ public sealed partial class GuardEngine : IDisposable
         try { stopCts.Dispose(); } catch { }
         try { StopAllVirtualDesktops("guard_dispose"); } catch { }
         try { KillAllActiveBrowsers("guard_dispose"); } catch { }
+        try { DisposeBilibiliComponents(); } catch { }
         try { _outboundProxy?.Dispose(); } catch { }
         _db.Dispose();
     }

@@ -114,6 +114,11 @@ public sealed partial class GuardEngine
             return CallRequestDeleteTwoPhase(def, args, ctx);
         }
 
+        if (def.Name.StartsWith("bili.", StringComparison.Ordinal))
+        {
+            return CallBilibiliToolTwoPhase(def, args, ctx);
+        }
+
         // 5. 其他工具：获取 _gate（等待期间若突发紧急停止，≤20ms 立即中止并拒绝）
         if (!TryEnterGateOrStopped())
         {
