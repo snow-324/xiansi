@@ -1,5 +1,6 @@
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using Microsoft.Mxc.Sdk.V1;
 
 namespace Xiansi.Guard.Sandbox;
@@ -174,7 +175,11 @@ public sealed class MxcSandboxRuntime : ISandboxRuntime
             Directory.CreateDirectory(request.WorkingDirectory);
         }
 
-        var normalizedCommand = NormalizeSandboxCommand(request.Command);
+        var normalizedCommand = NormalizeSandboxCommand(request.Command, out var shellInstallDir);
+        if (!string.IsNullOrWhiteSpace(shellInstallDir) && Directory.Exists(shellInstallDir))
+        {
+            fsPolicy.ReadonlyPaths.Add(shellInstallDir);
+        }
 
         return new ContainerRequest(normalizedCommand)
         {
@@ -240,8 +245,9 @@ public sealed class MxcSandboxRuntime : ISandboxRuntime
         return residuals;
     }
 
-    private static string NormalizeSandboxCommand(string command)
+    private static string NormalizeSandboxCommand(string command, out string? shellInstallDir)
     {
+        shellInstallDir = null;
         var trimmed = command.Trim();
         if (string.IsNullOrEmpty(trimmed))
         {
@@ -257,7 +263,51 @@ public sealed class MxcSandboxRuntime : ISandboxRuntime
             return trimmed;
         }
 
+        // 优先使用 PowerShell 7（如 pwsh 7.7.0），并统一输出为 UTF-8（无 BOM），避免 cmd.exe 的 GBK 乱码
+        var pwshExe = ResolvePwshPath();
+        if (pwshExe is not null)
+        {
+            shellInstallDir = Path.GetDirectoryName(pwshExe);
+            var script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding;\n" + trimmed;
+            var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+            return $"\"{pwshExe}\" -NoProfile -NonInteractive -EncodedCommand {encoded}";
+        }
+
         var cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-        return $"\"{cmdExe}\" /d /c {trimmed}";
+        return $"\"{cmdExe}\" /d /c \"chcp 65001 >nul & {trimmed}\"";
+    }
+
+    private static string? ResolvePwshPath()
+    {
+        var candidates = new List<string>
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7", "pwsh.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7-preview", "pwsh.exe"),
+        };
+
+        var pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrWhiteSpace(pathEnv))
+        {
+            foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                candidates.Add(Path.Combine(dir, "pwsh.exe"));
+            }
+        }
+
+        foreach (var candidate in candidates)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return null;
     }
 }

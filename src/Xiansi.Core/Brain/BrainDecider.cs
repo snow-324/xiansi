@@ -568,6 +568,10 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         sb.AppendLine();
         sb.AppendLine("## 当前快照");
         sb.AppendLine($"- 当前本机时间：{localNowText}（{weekdayText}）");
+        if (!isExternalChannel)
+        {
+            sb.AppendLine(@"- 自由区默认目录：D:\Xiansi\playground（可自由读写；请直接操作此目录，勿探测上级 D:\Xiansi）");
+        }
         sb.AppendLine($"- 周期 ID：{ctx.CycleId}");
         sb.AppendLine($"- 唤醒来源：{ctx.Request.Source}；作用范围：{ctx.Scope}；活动模式：{ctx.Request.Mode}");
         sb.AppendLine($"- 游戏状态：{ctx.Game}");

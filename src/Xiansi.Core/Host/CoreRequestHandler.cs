@@ -1816,12 +1816,12 @@ public sealed partial class CoreRequestHandler
         if (p["status"] is { } stNode)
         {
             if (!TryGetString(stNode, out var stStr)
-                || stStr is not ("pending_approval" or "approved" or "rejected" or "all"))
+                || stStr is not ("pending" or "pending_approval" or "approved" or "rejected" or "all"))
             {
-                return CoreRequestOutcome.Failure("invalid_params", "status 必须是 pending_approval / approved / rejected / all");
+                return CoreRequestOutcome.Failure("invalid_params", "status 必须是 pending / pending_approval / approved / rejected / all");
             }
 
-            status = stStr;
+            status = stStr == "pending" ? "pending_approval" : stStr;
         }
 
         string? platform = null;
@@ -1855,6 +1855,13 @@ public sealed partial class CoreRequestHandler
                 ["category"] = item.Category,
                 ["content"] = item.Content,
                 ["raw_tainted_text"] = item.RawTaintedText,
+                ["raw_conversation"] = new JsonObject
+                {
+                    ["platform"] = item.Platform ?? string.Empty,
+                    ["sender_id"] = item.SenderId ?? string.Empty,
+                    ["timestamp"] = (item.SourceTimestamp ?? item.CreatedAt).ToUniversalTime().ToString("O"),
+                    ["raw_text"] = item.RawTaintedText ?? item.Evidence ?? string.Empty,
+                },
                 ["evidence"] = item.Evidence,
                 ["source"] = MapProvenance(item.Provenance),
                 ["platform"] = item.Platform,

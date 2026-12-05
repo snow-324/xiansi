@@ -182,15 +182,22 @@ public sealed partial class GuardEngine
     {
         var login = _biliPlatformBrowser.GetLoginStatusAsync(ct).GetAwaiter().GetResult();
         var breaker = _biliBreaker.GetState();
+        var isLoggedIn = login.Ok && login.LoggedIn;
         var body = new JsonObject
         {
-            ["logged_in"] = login.Ok && login.LoggedIn,
+            ["enabled"] = true,
+            ["logged_in"] = isLoggedIn,
+            ["login_state"] = isLoggedIn ? "logged_in" : "logged_out",
             ["login_check_ok"] = login.Ok,
             ["mid"] = login.Mid,
+            ["uid"] = login.Mid,
             ["username"] = login.Username,
+            ["account_name"] = login.Username,
             ["profile_dir"] = login.ProfileDir,
             ["in_cooldown"] = breaker.InCooldown,
+            ["cooldown_active"] = breaker.InCooldown,
             ["cooldown_until"] = breaker.CooldownUntil?.ToString("O"),
+            ["cooldown_reason"] = breaker.LastReason,
             ["last_risk_reason"] = breaker.LastReason,
             ["last_risk_api_code"] = breaker.LastApiCode,
             ["prepared_drafts_count"] = _preparedBiliDrafts.Count,
@@ -216,6 +223,11 @@ public sealed partial class GuardEngine
 
         return ToolOutcome.Ok(new JsonObject
         {
+            ["ok"] = true,
+            ["started"] = true,
+            ["login_state"] = "logging_in",
+            ["login_url"] = res.QrUrl,
+            ["message"] = res.SessionHint,
             ["qr_url"] = res.QrUrl,
             ["qr_screenshot_path"] = res.QrScreenshotPath,
             ["session_hint"] = res.SessionHint,
