@@ -1,10 +1,21 @@
-import { screen, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BreakerStatus } from '../bridge/contract';
 import { formatTime } from '../format';
 import { callsOf, mock, renderWith } from '../test/helpers';
 import { OverviewPage } from './OverviewPage';
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+function emitJournalAppended(b: ReturnType<typeof mock>, cycleId: string) {
+  (b as unknown as { emit: (event: 'journal.appended', data: { cycle_id: string }) => void }).emit('journal.appended', {
+    cycle_id: cycleId,
+  });
+}
 
 function show(breakers: BreakerStatus[]) {
   const b = mock();
@@ -179,6 +190,191 @@ describe('总览页顶部「对话与回复」区', () => {
 
     await userEvent.click(toggle);
     expect(screen.queryByTestId('thinking-panel-C-0105')).toBeNull();
+  });
+
+  it('回归-1：初次加载动态、切回总览页以及新消息到达时自动滚动到动态流最底部', async () => {
+    const scrollSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: scrollSpy,
+    });
+
+    const b = mock();
+    const { unmount } = renderWith(<OverviewPage overview={b.data.overview} onOpen={() => undefined} />, b);
+    await screen.findByTestId('conversation-feed');
+
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'auto', block: 'end' });
+    });
+
+    // 新消息通过 journal.appended 到达时自动平滑跟随到底部
+    scrollSpy.mockClear();
+    b.data.cycles.unshift({
+      cycle_id: 'C-NEW-1',
+      wake_source: 'user_command',
+      wake_detail: '最新一条测试消息',
+      started_at: '2026-12-03T12:20:00Z',
+      ended_at: '2026-12-03T12:20:02Z',
+      status: 'completed',
+      cost_cny: 0.002,
+      tool_calls: 0,
+      alarm_set: null,
+      steps: [{ at: '2026-12-03T12:20:02Z', phase: 'reply', summary: '收到最新消息。' }],
+    });
+    act(() => {
+      emitJournalAppended(b, 'C-NEW-1');
+    });
+
+    await screen.findByTestId('conversation-reply-C-NEW-1');
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'smooth', block: 'end' });
+    });
+
+    // 切走再切回总览页（重新挂载）时再次自动定位到底部
+    unmount();
+    scrollSpy.mockClear();
+    renderWith(<OverviewPage overview={b.data.overview} onOpen={() => undefined} />, b);
+    await screen.findByTestId('conversation-feed');
+    await waitFor(() => {
+      expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'auto', block: 'end' });
+    });
+  });
+
+  it('回归-2：等待回复或存在 running 周期时每 1.5 秒轮询 journal.list 并实时展示最新阶段/工具', async () => {
+    vi.useFakeTimers();
+    const b = mock();
+    b.data.cycles = [
+      {
+        cycle_id: 'CYC-RUN-1',
+        wake_source: 'user_command',
+        wake_detail: '帮我检查一下磁盘',
+        started_at: '2026-12-03T12:10:01Z',
+        ended_at: null,
+        status: 'running',
+        cost_cny: 0,
+        tool_calls: 0,
+        alarm_set: null,
+        steps: [
+          { at: '2026-12-03T12:10:01Z', phase: 'snapshot', summary: 'game=False; pending_alarms=0; command_id=CMD-RUN-1' },
+        ],
+      },
+    ];
+
+    renderWith(
+      <OverviewPage
+        overview={b.data.overview}
+        onOpen={() => undefined}
+        pendingCommand={{ text: '帮我检查一下磁盘', sentAt: '2026-12-03T12:10:00Z', phase: 'thinking', commandId: 'CMD-RUN-1' }}
+      />,
+      b,
+    );
+
+    // 首次加载即展示 snapshot 实时阶段文案，而不是干等
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('conversation-pending-status')).toHaveTextContent('正在检查 Guard 状态…');
+    const callsBeforePoll = callsOf(b, 'journal.list').length;
+
+    // 后端推进到工具调用阶段，1.5 秒轮询自动拉取并刷新实时进度
+    b.data.cycles[0]!.steps.push({
+      at: '2026-12-03T12:10:02Z',
+      phase: 'act',
+      summary: '列出目录',
+      tool_call: { tool: 'list_dir', args_summary: 'D:\\', ok: true, result_code: 'ok' },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(callsOf(b, 'journal.list').length).toBeGreaterThan(callsBeforePoll);
+    expect(screen.getByTestId('conversation-pending-status')).toHaveTextContent('正在执行：列出目录…');
+
+    // 再推进到定闹钟阶段
+    b.data.cycles[0]!.steps.push({
+      at: '2026-12-03T12:10:03Z',
+      phase: 'set_alarm',
+      summary: 'alarm #2 due 2026-12-03T13:00:00Z',
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(screen.getByTestId('conversation-pending-status')).toHaveTextContent('正在定闹钟…');
+  });
+
+  it('回归-3：旧周期不误显 episode_saved/SLEEP；指令周期完成后立刻清除思考占位并展示完整 reply 正文', async () => {
+    const b = mock();
+    b.data.cycles = [
+      {
+        cycle_id: 'C-OLD-NO-REPLY',
+        wake_source: 'user_command',
+        wake_detail: '历史旧问题',
+        started_at: '2026-12-03T11:00:00Z',
+        ended_at: '2026-12-03T11:00:04Z',
+        status: 'completed',
+        cost_cny: 0.003,
+        tool_calls: 0,
+        alarm_set: null,
+        steps: [
+          { at: '2026-12-03T11:00:01Z', phase: 'reflect', summary: 'tainted=False fallback=False limit=-' },
+          { at: '2026-12-03T11:00:02Z', phase: 'commit', summary: 'episode_saved tainted=False no_dream' },
+          { at: '2026-12-03T11:00:03Z', phase: 'sleep', summary: 'SLEEP' },
+        ],
+      },
+    ];
+
+    const resolvedIds: string[] = [];
+    const { container } = renderWith(
+      <OverviewPage
+        overview={b.data.overview}
+        onOpen={() => undefined}
+        pendingCommand={{ text: '帮我看下 D 盘', sentAt: '2026-12-03T12:30:00Z', phase: 'thinking', commandId: 'CMD-FIN-1' }}
+        onPendingResolved={(id) => resolvedIds.push(id)}
+      />,
+      b,
+    );
+
+    // 历史旧周期无 reply 阶段，绝不误显 episode_saved / tainted= / SLEEP
+    const oldReply = await screen.findByTestId('conversation-reply-C-OLD-NO-REPLY');
+    expect(oldReply).toHaveTextContent('本次周期未产生文本回复。');
+    expect(oldReply).not.toHaveTextContent('episode_saved');
+    expect(oldReply).not.toHaveTextContent('tainted=');
+    expect(oldReply).not.toHaveTextContent('SLEEP');
+
+    // 此时新指令尚未落盘，展示思考占位卡片
+    expect(screen.getByTestId('conversation-pending')).toHaveTextContent('已收到指令，闲思正在思考并整理回复…');
+
+    // 指令周期完成（cycle_id 与 command_id 不同，通过 snapshot 中的 command_id= 关联）
+    b.data.cycles.unshift({
+      cycle_id: 'CYC-FIN-99',
+      wake_source: 'user_command',
+      wake_detail: '帮我看下 D 盘',
+      started_at: '2026-12-03T12:30:01Z',
+      ended_at: '2026-12-03T12:30:05Z',
+      status: 'completed',
+      cost_cny: 0.005,
+      tool_calls: 1,
+      alarm_set: null,
+      steps: [
+        { at: '2026-12-03T12:30:01Z', phase: 'snapshot', summary: 'game=False; pending_alarms=0; command_id=CMD-FIN-1' },
+        { at: '2026-12-03T12:30:04Z', phase: 'reply', summary: 'D 盘目前剩余 128 GB。<script>window.__xss=1</script>\nSLEEP' },
+        { at: '2026-12-03T12:30:05Z', phase: 'commit', summary: 'episode_saved tainted=False no_dream' },
+      ],
+    });
+
+    act(() => {
+      emitJournalAppended(b, 'CYC-FIN-99');
+    });
+
+    // 完成后立刻清除占位卡片并展示完整 reply 正文（全程 UntrustedText，不执行脚本）
+    const newReply = await screen.findByTestId('conversation-reply-CYC-FIN-99');
+    expect(newReply).toHaveTextContent('D 盘目前剩余 128 GB。<script>window.__xss=1</script>');
+    expect(newReply).not.toHaveTextContent('episode_saved');
+    expect(newReply).not.toHaveTextContent('SLEEP');
+    expect(screen.queryByTestId('conversation-pending')).toBeNull();
+    expect(resolvedIds).toContain('CMD-FIN-1');
+    expect(container.querySelector('script')).toBeNull();
   });
 });
 
