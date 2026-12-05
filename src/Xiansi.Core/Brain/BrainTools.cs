@@ -27,6 +27,16 @@ public static class BrainToolCatalog
         "request_delete_file",
         "card_status",
         "run_command",
+        "run_sandbox",
+        "browser_navigate",
+        "browser_extract",
+        "browser_screenshot",
+        "browser_close",
+        "vd_launch",
+        "vd_snapshot",
+        "vd_uia_tree",
+        "vd_uia_action",
+        "vd_close",
     };
 
     public static IReadOnlyList<AITool> BuildTools(IEnumerable<AITool>? extraTools = null)
@@ -73,6 +83,50 @@ public static class BrainToolCatalog
                 ([Description("卡片 ID")] string card_id) => string.Empty,
                 "card_status",
                 "只读查询删除卡片或越权卡片的状态与结果。"),
+            AIFunctionFactory.Create(
+                ([Description("要执行的命令")] string command, [Description("可选工作目录绝对路径")] string? working_dir = null, [Description("powershell、cmd 或 bash")] string? shell = null, [Description("超时秒数（1-300）")] int? timeout_seconds = null) => string.Empty,
+                "run_command",
+                "在主人账户下运行命令（仅全权限模式；经静态分类器分流，输出一律标污）。"),
+            AIFunctionFactory.Create(
+                ([Description("要在自由区沙箱内运行的命令")] string command, [Description("可选自由区内工作目录")] string? working_dir = null, [Description("strict 或 compat")] string? ui_profile = null, [Description("proxy 或 none")] string? network = null, [Description("超时秒数（1-300）")] int? timeout_seconds = null) => string.Empty,
+                "run_sandbox",
+                "在自由区（playground）通过 MXC 容器安全执行代码（沙箱与全权限均可用；受控代理或断网，输出一律标污）。"),
+            AIFunctionFactory.Create(
+                ([Description("explore（零登录态）或 platform（平台白名单）")] string profile, [Description("目标 URL")] string url, [Description("可选会话 ID")] string? session_id = null, [Description("超时秒数（1-120）")] int? timeout_seconds = null, [Description("最大提取字符数（256-65536）")] int? max_chars = null) => string.Empty,
+                "browser_navigate",
+                "通过双浏览器无头访问受控网页并提取正文（全部流量走 Guard 代理，输出一律标污）。"),
+            AIFunctionFactory.Create(
+                ([Description("explore 或 platform")] string profile, [Description("目标 URL")] string url, [Description("可选会话 ID")] string? session_id = null, [Description("超时秒数（1-120）")] int? timeout_seconds = null, [Description("最大提取字符数（256-65536）")] int? max_chars = null) => string.Empty,
+                "browser_extract",
+                "通过双浏览器提取受控网页结构化文本与标题（输出一律标污）。"),
+            AIFunctionFactory.Create(
+                ([Description("explore 或 platform")] string profile, [Description("可选目标 URL")] string? url = null, [Description("可选会话 ID")] string? session_id = null, [Description("宽度（320-1920）")] int? width = null, [Description("高度（240-1080）")] int? height = null, [Description("超时秒数（1-120）")] int? timeout_seconds = null) => string.Empty,
+                "browser_screenshot",
+                "通过双浏览器截取受控网页并落盘（仅返回路径、尺寸与 SHA-256，输出一律标污）。"),
+            AIFunctionFactory.Create(
+                ([Description("可选会话 ID，不填则关闭全部")] string? session_id = null) => string.Empty,
+                "browser_close",
+                "关闭指定或全部双浏览器会话，吊销代理令牌并清理临时目录。"),
+            AIFunctionFactory.Create(
+                ([Description("允许启动的程序绝对路径")] string app_path, [Description("可选启动参数")] string? arguments = null, [Description("可选工作目录")] string? working_dir = null, [Description("超时秒数（1-60）")] int? timeout_seconds = null) => string.Empty,
+                "vd_launch",
+                "在隔离隐藏桌面上启动允许的 GUI 程序（零主桌面干扰、零 UAC；输出一律标污）。"),
+            AIFunctionFactory.Create(
+                ([Description("可选虚拟桌面会话 ID")] string? session_id = null, [Description("最大宽度（320-1920）")] int? max_width = null) => string.Empty,
+                "vd_snapshot",
+                "离屏抓取隐藏桌面窗口画面并签发新 snapshot_id（仅返回路径、尺寸与 SHA-256；输出一律标污）。"),
+            AIFunctionFactory.Create(
+                ([Description("可选虚拟桌面会话 ID")] string? session_id = null) => string.Empty,
+                "vd_uia_tree",
+                "枚举隐藏桌面窗口 UIA 控件树并签发 snapshot_id（自绘表面返回 uia_unsupported_surface；输出一律标污）。"),
+            AIFunctionFactory.Create(
+                ([Description("最新 snapshot_id")] string snapshot_id, [Description("控件 element_id")] string element_id, [Description("invoke、set_value、toggle 或 select")] string action, [Description("可选输入值")] string? value = null, [Description("可选虚拟桌面会话 ID")] string? session_id = null) => string.Empty,
+                "vd_uia_action",
+                "凭 snapshot_id 与 element_id 执行无输入 UIA 控件动作并核验读回值（输出一律标污）。"),
+            AIFunctionFactory.Create(
+                ([Description("可选虚拟桌面会话 ID，不填则关闭全部")] string? session_id = null) => string.Empty,
+                "vd_close",
+                "关闭指定或全部虚拟桌面会话，强杀进程树并销毁隐藏桌面句柄。"),
             AIFunctionFactory.Create(
                 ([Description("延迟分钟数，10 到 1440（10 分钟到 24 小时）")] double delay_minutes, [Description("定闹钟的理由（必填，不超过 500 字）")] string reason) => string.Empty,
                 SetAlarmToolName,

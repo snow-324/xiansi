@@ -77,6 +77,7 @@ public static partial class BridgeValidator
         "spend.revoke_override",
         "models.get",
         "models.set",
+        "models.fetch",
         "reviewer.get",
         "reviewer.set",
         "witness.get",
@@ -525,6 +526,7 @@ public static partial class BridgeValidator
         "spend.set_limits" => ValidateSpendSetLimits(p),
         "spend.grant_override" => ValidateSpendGrantOverride(p),
         "models.set" => ValidateModelsSet(p),
+        "models.fetch" => ValidateModelsFetch(p),
         "reviewer.set" => ValidateReviewerSet(p),
         "witness.set" => ValidateWitnessSet(p),
         "proxy.set" => ValidateProxySet(p),
@@ -1005,9 +1007,18 @@ public static partial class BridgeValidator
             return "config 必须是对象或 null";
         }
 
-        if (CheckAllowedKeys(cfgElem, "protocol", "base_url", "model", "key", "price", "use_system_proxy") is { } cfgExtra)
+        if (CheckAllowedKeys(cfgElem, "protocol", "base_url", "model", "key", "price", "use_system_proxy", "thinking_effort") is { } cfgExtra)
         {
             return cfgExtra;
+        }
+
+        if (cfgElem.TryGetProperty("thinking_effort", out var teElem))
+        {
+            if (teElem.ValueKind != JsonValueKind.String
+                || teElem.GetString() is not ("default" or "none" or "low" or "medium" or "high"))
+            {
+                return "thinking_effort 必须是 default、none、low、medium 或 high";
+            }
         }
 
         if (!TryGetNonEmptyString(cfgElem, "protocol", 1, 32, out var proto) || !ModelProtocols.Contains(proto))
@@ -1036,9 +1047,23 @@ public static partial class BridgeValidator
             return "price 必须是对象";
         }
 
-        if (CheckAllowedKeys(priceElem, "input_per_mtok_cny", "output_per_mtok_cny") is { } priceExtra)
+        if (CheckAllowedKeys(priceElem, "input_per_mtok_cny", "output_per_mtok_cny", "cached_input_per_mtok_cny", "reasoning_output_per_mtok_cny") is { } priceExtra)
         {
             return priceExtra;
+        }
+
+        if (priceElem.TryGetProperty("cached_input_per_mtok_cny", out var cInP)
+            && cInP.ValueKind != JsonValueKind.Null
+            && (!TryGetFiniteNumber(cInP, out var cInVal) || cInVal < 0d || cInVal > 100_000d))
+        {
+            return "cached_input_per_mtok_cny 必须是 0–100000 的有限数字或 null";
+        }
+
+        if (priceElem.TryGetProperty("reasoning_output_per_mtok_cny", out var rOutP)
+            && rOutP.ValueKind != JsonValueKind.Null
+            && (!TryGetFiniteNumber(rOutP, out var rOutVal) || rOutVal < 0d || rOutVal > 100_000d))
+        {
+            return "reasoning_output_per_mtok_cny 必须是 0–100000 的有限数字或 null";
         }
 
         if (!priceElem.TryGetProperty("input_per_mtok_cny", out var inP) || !TryGetFiniteNumber(inP, out var inVal) || inVal < 0d || inVal > 100_000d)
@@ -1097,6 +1122,46 @@ public static partial class BridgeValidator
                 break;
             default:
                 return "key.action 必须是 keep、set、env 或 clear";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateModelsFetch(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "protocol", "base_url", "api_key", "tier", "use_system_proxy") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "protocol", 1, 32, out var proto) || !ModelProtocols.Contains(proto))
+        {
+            return "protocol 必须是 openai_compatible 或 anthropic";
+        }
+
+        if (!TryGetNonEmptyString(p, "base_url", 1, 2048, out var baseUrl) || !IsAllowedModelBaseUrl(baseUrl))
+        {
+            return "base_url 只允许 https://，或本机回环地址（127.0.0.1、::1、localhost）的 http://";
+        }
+
+        if (p.TryGetProperty("api_key", out var keyEl)
+            && keyEl.ValueKind != JsonValueKind.Null
+            && (keyEl.ValueKind != JsonValueKind.String || keyEl.GetString() is not { Length: <= 4096 }))
+        {
+            return "api_key 必须是长度不超过 4096 的字符串";
+        }
+
+        if (p.TryGetProperty("tier", out var tierEl)
+            && tierEl.ValueKind != JsonValueKind.Null
+            && (tierEl.ValueKind != JsonValueKind.String || tierEl.GetString() is not { } t || !ModelTiers.Contains(t)))
+        {
+            return "tier 必须是 triage、main 或 deep";
+        }
+
+        if (p.TryGetProperty("use_system_proxy", out var proxyEl)
+            && proxyEl.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            return "use_system_proxy 必须是布尔值";
         }
 
         return null;

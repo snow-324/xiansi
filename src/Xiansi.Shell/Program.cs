@@ -178,12 +178,44 @@ public static class Program
                 IBridgeBackend backend = host != null ? new ShellBridgeBackend(host) : new SelfTestBridgeBackend();
                 bridge = new ConsoleBridge(backend, log: Log);
                 console = new ConsoleWindow(Path.Combine(o.DataDir, "webview2"), uiDistDir, bridge, offscreen: false, log: Log);
-                tray = new TrayController(host, () =>
+                Action showConsole = () =>
                 {
+                    if (console.WindowState == WindowState.Minimized)
+                    {
+                        console.WindowState = WindowState.Normal;
+                    }
+
                     console.Show();
                     console.Activate();
-                });
+                };
+                tray = new TrayController(host, showConsole);
                 Log($"tray created={tray.IsCreated} ui_dist={uiDistDir}");
+
+                using var showCts = new CancellationTokenSource();
+                EventWaitHandle? showSignal = null;
+                try
+                {
+                    showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\Xiansi.Shell.ShowConsole");
+                    var sig = showSignal;
+                    _ = Task.Run(() =>
+                    {
+                        var handles = new WaitHandle[] { sig, showCts.Token.WaitHandle };
+                        while (!showCts.IsCancellationRequested)
+                        {
+                            var idx = WaitHandle.WaitAny(handles);
+                            if (idx != 0)
+                            {
+                                break;
+                            }
+
+                            _ = app.Dispatcher.BeginInvoke(showConsole);
+                        }
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Log("show_signal_init_failed " + ex.Message);
+                }
 
                 if (host != null)
                 {
@@ -197,6 +229,8 @@ public static class Program
 
                     var code = await host.RunAsync(CancellationToken.None);
                     exit = code;
+                    showCts.Cancel();
+                    showSignal?.Dispose();
                     console.ShutdownClose();
                     bridge.Dispose();
                     tray.Dispose();

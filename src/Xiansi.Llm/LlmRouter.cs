@@ -42,11 +42,14 @@ public static class LlmClientFactory
             throw new InvalidOperationException("Endpoint ModelName is required.");
         }
 
-        var handler = handlerFactory?.Invoke(endpoint) ?? new SocketsHttpHandler
+        var innerHandler = handlerFactory?.Invoke(endpoint) ?? new SocketsHttpHandler
         {
             UseProxy = endpoint.UseSystemProxy,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
         };
+        HttpMessageHandler handler = NeedsVertexExpressKeyHeader(endpoint.BaseUrl, explicitApiKey)
+            ? new VertexExpressKeyHandler(explicitApiKey, innerHandler)
+            : innerHandler;
         var httpClient = new HttpClient(handler, disposeHandler: true)
         {
             Timeout = TimeSpan.FromSeconds(Math.Clamp(endpoint.TimeoutSeconds, 1, 600)),
@@ -76,6 +79,33 @@ public static class LlmClientFactory
 
             _ => throw new NotSupportedException($"Unsupported LLM protocol: {endpoint.Protocol}"),
         };
+    }
+
+    public static bool NeedsVertexExpressKeyHeader(string baseUrl, string apiKey)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl) || !apiKey.StartsWith("AQ.", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        return uri.Host.Equals("aiplatform.googleapis.com", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.EndsWith(".aiplatform.googleapis.com", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed class VertexExpressKeyHandler(string apiKey, HttpMessageHandler innerHandler) : DelegatingHandler(innerHandler)
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            request.Headers.Remove("Authorization");
+            request.Headers.Remove("x-goog-api-key");
+            request.Headers.TryAddWithoutValidation("x-goog-api-key", apiKey);
+            return base.SendAsync(request, cancellationToken);
+        }
     }
 }
 
@@ -203,7 +233,9 @@ public sealed class LlmRouter
                     {
                         inTok = u.InputTokenCount ?? 0;
                         outTok = u.OutputTokenCount ?? 0;
-                        cost = ep.CalculateCostCny(inTok, outTok);
+                        var cachedTok = ReadAdditionalCount(u, "CachedInputTokenCount", "InputTokenDetails.CachedTokenCount", "cached_tokens", "cache_read_input_tokens");
+                        var reasonTok = ReadAdditionalCount(u, "ReasoningTokenCount", "OutputTokenDetails.ReasoningTokenCount", "reasoning_tokens", "thoughts_token_count");
+                        cost = ep.CalculateCostCny(inTok, outTok, cachedTok, reasonTok);
                         _budget.RecordUsage(costSource, tier, ep.ModelName, inTok, outTok, cost, cycleId);
                     }
 
@@ -214,6 +246,7 @@ public sealed class LlmRouter
             var effectiveOpts = options?.Clone() ?? new ChatOptions();
             effectiveOpts.ModelId ??= ep.ModelName;
             effectiveOpts.MaxOutputTokens ??= ep.MaxOutputTokens;
+            ApplyThinkingEffort(effectiveOpts, ep);
 
             var response = await pipeline.GetResponseAsync(sanitized, effectiveOpts, timeoutCts.Token).ConfigureAwait(false);
             return new LlmCallResult(true, response, null, null, cost, inTok, outTok);
@@ -229,6 +262,39 @@ public sealed class LlmRouter
         catch (Exception ex)
         {
             return new LlmCallResult(false, null, "llm_error:" + ex.GetType().Name, ex.Message, cost, inTok, outTok);
+        }
+    }
+
+    private static long ReadAdditionalCount(UsageDetails usage, params string[] keys)
+    {
+        if (usage.AdditionalCounts is null || usage.AdditionalCounts.Count == 0)
+        {
+            return 0;
+        }
+
+        foreach (var k in keys)
+        {
+            if (usage.AdditionalCounts.TryGetValue(k, out var val) && val > 0)
+            {
+                return val;
+            }
+        }
+
+        return 0;
+    }
+
+    private static void ApplyThinkingEffort(ChatOptions opts, ModelEndpointConfig ep)
+    {
+        var effort = ep.ThinkingEffort?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(effort) || effort == "default")
+        {
+            return;
+        }
+
+        opts.AdditionalProperties ??= new AdditionalPropertiesDictionary();
+        if (ep.Protocol == LlmProtocol.OpenAiCompatible && effort is "none" or "low" or "medium" or "high")
+        {
+            opts.AdditionalProperties["reasoning_effort"] = effort;
         }
     }
 

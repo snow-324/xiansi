@@ -85,6 +85,7 @@ public sealed partial class CoreRequestHandler
                 "spend.revoke_override" => HandleSpendRevokeOverride(),
                 "models.get" => CoreRequestOutcome.Success(BuildModelSettings()),
                 "models.set" => HandleModelsSet(p),
+                "models.fetch" => HandleModelsFetch(p),
                 "skills.list" => HandleSkillsList(p),
                 "skills.get" => HandleSkillsGet(p),
                 "skills.approve" => HandleSkillsApprove(p),
@@ -539,6 +540,40 @@ public sealed partial class CoreRequestHandler
             return CoreRequestOutcome.Failure("invalid_params", "price 格式不正确");
         }
 
+        decimal? cachedInPrice = null;
+        if (priceObj["cached_input_per_mtok_cny"] is { } cachedNode)
+        {
+            if (!TryGetDecimal(cachedNode, out var cp) || cp < 0m || cp > 100_000m)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "cached_input_per_mtok_cny 必须是 0–100000 的数字");
+            }
+
+            cachedInPrice = cp;
+        }
+
+        decimal? reasoningOutPrice = null;
+        if (priceObj["reasoning_output_per_mtok_cny"] is { } reasonNode)
+        {
+            if (!TryGetDecimal(reasonNode, out var rp) || rp < 0m || rp > 100_000m)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "reasoning_output_per_mtok_cny 必须是 0–100000 的数字");
+            }
+
+            reasoningOutPrice = rp;
+        }
+
+        var thinkingEffort = "default";
+        if (inputObj["thinking_effort"] is { } teNode)
+        {
+            if (!TryGetString(teNode, out var teStr)
+                || teStr is not ("default" or "none" or "low" or "medium" or "high"))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "thinking_effort 必须是 default / none / low / medium / high");
+            }
+
+            thinkingEffort = teStr;
+        }
+
         if (inputObj["use_system_proxy"] is not JsonValue proxyVal || !proxyVal.TryGetValue<bool>(out var useProxy))
         {
             return CoreRequestOutcome.Failure("invalid_params", "use_system_proxy 必须是布尔值");
@@ -561,6 +596,9 @@ public sealed partial class CoreRequestHandler
             ApiKeyEnvVar = prev?.ApiKeyEnvVar,
             InputPricePerMillionCny = inPrice,
             OutputPricePerMillionCny = outPrice,
+            CachedInputPricePerMillionCny = cachedInPrice,
+            ReasoningPricePerMillionCny = reasoningOutPrice,
+            ThinkingEffort = thinkingEffort,
             UseSystemProxy = useProxy,
             StructuredOutput = prev?.StructuredOutput ?? StructuredOutputMode.JsonSchema,
             MaxOutputTokens = prev?.MaxOutputTokens ?? 2048,
@@ -691,9 +729,130 @@ public sealed partial class CoreRequestHandler
             {
                 ["input_per_mtok_cny"] = ep.InputPricePerMillionCny,
                 ["output_per_mtok_cny"] = ep.OutputPricePerMillionCny,
+                ["cached_input_per_mtok_cny"] = ep.CachedInputPricePerMillionCny,
+                ["reasoning_output_per_mtok_cny"] = ep.ReasoningPricePerMillionCny,
             },
             ["use_system_proxy"] = ep.UseSystemProxy,
+            ["thinking_effort"] = string.IsNullOrWhiteSpace(ep.ThinkingEffort) ? "default" : ep.ThinkingEffort,
         };
+    }
+
+    private CoreRequestOutcome HandleModelsFetch(JsonObject p)
+    {
+        if (!TryGetString(p["protocol"], out var protoStr) || protoStr is not ("openai_compatible" or "anthropic"))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "protocol 必须是 openai_compatible 或 anthropic");
+        }
+
+        if (!TryGetString(p["base_url"], out var baseUrl) || !IsAllowedModelBaseUrl(baseUrl))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "base_url 只允许 https://，或本机回环地址的 http://");
+        }
+
+        var useProxy = p["use_system_proxy"] is JsonValue pv && pv.TryGetValue<bool>(out var up) && up;
+        string? apiKey = null;
+        if (p["api_key"] is { } keyNode && TryGetString(keyNode, out var k) && !string.IsNullOrWhiteSpace(k))
+        {
+            apiKey = k.Trim();
+        }
+        else if (p["tier"] is { } tierNode && TryGetString(tierNode, out var tierStr))
+        {
+            var tier = tierStr switch
+            {
+                "triage" => (ModelTier?)ModelTier.Triage,
+                "main" => ModelTier.Main,
+                "deep" => ModelTier.Deep,
+                _ => null,
+            };
+            if (tier is { } t)
+            {
+                var ep = FindTierEndpoint(_llm.CurrentConfig, t);
+                if (ep != null)
+                {
+                    apiKey = _configStore.ResolveApiKey(ep);
+                }
+            }
+        }
+
+        var trimmedBase = baseUrl.Trim().TrimEnd('/');
+        var url = protoStr == "anthropic"
+            ? (trimmedBase.EndsWith("/v1", StringComparison.OrdinalIgnoreCase) ? $"{trimmedBase}/models" : $"{trimmedBase}/v1/models")
+            : $"{trimmedBase}/models";
+
+        try
+        {
+            using var handler = new SocketsHttpHandler { UseProxy = useProxy };
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            if (!string.IsNullOrWhiteSpace(apiKey))
+            {
+                if (protoStr == "anthropic")
+                {
+                    req.Headers.TryAddWithoutValidation("x-api-key", apiKey);
+                    req.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
+                }
+                else if (LlmClientFactory.NeedsVertexExpressKeyHeader(trimmedBase, apiKey))
+                {
+                    req.Headers.TryAddWithoutValidation("x-goog-api-key", apiKey);
+                }
+                else
+                {
+                    req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + apiKey);
+                }
+            }
+
+            using var resp = http.Send(req);
+            var body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            if (!resp.IsSuccessStatusCode)
+            {
+                return CoreRequestOutcome.Success(new JsonObject
+                {
+                    ["ok"] = false,
+                    ["models"] = new JsonArray(),
+                    ["error"] = $"HTTP {(int)resp.StatusCode}",
+                });
+            }
+
+            var models = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("data", out var dataArr)
+                && dataArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in dataArr.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Object
+                        && item.TryGetProperty("id", out var idEl)
+                        && idEl.ValueKind == JsonValueKind.String
+                        && idEl.GetString() is { Length: > 0 } id)
+                    {
+                        models.Add(id);
+                    }
+                }
+            }
+
+            var outArr = new JsonArray();
+            foreach (var m in models.Take(200))
+            {
+                outArr.Add(m);
+            }
+
+            return CoreRequestOutcome.Success(new JsonObject
+            {
+                ["ok"] = true,
+                ["models"] = outArr,
+                ["error"] = null,
+            });
+        }
+        catch (Exception ex)
+        {
+            return CoreRequestOutcome.Success(new JsonObject
+            {
+                ["ok"] = false,
+                ["models"] = new JsonArray(),
+                ["error"] = ex.GetType().Name,
+            });
+        }
     }
 
     /// <summary>
@@ -1273,13 +1432,28 @@ public sealed partial class CoreRequestHandler
             }
         }
 
-        var taintedOnly = false;
+        bool? taintedFilter = null;
         if (p["tainted_only"] is { } tNode)
         {
-            if (tNode is not JsonValue tv || !tv.TryGetValue<bool>(out taintedOnly))
+            if (tNode is not JsonValue tv || !tv.TryGetValue<bool>(out var taintedOnly))
             {
                 return CoreRequestOutcome.Failure("invalid_params", "tainted_only 必须是布尔值");
             }
+
+            if (taintedOnly)
+            {
+                taintedFilter = true;
+            }
+        }
+
+        if (p["tainted"] is { } tfNode)
+        {
+            if (tfNode is not JsonValue tfv || !tfv.TryGetValue<bool>(out var tfVal))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "tainted 必须是布尔值");
+            }
+
+            taintedFilter = tfVal;
         }
 
         var limit = 50;
@@ -1291,6 +1465,17 @@ public sealed partial class CoreRequestHandler
             }
 
             limit = l;
+        }
+
+        var offset = 0;
+        if (p["offset"] is { } offNode)
+        {
+            if (!TryGetInt(offNode, out var o) || o < 0)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "offset 必须是非负整数");
+            }
+
+            offset = o;
         }
 
         var rows = new List<MemoryListRow>();
@@ -1387,9 +1572,10 @@ public sealed partial class CoreRequestHandler
         }
 
         IEnumerable<MemoryListRow> filtered = rows;
-        if (taintedOnly)
+        if (taintedFilter.HasValue)
         {
-            filtered = filtered.Where(r => r.Tainted);
+            var wantTainted = taintedFilter.Value;
+            filtered = filtered.Where(r => r.Tainted == wantTainted);
         }
 
         if (query != null)
@@ -1404,7 +1590,7 @@ public sealed partial class CoreRequestHandler
 
         var ordered = filtered.OrderByDescending(r => r.UpdatedAt).ToList();
         var itemsArr = new JsonArray();
-        foreach (var r in ordered.Take(limit))
+        foreach (var r in ordered.Skip(offset).Take(limit))
         {
             itemsArr.Add(new JsonObject
             {

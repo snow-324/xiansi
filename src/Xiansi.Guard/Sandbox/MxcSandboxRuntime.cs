@@ -169,7 +169,14 @@ public sealed class MxcSandboxRuntime : ISandboxRuntime
 
         var env = new Dictionary<string, string>(request.Environment, StringComparer.OrdinalIgnoreCase);
 
-        return new ContainerRequest(request.Command)
+        if (!string.IsNullOrWhiteSpace(request.WorkingDirectory))
+        {
+            Directory.CreateDirectory(request.WorkingDirectory);
+        }
+
+        var normalizedCommand = NormalizeSandboxCommand(request.Command);
+
+        return new ContainerRequest(normalizedCommand)
         {
             Containment = new Containment.ProcessContainer
             {
@@ -231,5 +238,26 @@ public sealed class MxcSandboxRuntime : ISandboxRuntime
         }
 
         return residuals;
+    }
+
+    private static string NormalizeSandboxCommand(string command)
+    {
+        var trimmed = command.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return trimmed;
+        }
+
+        // 若命令已以绝对路径 .exe 开头（带或不带引号），直接透传给 MXC CreateProcessW
+        var firstToken = trimmed.StartsWith('"')
+            ? trimmed[1..].Split('"', 2)[0]
+            : trimmed.Split(' ', 2)[0];
+        if (Path.IsPathRooted(firstToken) && firstToken.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(firstToken))
+        {
+            return trimmed;
+        }
+
+        var cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        return $"\"{cmdExe}\" /d /c {trimmed}";
     }
 }

@@ -58,6 +58,7 @@ public sealed class TrayController : IDisposable
                 Application.Current.Shutdown();
             }
         };
+        _tray.TrayLeftMouseUp += (_, _) => _openConsole();
         _tray.TrayMouseDoubleClick += (_, _) => _openConsole();
         Apply(TrayState.Starting, null);
         _tray.ForceCreate(enablesEfficiencyMode: false);

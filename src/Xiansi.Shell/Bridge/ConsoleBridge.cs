@@ -288,6 +288,7 @@ public sealed class ConsoleBridge : IDisposable
             case "spend.revoke_override":
             case "models.get":
             case "models.set":
+            case "models.fetch":
             case "skills.list":
             case "skills.get":
             case "skills.approve":

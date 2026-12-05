@@ -46,6 +46,12 @@ public sealed record ModelEndpointConfig
     public decimal InputPricePerMillionCny { get; init; }
     /// <summary>输出 token 单价（人民币元 / 百万 token）。</summary>
     public decimal OutputPricePerMillionCny { get; init; }
+    /// <summary>可选：缓存命中输入 token 单价（人民币元 / 百万 token）；未填时按输入单价 10% 估算。</summary>
+    public decimal? CachedInputPricePerMillionCny { get; init; }
+    /// <summary>可选：思考/推理输出 token 单价（人民币元 / 百万 token）；未填时按输出单价估算。</summary>
+    public decimal? ReasoningPricePerMillionCny { get; init; }
+    /// <summary>思考强度（default / none / low / medium / high；default 表示不传额外参数）。</summary>
+    public string ThinkingEffort { get; init; } = "default";
     /// <summary>是否走系统代理（总方案 13.1）。</summary>
     public bool UseSystemProxy { get; init; }
     public StructuredOutputMode StructuredOutput { get; init; } = StructuredOutputMode.JsonSchema;
@@ -53,11 +59,28 @@ public sealed record ModelEndpointConfig
     public int TimeoutSeconds { get; init; } = 60;
     public int MaxRetries { get; init; } = 0;
 
-    public decimal CalculateCostCny(long inputTokens, long outputTokens)
+    public decimal CalculateCostCny(long inputTokens, long outputTokens, long cachedInputTokens = 0, long reasoningTokens = 0)
     {
-        var inCost = Math.Max(0, inputTokens) / 1_000_000m * Math.Max(0m, InputPricePerMillionCny);
-        var outCost = Math.Max(0, outputTokens) / 1_000_000m * Math.Max(0m, OutputPricePerMillionCny);
-        return Math.Round(inCost + outCost, 6, MidpointRounding.AwayFromZero);
+        var safeIn = Math.Max(0, inputTokens);
+        var safeCached = Math.Clamp(cachedInputTokens, 0, safeIn);
+        var uncachedIn = safeIn - safeCached;
+        var safeOut = Math.Max(0, outputTokens);
+        var safeReason = Math.Max(0, reasoningTokens);
+
+        var inPrice = Math.Max(0m, InputPricePerMillionCny);
+        var outPrice = Math.Max(0m, OutputPricePerMillionCny);
+        var cachedPrice = CachedInputPricePerMillionCny.HasValue
+            ? Math.Max(0m, CachedInputPricePerMillionCny.Value)
+            : inPrice * 0.1m;
+        var reasonPrice = ReasoningPricePerMillionCny.HasValue
+            ? Math.Max(0m, ReasoningPricePerMillionCny.Value)
+            : outPrice;
+
+        var inCost = uncachedIn / 1_000_000m * inPrice;
+        var cachedCost = safeCached / 1_000_000m * cachedPrice;
+        var outCost = safeOut / 1_000_000m * outPrice;
+        var reasonCost = safeReason / 1_000_000m * reasonPrice;
+        return Math.Round(inCost + cachedCost + outCost + reasonCost, 6, MidpointRounding.AwayFromZero);
     }
 }
 

@@ -15,6 +15,7 @@ public enum CycleState
     Recall,
     Decide,
     Act,
+    Reply,
     Reflect,
     Commit,
     SetAlarm,

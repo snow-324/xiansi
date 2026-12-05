@@ -126,6 +126,14 @@ internal static class Program
         using var mutex = new Mutex(false, @"Local\Xiansi.Supervisor." + key);
         if (!AcquireSingleInstance(mutex))
         {
+            if (EventWaitHandle.TryOpenExisting(@"Local\Xiansi.Shell.ShowConsole", out var showSignal))
+            {
+                using (showSignal)
+                {
+                    showSignal.Set();
+                }
+            }
+
             return 0;
         }
 

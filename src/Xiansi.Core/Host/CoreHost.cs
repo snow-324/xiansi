@@ -129,6 +129,7 @@ public sealed class CoreHost : IDisposable
         _brain = new BrainDecider(_llm, _memory, _coreMemory, cards, _dream, new BrainOptions
         {
             DefaultAlarmDelay = TimeSpan.FromMinutes(o.StubAlarmMinutes),
+            UserPromptPath = Path.Combine(o.DataDir, "user_prompt.md"),
         }, _skills, _deliverables);
 
         _runtime = new CoreRuntime(_db, _clock, alarms, modes, cycles,
