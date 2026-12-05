@@ -114,7 +114,68 @@ const useStyles = makeStyles({
   },
   hint: { color: tokens.colorNeutralForeground3, fontSize: tokens.fontSizeBase200 },
   err: { color: tokens.colorPaletteRedForeground1 },
+  biliTags: { display: 'flex', gap: tokens.spacingHorizontalXS, flexWrap: 'wrap', marginTop: '4px' },
+  biliShot: {
+    display: 'block',
+    maxWidth: '100%',
+    maxHeight: '220px',
+    borderRadius: tokens.borderRadiusMedium,
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    marginTop: '6px',
+    objectFit: 'contain',
+    backgroundColor: tokens.colorNeutralBackground3,
+  },
+  biliFrames: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+    gap: tokens.spacingHorizontalS,
+    marginTop: '6px',
+  },
+  biliFrameImg: {
+    width: '100%',
+    height: '120px',
+    objectFit: 'cover',
+    borderRadius: tokens.borderRadiusMedium,
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    backgroundColor: tokens.colorNeutralBackground3,
+  },
+  biliLink: {
+    color: tokens.colorBrandForegroundLink,
+    wordBreak: 'break-all',
+  },
 });
+
+export function isBiliVideoPublishCard(card: Card): boolean {
+  return (
+    card.origin === 'escalation:bili.video.publish' ||
+    card.origin === 'bili.video.publish' ||
+    card.action?.tool === 'bili.video.publish' ||
+    card.action?.tool === 'bili_upload_video'
+  );
+}
+
+function isSafeImageSrc(src: string | null | undefined): src is string {
+  if (!src) return false;
+  if (/^data:image\/(png|jpeg|jpg|webp|svg\+xml);/i.test(src)) return true;
+  try {
+    const u = new URL(src);
+    return u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function isSafeBiliDraftUrl(raw: string | null | undefined): raw is string {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase();
+    return h === 'member.bilibili.com' || h === 'bilibili.com' || h.endsWith('.bilibili.com');
+  } catch {
+    return false;
+  }
+}
 
 export interface CardHandlers {
   confirm: (c: Card) => void;
@@ -208,6 +269,7 @@ export function EscalationCardView({ card, handlers, busy, error, fresh }: CardV
   const severe = a?.consequences.filter((c) => SEVERE_CONSEQUENCES.has(c)) ?? [];
   const codes = splitNote(card.note);
   const isRunCommand = card.origin === 'escalation:run_command' || a?.tool === 'run_command';
+  const isBiliVideo = isBiliVideoPublishCard(card);
   const canApprove = !!a && isPending(card);
 
   const approve = () => (severe.length > 0 ? setConfirmSevere(true) : handlers?.confirm(card));
@@ -215,8 +277,8 @@ export function EscalationCardView({ card, handlers, busy, error, fresh }: CardV
   return (
     <article className={mergeClasses(s.card, s.esc, fresh && s.fresh)} data-testid={`card-${card.card_id}`} aria-label={`越权请求卡片 ${card.card_id}`}>
       <div className={s.head}>
-        <Badge appearance="filled" color="warning">
-          {isRunCommand ? '关键权限命令' : '越权请求'}
+        <Badge appearance="filled" color={isBiliVideo ? 'brand' : 'warning'}>
+          {isBiliVideo ? 'B 站视频投稿审批' : isRunCommand ? '关键权限命令' : '越权请求'}
         </Badge>
         <StateBadge card={card} />
         {fresh && (
@@ -254,13 +316,26 @@ export function EscalationCardView({ card, handlers, busy, error, fresh }: CardV
 
       {handlers && isPending(card) && (
         <div className={s.actions}>
-          <Button appearance="primary" icon={<Checkmark16Regular />} disabled={!canApprove || busy} onClick={approve}>
-            批准，只执行这一次
+          <Button
+            appearance="primary"
+            icon={<Checkmark16Regular />}
+            disabled={!canApprove || busy}
+            onClick={approve}
+            data-testid={isBiliVideo ? 'bili-approve-publish' : undefined}
+          >
+            {isBiliVideo ? '批准发布' : '批准，只执行这一次'}
           </Button>
-          <Button icon={<Dismiss16Regular />} disabled={busy} onClick={() => handlers.reject(card)}>
+          <Button
+            icon={<Dismiss16Regular />}
+            disabled={busy}
+            onClick={() => handlers.reject(card)}
+            data-testid={isBiliVideo ? 'bili-reject-publish' : undefined}
+          >
             拒绝
           </Button>
-          <Text className={s.hint}>越权请求只能逐张批准，不参与批量确认。</Text>
+          <Text className={s.hint}>
+            {isBiliVideo ? '请核对标题、简介、AI 合成声明截图与质检抽帧后由主人亲自决定发布或拒绝。' : '越权请求只能逐张批准，不参与批量确认。'}
+          </Text>
         </div>
       )}
       {error && (
@@ -309,6 +384,106 @@ export function EscalationCardView({ card, handlers, busy, error, fresh }: CardV
 
 function ActionDetails({ a }: { a: CardActionSummary }) {
   const st = useStyles();
+  const isBiliVideo = a.tool === 'bili.video.publish' || a.tool === 'bili_upload_video';
+  if (isBiliVideo) {
+    const tags = a.video_tags ?? [];
+    const frames = (a.quality_frames ?? []).filter(isSafeImageSrc);
+    return (
+      <>
+        <Step title="动作">
+          <span className={st.action} data-testid="field-tool">
+            {toolLabel(a.tool)}
+          </span>{' '}
+          <span className={st.id}>（{a.tool}）</span>
+        </Step>
+
+        <Step title="视频投稿信息">
+          <KeyValues
+            items={[
+              [
+                '视频标题',
+                <span data-testid="bili-video-title">
+                  <UntrustedText text={a.video_title ?? '—'} />
+                </span>,
+              ],
+              [
+                '视频简介',
+                <span data-testid="bili-video-description">
+                  <UntrustedText text={a.video_description ?? '—'} multiline />
+                </span>,
+              ],
+              [
+                '标签',
+                <div className={st.biliTags} data-testid="bili-video-tags">
+                  {tags.length > 0 ? (
+                    tags.map((tag, idx) => (
+                      <Badge key={`${tag}-${idx}`} appearance="tint" color="informative">
+                        <UntrustedText text={tag} showWarnings={false} />
+                      </Badge>
+                    ))
+                  ) : (
+                    <Text size={200} className={st.hint}>
+                      无标签
+                    </Text>
+                  )}
+                </div>,
+              ],
+              [
+                '草稿箱链接',
+                <span data-testid="bili-draft-link">
+                  {isSafeBiliDraftUrl(a.draft_url) ? (
+                    <a href={a.draft_url} target="_blank" rel="noopener noreferrer" className={st.biliLink}>
+                      {a.draft_url}
+                    </a>
+                  ) : a.draft_url ? (
+                    <UntrustedText text={a.draft_url} path />
+                  ) : (
+                    '—'
+                  )}
+                </span>,
+              ],
+            ]}
+          />
+        </Step>
+
+        <Step title="AI 合成声明截图">
+          <div data-testid="bili-ai-disclosure">
+            <Badge appearance="filled" color={a.ai_disclosure_checked === false ? 'danger' : 'success'}>
+              {a.ai_disclosure_checked === false ? '未检测到 AI 合成声明勾选' : '已勾选人工智能合成技术声明'}
+            </Badge>
+            {isSafeImageSrc(a.ai_disclosure_screenshot) ? (
+              <img src={a.ai_disclosure_screenshot} alt="AI 合成声明截图" className={st.biliShot} />
+            ) : (
+              <Text size={200} className={st.hint}>
+                暂无可预览的 AI 合成声明截图。
+              </Text>
+            )}
+          </div>
+        </Step>
+
+        <Step title="质检抽帧预览">
+          <div data-testid="bili-quality-frames">
+            {a.quality_summary && (
+              <Text size={200} className={st.hint}>
+                <UntrustedText text={a.quality_summary} />
+              </Text>
+            )}
+            {frames.length > 0 ? (
+              <div className={st.biliFrames}>
+                {frames.map((src, idx) => (
+                  <img key={idx} src={src} alt={`质检抽帧 ${idx + 1}`} className={st.biliFrameImg} />
+                ))}
+              </div>
+            ) : (
+              <Text size={200} className={st.hint}>
+                暂无质检抽帧预览图。
+              </Text>
+            )}
+          </div>
+        </Step>
+      </>
+    );
+  }
   const isRunCommand = a.tool === 'run_command';
   if (isRunCommand) {
     const categories = a.categories ?? [];

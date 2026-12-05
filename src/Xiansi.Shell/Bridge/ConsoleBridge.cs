@@ -302,6 +302,11 @@ public sealed class ConsoleBridge : IDisposable
             case "memory.list":
             case "memory.history":
             case "memory.rollback":
+            case "memory.staged.list":
+            case "memory.staged.approve":
+            case "memory.staged.reject":
+            case "persona.public.get":
+            case "persona.public.set":
             case "games.list":
             case "games.set":
                 return await ForwardToCoreAsync(req, ct).ConfigureAwait(false);

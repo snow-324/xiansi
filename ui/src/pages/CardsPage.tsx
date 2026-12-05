@@ -15,7 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { BatchItemResult, Card, Decision } from '../bridge/contract';
 import { describeError } from '../bridge/client';
 import { useBridge, useBridgeEvent } from '../bridge/react';
-import { CardView, type CardHandlers } from '../components/CardViews';
+import { CardView, isBiliVideoPublishCard, type CardHandlers } from '../components/CardViews';
 import { Section } from '../components/Section';
 import { cardStateLabel, formatTime } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
@@ -130,8 +130,26 @@ export function CardsPage() {
   };
 
   const handlers: CardHandlers = {
-    confirm: (c) => void act(c, () => bridge.call('cards.confirm', { card_id: c.card_id })),
-    reject: (c) => void act(c, () => bridge.call('cards.reject', { card_id: c.card_id })),
+    confirm: (c) =>
+      void act(c, () =>
+        isBiliVideoPublishCard(c)
+          ? bridge.call('bili.video.publish', {
+              card_id: c.card_id,
+              ...(c.action?.draft_id ? { draft_id: c.action.draft_id } : {}),
+              action: 'approve',
+            })
+          : bridge.call('cards.confirm', { card_id: c.card_id }),
+      ),
+    reject: (c) =>
+      void act(c, () =>
+        isBiliVideoPublishCard(c)
+          ? bridge.call('bili.video.publish', {
+              card_id: c.card_id,
+              ...(c.action?.draft_id ? { draft_id: c.action.draft_id } : {}),
+              action: 'reject',
+            })
+          : bridge.call('cards.reject', { card_id: c.card_id }),
+      ),
     restore: (c) => void act(c, () => bridge.call('cards.restore', { card_id: c.card_id })),
     requestPermanent: (c) =>
       void act(c, async () => {

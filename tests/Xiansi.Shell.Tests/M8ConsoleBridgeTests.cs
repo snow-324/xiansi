@@ -15,8 +15,8 @@ public sealed class M8ConsoleBridgeTests
     [Fact]
     public void Whitelist_contains_all_9_m8_methods_with_exact_counts()
     {
-        Assert.Equal(66, BridgeValidator.MethodNames.Count);
-        Assert.Equal(38, BridgeValidator.GuardMethods.Count);
+        Assert.Equal(74, BridgeValidator.MethodNames.Count);
+        Assert.Equal(41, BridgeValidator.GuardMethods.Count);
 
         foreach (var g in new[] { "audit.list", "rules.list", "rules.set_enabled", "rules.delete" })
         {

@@ -1220,6 +1220,182 @@ export class MockBridge implements Bridge {
         };
         return { ok: true, custom_processes: next, updated_at: nowIso };
       }
+      case 'bili.status': {
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_params', 'bili.status takes no arguments');
+        return {
+          ...this.data.biliStatus,
+          emergency_stopped: o.permission.emergency_stopped,
+        };
+      }
+      case 'bili.login.start': {
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_params', 'bili.login.start takes no arguments');
+        if (o.permission.emergency_stopped) this.fail('emergency_stopped', '紧急停止中，已暂停启动登录浏览器');
+        const nowIso = this.now().toISOString();
+        this.data.biliStatus = {
+          ...this.data.biliStatus,
+          login_state: 'logging_in',
+          updated_at: nowIso,
+        };
+        return {
+          ok: true,
+          started: true,
+          login_state: 'logging_in',
+          message: '已在隔离平台浏览器打开 B 站登录页，请使用小号亲手扫码登录。',
+          login_url: 'https://passport.bilibili.com/login',
+          started_at: nowIso,
+        };
+      }
+      case 'bili.video.publish': {
+        this.guardReady();
+        const cardId = typeof p.card_id === 'string' && p.card_id.trim() ? p.card_id : undefined;
+        const draftId = typeof p.draft_id === 'string' && p.draft_id.trim() ? p.draft_id : undefined;
+        if (!cardId && !draftId) this.fail('invalid_params', 'card_id or draft_id required');
+        const action = (typeof p.action === 'string' ? p.action : 'approve') as 'approve' | 'reject' | 'publish';
+        if (action !== 'approve' && action !== 'reject' && action !== 'publish') {
+          this.fail('invalid_params', 'invalid action');
+        }
+        const nowIso = this.now().toISOString();
+        const card = cardId
+          ? this.data.cards.find((c) => c.card_id === cardId)
+          : this.data.cards.find((c) => c.action?.draft_id === draftId);
+        if (action === 'reject') {
+          if (card) {
+            card.state = 'Rejected';
+            this.data.decisions.unshift({
+              id: this.nextDecision++,
+              card_id: card.card_id,
+              decision: 'Reject',
+              actor: 'shell',
+              at: nowIso,
+              details: { method: 'bili.video.publish', reason: p.reason ?? null },
+            });
+            this.syncPending();
+            this.emit('cards.changed', { reason: 'updated', card_ids: [card.card_id], batch_id: null });
+            this.emit('overview.changed', this.overview());
+          }
+          return {
+            ok: true,
+            status: 'rejected',
+            card_id: cardId ?? card?.card_id ?? null,
+            draft_id: draftId ?? card?.action?.draft_id ?? null,
+            message: '已拒绝发布，视频保留在草稿箱。',
+          };
+        }
+        this.blockedByMode();
+        if (card) {
+          card.state = 'Executed';
+          this.data.decisions.unshift({
+            id: this.nextDecision++,
+            card_id: card.card_id,
+            decision: 'Confirm',
+            actor: 'shell',
+            at: nowIso,
+            details: { method: 'bili.video.publish', draft_id: draftId ?? card.action?.draft_id ?? null },
+          });
+          this.syncPending();
+          this.emit('cards.changed', { reason: 'updated', card_ids: [card.card_id], batch_id: null });
+          this.emit('overview.changed', this.overview());
+        }
+        this.data.biliStatus.videos_uploaded_today = (this.data.biliStatus.videos_uploaded_today ?? 0) + 1;
+        return {
+          ok: true,
+          status: 'published',
+          bvid: 'BV1x94y1M7Xs',
+          card_id: cardId ?? card?.card_id ?? null,
+          draft_id: draftId ?? card?.action?.draft_id ?? null,
+          published_at: nowIso,
+          message: '视频已批准并提交发布。',
+        };
+      }
+      case 'memory.staged.list': {
+        this.coreReady();
+        const limit = typeof p.limit === 'number' ? p.limit : 50;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 100) this.fail('invalid_params', 'limit must be 1..100');
+        return {
+          total: this.data.stagedMemories.length,
+          items: this.data.stagedMemories.slice(0, limit).map((item) => ({
+            ...item,
+            raw_conversation: item.raw_conversation ? { ...item.raw_conversation } : undefined,
+            risk_keywords: item.risk_keywords ? [...item.risk_keywords] : undefined,
+          })),
+        };
+      }
+      case 'memory.staged.approve': {
+        this.coreReady();
+        const hasId = typeof p.id === 'string' && p.id.trim().length > 0;
+        const hasIds = Array.isArray(p.ids);
+        if (hasId === hasIds) this.fail('invalid_params', 'provide either id or single-element ids');
+        let targetId: string;
+        if (hasId) {
+          targetId = p.id as string;
+        } else {
+          const ids = p.ids as unknown[];
+          if (ids.length !== 1 || typeof ids[0] !== 'string' || !ids[0].trim()) {
+            this.fail('invalid_params', '反社工护栏：禁止批量批准，每次仅允许批准 1 条');
+          }
+          targetId = ids[0] as string;
+        }
+        const idx = this.data.stagedMemories.findIndex((x) => x.id === targetId);
+        if (idx < 0) this.fail('not_found', '待审核记忆条目不存在');
+        const [item] = this.data.stagedMemories.splice(idx, 1);
+        const nowIso = this.now().toISOString();
+        const newCommit = `c9${String(this.nextDecision++).padStart(5, '0')}e8f7a6b5`;
+        this.data.memories.unshift({
+          id: `MEM-PROMO-${item.id}`,
+          layer: item.target_layer,
+          title: `人工审核升格（${item.id}）`,
+          preview: item.content,
+          source: `approved:${item.source}`,
+          tainted: false,
+          updated_at: nowIso,
+        });
+        this.data.memoryCurrentCommit = newCommit;
+        this.data.memoryHistory.unshift({
+          commit: newCommit,
+          timestamp: nowIso,
+          message: `feat(memory): approve staged external memory ${item.id}`,
+          files_changed: 1,
+        });
+        return { ok: true, approved_count: 1, new_commit: newCommit };
+      }
+      case 'memory.staged.reject': {
+        this.coreReady();
+        const hasId = typeof p.id === 'string' && p.id.trim().length > 0;
+        const hasIds = Array.isArray(p.ids);
+        if (hasId === hasIds) this.fail('invalid_params', 'provide either id or ids');
+        const ids = hasId ? [p.id as string] : (p.ids as string[]);
+        if (ids.length === 0 || ids.length > 50) this.fail('invalid_params', 'ids must have 1..50 items');
+        const idSet = new Set(ids);
+        const before = this.data.stagedMemories.length;
+        this.data.stagedMemories = this.data.stagedMemories.filter((x) => !idSet.has(x.id));
+        return { ok: true, rejected_count: before - this.data.stagedMemories.length };
+      }
+      case 'persona.public.get': {
+        this.coreReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_params', 'persona.public.get takes no arguments');
+        return { ...this.data.publicPersona };
+      }
+      case 'persona.public.set': {
+        this.coreReady();
+        if (typeof p.content !== 'string' || p.content.length > 32_768 || p.content.includes('\0')) {
+          this.fail('invalid_params', 'invalid content');
+        }
+        const nowIso = this.now().toISOString();
+        this.data.publicPersona = {
+          ...this.data.publicPersona,
+          content: p.content,
+          exists: true,
+          updated_at: nowIso,
+        };
+        return {
+          ok: true,
+          updated_at: nowIso,
+          sha256: this.data.publicPersona.sha256 ?? null,
+          bytes: new TextEncoder().encode(p.content).length,
+        };
+      }
       case '__unused_reviewer_set_tail' as MethodName: {
         this.guardReady();
         const next = this.reviewerSet(p);

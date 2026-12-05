@@ -157,8 +157,8 @@ public sealed class ConsoleBridgeAdversarialTests
     [Fact]
     public void Whitelist_has_exact_33_contract_methods()
     {
-        Assert.Equal(66, BridgeValidator.MethodNames.Count);
-        Assert.Equal(38, BridgeValidator.GuardMethods.Count);
+        Assert.Equal(74, BridgeValidator.MethodNames.Count);
+        Assert.Equal(41, BridgeValidator.GuardMethods.Count);
         Assert.Contains("reviewer.get", BridgeValidator.MethodNames);
         Assert.Contains("reviewer.set", BridgeValidator.MethodNames);
         Assert.Contains("reviewer.get", BridgeValidator.GuardMethods);

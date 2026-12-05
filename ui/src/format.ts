@@ -145,6 +145,8 @@ export const TOOL_LABELS: Record<string, string> = {
   stat: '查看元数据',
   request_delete_file: '申请删除',
   run_command: '运行命令',
+  'bili.video.publish': 'B 站视频投稿发布',
+  bili_upload_video: 'B 站视频投稿发布',
 };
 
 export function toolLabel(tool: string): string {

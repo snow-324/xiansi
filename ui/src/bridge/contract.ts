@@ -237,6 +237,24 @@ export interface CardActionSummary {
   reviewer_verdict?: string | null;
   /** `run_command` 关键权限卡片：分类器规则版本。 */
   rules_version?: string;
+  /** `bili.video.publish` 视频投稿审批卡片：视频标题（不可信文本）。 */
+  video_title?: string;
+  /** `bili.video.publish` 视频投稿审批卡片：视频简介（不可信文本）。 */
+  video_description?: string;
+  /** `bili.video.publish` 视频投稿审批卡片：视频标签列表。 */
+  video_tags?: string[];
+  /** `bili.video.publish` 视频投稿审批卡片：AI 合成声明勾选截图（data:image/ 或安全 URL）。 */
+  ai_disclosure_screenshot?: string | null;
+  /** `bili.video.publish` 视频投稿审批卡片：是否已勾选 AI 合成声明。 */
+  ai_disclosure_checked?: boolean;
+  /** `bili.video.publish` 视频投稿审批卡片：质检抽帧预览图列表。 */
+  quality_frames?: string[];
+  /** `bili.video.publish` 视频投稿审批卡片：自动化质检摘要。 */
+  quality_summary?: string | null;
+  /** `bili.video.publish` 视频投稿审批卡片：B 站创作中心草稿箱链接。 */
+  draft_url?: string | null;
+  /** `bili.video.publish` 视频投稿审批卡片：草稿 ID。 */
+  draft_id?: string | null;
 }
 
 export interface CardActionTarget {
@@ -889,6 +907,122 @@ export interface MethodMap {
     params: { custom_processes: string[] };
     result: { ok: boolean; custom_processes: string[]; updated_at: IsoTime };
   };
+  /** [Guard] `bili.status`：查询 B 站小号登录状态、风控冷却状态与今日互动计数。 */
+  'bili.status': { params: Record<string, never>; result: BiliStatus };
+  /** [Guard] `bili.login.start`：启动隔离平台浏览器，由主人亲手完成 B 站小号扫码登录。 */
+  'bili.login.start': { params: Record<string, never>; result: BiliLoginStartResult };
+  /** [Guard] `bili.video.publish`：主人审批 B 站视频投稿草稿（批准发布或拒绝）。 */
+  'bili.video.publish': {
+    params: { card_id?: string; draft_id?: string; action?: 'approve' | 'reject' | 'publish'; reason?: string };
+    result: BiliVideoPublishResult;
+  };
+  /** [Core] `memory.staged.list`：列出待审核外部受污染记忆升格队列。 */
+  'memory.staged.list': {
+    params: { limit?: number; status?: 'pending' | 'approved' | 'rejected' | 'all' };
+    result: MemoryStagedListResult;
+  };
+  /** [Core] `memory.staged.approve`：反社工单条人工审核批准升格（禁止批量批准）。 */
+  'memory.staged.approve': {
+    params: { id: string; reason?: string } | { ids: [string]; reason?: string };
+    result: { ok: boolean; approved_count: number; new_commit: string | null };
+  };
+  /** [Core] `memory.staged.reject`：丢弃待审核外部受污染记忆条目。 */
+  'memory.staged.reject': {
+    params: { id: string; reason?: string } | { ids: string[]; reason?: string };
+    result: { ok: boolean; rejected_count: number };
+  };
+  /** [Core] `persona.public.get`：读取公开人设文件 PUBLIC_PERSONA.md。 */
+  'persona.public.get': { params: Record<string, never>; result: PublicPersonaResult };
+  /** [Core] `persona.public.set`：保存公开人设文件 PUBLIC_PERSONA.md。 */
+  'persona.public.set': {
+    params: { content: string; reason?: string };
+    result: PublicPersonaSetResult;
+  };
+}
+
+export interface BiliStatus {
+  enabled: boolean;
+  logged_in: boolean;
+  account_name: string | null;
+  uid: string | null;
+  login_state: 'logged_in' | 'logged_out' | 'logging_in' | 'expired' | (string & {});
+  cooldown_active: boolean;
+  cooldown_until: IsoTime | null;
+  cooldown_reason: string | null;
+  circuit_open?: boolean;
+  circuit_reason?: string | null;
+  emergency_stopped?: boolean;
+  actions_today?: number;
+  videos_uploaded_today?: number;
+  last_error?: string | null;
+  updated_at?: IsoTime | null;
+}
+
+export interface BiliLoginStartResult {
+  ok: boolean;
+  started: boolean;
+  login_state: 'logging_in' | 'logged_in' | 'failed' | (string & {});
+  message?: string | null;
+  login_url?: string | null;
+  started_at?: IsoTime | null;
+}
+
+export interface BiliVideoPublishResult {
+  ok: boolean;
+  status: 'published' | 'rejected' | 'queued' | (string & {});
+  bvid?: string | null;
+  draft_id?: string | null;
+  card_id?: string | null;
+  published_at?: IsoTime | null;
+  message?: string | null;
+}
+
+export interface StagedMemoryOrigin {
+  platform: string;
+  sender_id: string;
+  sender_name?: string | null;
+  timestamp: IsoTime;
+  raw_text: string;
+}
+
+export interface StagedMemoryItem {
+  id: string;
+  target_layer: MemoryLayer;
+  /** 提炼文本（强制纯文本转义渲染，严禁渲染 Markdown/HTML）。 */
+  content: string;
+  /** 兼容 ADR-047 §2.3 的证据摘录字段。 */
+  evidence?: string;
+  /** 来源标识（如 bilibili:comment）。 */
+  source: string;
+  /** 原始受污对话逐字原文（含平台、发送者 ID、时间戳）。 */
+  raw_conversation?: StagedMemoryOrigin;
+  platform?: string;
+  sender_id?: string;
+  source_timestamp?: IsoTime;
+  /** 后端标记的风险词列表（前端叠加本地词库标红预警）。 */
+  risk_keywords?: string[];
+  tainted: boolean;
+  created_at: IsoTime;
+}
+
+export interface MemoryStagedListResult {
+  total?: number;
+  items: StagedMemoryItem[];
+}
+
+export interface PublicPersonaResult {
+  content: string;
+  path?: string;
+  exists?: boolean;
+  updated_at: IsoTime | null;
+  sha256?: string | null;
+}
+
+export interface PublicPersonaSetResult {
+  ok: boolean;
+  updated_at: IsoTime;
+  sha256?: string | null;
+  bytes?: number;
 }
 
 export interface AuditItem {
@@ -1169,12 +1303,20 @@ export const METHOD_NAMES = [
   'memory.list',
   'memory.history',
   'memory.rollback',
+  'memory.staged.list',
+  'memory.staged.approve',
+  'memory.staged.reject',
   'games.list',
   'games.set',
+  'bili.status',
+  'bili.login.start',
+  'bili.video.publish',
+  'persona.public.get',
+  'persona.public.set',
 ] as const satisfies readonly MethodName[];
 
-/** 方法总数（新增 `models.fetch`，65 → 66）。 */
-export const METHOD_COUNT = 66;
+/** 方法总数（M9 Phase 1 新增 8 个 B 站与记忆升格/公开人设方法，66 → 74）。 */
+export const METHOD_COUNT = 74;
 
 /** 编译期检查：`MethodMap` 里的每个方法都列进了 `METHOD_NAMES`（漏列一个，这一行就过不了类型检查）。 */
 export const METHOD_TABLE_COMPLETE: Exclude<MethodName, (typeof METHOD_NAMES)[number]> extends never ? true : false = true;

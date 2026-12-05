@@ -15,8 +15,8 @@ public sealed class M64ConsoleBridgeTests
     [Fact]
     public void Whitelist_contains_all_13_new_m64_methods_with_exact_counts()
     {
-        Assert.Equal(66, BridgeValidator.MethodNames.Count);
-        Assert.Equal(38, BridgeValidator.GuardMethods.Count);
+        Assert.Equal(74, BridgeValidator.MethodNames.Count);
+        Assert.Equal(41, BridgeValidator.GuardMethods.Count);
 
         foreach (var g in new[] { "net_proxy.status", "net_proxy.rules.get", "net_proxy.rules.set" })
         {
