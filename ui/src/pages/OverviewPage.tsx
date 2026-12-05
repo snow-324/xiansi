@@ -33,7 +33,12 @@ import type { PendingCommandState } from '../components/CommandBox';
 import { LifeOrb } from '../components/LifeOrb';
 import { KeyValues } from '../components/Section';
 import { PermissionModePanel } from '../components/PermissionModePanel';
-import { buildActivityTimeline, cleanReplyText } from '../conversation';
+import {
+  buildActivityTimeline,
+  cleanReplyText,
+  describeCycleProgress,
+  findMatchingTurnForPending,
+} from '../conversation';
 import {
   ACTIVITY_HINTS,
   ACTIVITY_LABELS,
@@ -1137,14 +1142,19 @@ function ChronicleSection({
   const [err, setErr] = useState<string | null>(null);
   const [expandedCycles, setExpandedCycles] = useState<Record<string, boolean>>({});
   const bottomRef = useRef<HTMLDivElement | null>(null);
-  const prevTurnCountRef = useRef<number | null>(null);
+  const hasInitialScrolledRef = useRef(false);
+  const lastFeedSignatureRef = useRef<string | null>(null);
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const res = await bridge.call('journal.list', { limit: 20 });
+      if (seq !== loadSeqRef.current) return;
       setCycles(res.cycles);
       setErr(null);
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       setErr(describeError(e));
     }
   }, [bridge]);
@@ -1159,9 +1169,14 @@ function ChronicleSection({
 
   const turns = useMemo(() => buildActivityTimeline(cycles ?? []), [cycles]);
 
+  const matchedPendingTurn = useMemo(
+    () => findMatchingTurnForPending(turns, pendingCommand),
+    [turns, pendingCommand],
+  );
+
   const pendingMatched =
-    pendingCommand?.commandId != null &&
-    turns.some((t) => t.cycleId === pendingCommand.commandId && (t.replyText !== null || t.status !== 'running'));
+    matchedPendingTurn !== null &&
+    (matchedPendingTurn.replyText !== null || matchedPendingTurn.status !== 'running');
 
   useEffect(() => {
     if (pendingMatched && pendingCommand?.commandId) {
@@ -1170,15 +1185,63 @@ function ChronicleSection({
   }, [pendingMatched, pendingCommand?.commandId, onPendingResolved]);
 
   const showPendingEntry = pendingCommand != null && !pendingMatched;
+  const hasRunningCycle = (cycles ?? []).some((c) => c.status === 'running');
+  const shouldPollJournal = showPendingEntry || hasRunningCycle;
 
   useEffect(() => {
-    if (!cycles) return;
-    const prev = prevTurnCountRef.current;
-    prevTurnCountRef.current = turns.length;
-    if ((prev !== null && turns.length > prev) || showPendingEntry) {
+    if (!shouldPollJournal) return;
+    const timer = window.setInterval(() => {
+      void load();
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [shouldPollJournal, load]);
+
+  const activeRunningTurn = useMemo(() => {
+    if (matchedPendingTurn?.status === 'running') return matchedPendingTurn;
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      if (turns[i]!.status === 'running') return turns[i]!;
+    }
+    return null;
+  }, [matchedPendingTurn, turns]);
+
+  const pendingProgressText =
+    pendingCommand?.phase === 'sending'
+      ? '正在发送你的指令…'
+      : (activeRunningTurn ? describeCycleProgress(activeRunningTurn.steps, toolLabel) : null) ??
+        '已收到指令，闲思正在思考并整理回复…';
+
+  const visibleTurns = useMemo(() => {
+    if (showPendingEntry && matchedPendingTurn?.status === 'running') {
+      return turns.filter((t) => t.cycleId !== matchedPendingTurn.cycleId);
+    }
+    return turns;
+  }, [turns, showPendingEntry, matchedPendingTurn]);
+
+  const latestTurn = visibleTurns.length > 0 ? visibleTurns[visibleTurns.length - 1]! : null;
+  const feedSignature = cycles
+    ? [
+        visibleTurns.length,
+        latestTurn?.cycleId ?? '',
+        latestTurn?.status ?? '',
+        latestTurn?.steps.length ?? 0,
+        latestTurn?.replyText ?? '',
+        showPendingEntry ? `${pendingCommand?.commandId ?? ''}:${pendingCommand?.phase ?? ''}:${pendingProgressText}` : '',
+      ].join('|')
+    : null;
+
+  useEffect(() => {
+    if (!cycles || feedSignature === null) return;
+    if (!hasInitialScrolledRef.current) {
+      hasInitialScrolledRef.current = true;
+      lastFeedSignatureRef.current = feedSignature;
+      bottomRef.current?.scrollIntoView?.({ behavior: 'auto', block: 'end' });
+      return;
+    }
+    if (feedSignature !== lastFeedSignatureRef.current) {
+      lastFeedSignatureRef.current = feedSignature;
       bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
     }
-  }, [cycles, turns.length, showPendingEntry]);
+  }, [cycles, feedSignature]);
 
   const toggleThinking = (cycleId: string) => {
     setExpandedCycles((prev) => ({ ...prev, [cycleId]: !prev[cycleId] }));
@@ -1202,7 +1265,7 @@ function ChronicleSection({
 
       {cycles && (
         <div className={s.timelineFeed} data-testid="conversation-feed" aria-live="polite">
-          {turns.length === 0 && !showPendingEntry && (
+          {visibleTurns.length === 0 && !showPendingEntry && (
             <div className={s.emptyChronicle} data-testid="conversation-empty">
               {coreUp
                 ? '暂无近期动态，闲思正在安静待命；你可以在下方留一句指令随时唤醒它。'
@@ -1210,9 +1273,11 @@ function ChronicleSection({
             </div>
           )}
 
-          {turns.map((turn) => {
+          {visibleTurns.map((turn) => {
             const stamp = (turn.replyAt ? formatTime(turn.replyAt) : formatTime(turn.startedAt)).slice(11);
             const isOpen = Boolean(expandedCycles[turn.cycleId]);
+            const runningProgress =
+              turn.status === 'running' ? describeCycleProgress(turn.steps, toolLabel) ?? '闲思正在处理中…' : null;
             return (
               <article key={turn.cycleId} className={s.timelineEntry} data-testid={`conversation-turn-${turn.cycleId}`}>
                 <time className={s.entryTime}>{stamp}</time>
@@ -1238,7 +1303,9 @@ function ChronicleSection({
                     ) : turn.status === 'running' ? (
                       <span className={s.thinkingRow}>
                         <Spinner size="extra-tiny" />
-                        <span>闲思正在处理中…</span>
+                        <span>
+                          <UntrustedText text={runningProgress ?? '闲思正在处理中…'} />
+                        </span>
                       </span>
                     ) : turn.status === 'yielded' ? (
                       <Text className={s.hint}>你在打游戏时已自动让路并暂存进度。</Text>
@@ -1330,12 +1397,10 @@ function ChronicleSection({
                     <UntrustedParagraphs text={pendingCommand.text} />
                   </div>
                 </div>
-                <div className={s.thinkingRow}>
+                <div className={s.thinkingRow} data-testid="conversation-pending-status">
                   <Spinner size="tiny" />
                   <span>
-                    {pendingCommand.phase === 'sending'
-                      ? '正在发送你的指令…'
-                      : '已收到指令，闲思正在思考并整理回复…'}
+                    <UntrustedText text={pendingProgressText} />
                   </span>
                 </div>
               </div>

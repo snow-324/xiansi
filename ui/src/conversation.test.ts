@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { Cycle } from './bridge/contract';
-import { buildActivityTimeline, buildConversationTurns, cleanReplyText, extractCycleReply } from './conversation';
+import {
+  buildActivityTimeline,
+  buildConversationTurns,
+  cleanReplyText,
+  describeCycleProgress,
+  extractCycleReply,
+  findMatchingTurnForPending,
+} from './conversation';
+import { toolLabel } from './format';
 
 function makeCycle(partial: Partial<Cycle>): Cycle {
   return {
@@ -111,5 +119,82 @@ describe('conversation 纯函数逻辑', () => {
     expect(timeline.map((t) => t.cycleId)).toEqual(['C-1', 'C-2']);
     expect(timeline[1]?.steps).toHaveLength(2);
     expect(timeline[1]?.replyText).toBe('两张卡片待确认');
+  });
+
+  it('cleanReplyText 与 extractCycleReply 严禁把 episode_saved / tainted= / SLEEP / llm_tool_loop 当回复正文', () => {
+    expect(cleanReplyText('episode_saved tainted=False no_dream')).toBe('');
+    expect(cleanReplyText('tainted=True fallback=False limit=-')).toBe('');
+    expect(cleanReplyText('mode=llm\nllm_tool_loop\nSLEEP')).toBe('');
+
+    const legacyCycle = makeCycle({
+      cycle_id: 'C-LEGACY-1',
+      steps: [
+        { at: '2026-12-03T10:00:00Z', phase: 'wake', summary: 'source=UserCommand mode=FullAutonomous' },
+        { at: '2026-12-03T10:00:01Z', phase: 'decide', summary: 'mode=llm' },
+        { at: '2026-12-03T10:00:02Z', phase: 'act', summary: 'llm_tool_loop' },
+        { at: '2026-12-03T10:00:03Z', phase: 'reflect', summary: 'tainted=False fallback=False limit=-' },
+        { at: '2026-12-03T10:00:04Z', phase: 'commit', summary: 'episode_saved tainted=False no_dream' },
+        { at: '2026-12-03T10:00:05Z', phase: 'sleep', summary: 'SLEEP' },
+      ],
+    });
+    expect(extractCycleReply(legacyCycle)).toBeNull();
+  });
+
+  it('findMatchingTurnForPending 支持按 cycleId、步骤 command_id 标记与同文本时间窗匹配', () => {
+    const turns = buildActivityTimeline([
+      makeCycle({
+        cycle_id: 'CYC-900',
+        wake_source: 'user_command',
+        wake_detail: '帮我查一下目录',
+        started_at: '2026-12-03T10:05:01Z',
+        steps: [
+          { at: '2026-12-03T10:05:01Z', phase: 'snapshot', summary: 'game=False; pending_alarms=1; command_id=CMD-10' },
+        ],
+      }),
+      makeCycle({
+        cycle_id: 'CYC-899',
+        wake_source: 'user_command',
+        wake_detail: '先发的问题',
+        started_at: '2026-12-03T10:00:01Z',
+        steps: [
+          { at: '2026-12-03T10:00:01Z', phase: 'snapshot', summary: 'game=False; pending_alarms=0; command_id=CMD-1' },
+        ],
+      }),
+    ]);
+
+    // command_id=CMD-1 不应误命中 command_id=CMD-10
+    expect(
+      findMatchingTurnForPending(turns, { commandId: 'CMD-1', text: '先发的问题', sentAt: '2026-12-03T10:00:00Z' })?.cycleId,
+    ).toBe('CYC-899');
+    expect(
+      findMatchingTurnForPending(turns, { commandId: 'CMD-10', text: '帮我查一下目录', sentAt: '2026-12-03T10:05:00Z' })?.cycleId,
+    ).toBe('CYC-900');
+    // 无 commandId 时按同文本 + 时间窗匹配
+    expect(
+      findMatchingTurnForPending(turns, { commandId: null, text: '帮我查一下目录', sentAt: '2026-12-03T10:05:00Z' })?.cycleId,
+    ).toBe('CYC-900');
+  });
+
+  it('describeCycleProgress 提炼当前阶段或工具调用的实时反馈文案', () => {
+    expect(describeCycleProgress([], toolLabel)).toBeNull();
+    expect(
+      describeCycleProgress([{ at: '2026-12-03T10:00:00Z', phase: 'snapshot', summary: 'game=False' }], toolLabel),
+    ).toBe('正在检查 Guard 状态…');
+    expect(
+      describeCycleProgress(
+        [
+          {
+            at: '2026-12-03T10:00:01Z',
+            phase: 'act',
+            summary: '列出目录',
+            tool_call: { tool: 'list_dir', args_summary: 'D:\\Downloads', ok: true, result_code: 'ok' },
+          },
+        ],
+        toolLabel,
+      ),
+    ).toBe('正在执行：列出目录…');
+    expect(
+      describeCycleProgress([{ at: '2026-12-03T10:00:02Z', phase: 'set_alarm', summary: 'alarm #1' }], toolLabel),
+    ).toBe('正在定闹钟…');
   });
 });
