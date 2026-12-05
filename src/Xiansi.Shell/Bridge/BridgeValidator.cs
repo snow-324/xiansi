@@ -110,8 +110,16 @@ public static partial class BridgeValidator
         "memory.list",
         "memory.history",
         "memory.rollback",
+        "memory.staged.list",
+        "memory.staged.approve",
+        "memory.staged.reject",
         "games.list",
         "games.set",
+        "bili.status",
+        "bili.login.start",
+        "bili.video.publish",
+        "persona.public.get",
+        "persona.public.set",
     };
 
     public static readonly IReadOnlySet<string> GuardMethods = new HashSet<string>(StringComparer.Ordinal)
@@ -154,6 +162,9 @@ public static partial class BridgeValidator
         "rules.list",
         "rules.set_enabled",
         "rules.delete",
+        "bili.status",
+        "bili.login.start",
+        "bili.video.publish",
     };
 
     private static readonly HashSet<string> MemoryLayers = new(StringComparer.Ordinal)
@@ -478,7 +489,16 @@ public static partial class BridgeValidator
         or "vd.status"
         or "vd.resume"
         or "rules.list"
-        or "games.list" => RequireEmptyObject(p),
+        or "games.list"
+        or "bili.status"
+        or "bili.login.start"
+        or "persona.public.get" => RequireEmptyObject(p),
+
+        "bili.video.publish" => ValidateBiliVideoPublish(p),
+        "memory.staged.list" => ValidateMemoryStagedList(p),
+        "memory.staged.approve" => ValidateMemoryStagedApprove(p),
+        "memory.staged.reject" => ValidateMemoryStagedReject(p),
+        "persona.public.set" => ValidatePersonaPublicSet(p),
 
         "audit.list" => ValidateAuditList(p),
         "rules.set_enabled" => ValidateRulesSetEnabled(p),
@@ -2261,6 +2281,267 @@ public static partial class BridgeValidator
         }
 
         return !ForbiddenSystemProcesses.Contains(raw);
+    }
+
+    private static string? ValidateBiliVideoPublish(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "card_id", "draft_id", "action", "reason") is { } extra)
+        {
+            return extra;
+        }
+
+        var hasCardId = p.TryGetProperty("card_id", out _);
+        var hasDraftId = p.TryGetProperty("draft_id", out _);
+        if (!hasCardId && !hasDraftId)
+        {
+            return "card_id 或 draft_id 至少需要提供一项";
+        }
+
+        if (hasCardId && (!TryGetNonEmptyString(p, "card_id", 1, 128, out var cardId) || cardId.Any(char.IsControl)))
+        {
+            return "card_id 必须是 1–128 字的无控制字符字符串";
+        }
+
+        if (hasDraftId && (!TryGetNonEmptyString(p, "draft_id", 1, 128, out var draftId) || draftId.Any(char.IsControl)))
+        {
+            return "draft_id 必须是 1–128 字的无控制字符字符串";
+        }
+
+        if (p.TryGetProperty("action", out var actElem))
+        {
+            if (actElem.ValueKind != JsonValueKind.String
+                || actElem.GetString() is not ("approve" or "reject" or "publish"))
+            {
+                return "action 必须是 approve、reject 或 publish";
+            }
+        }
+
+        if (p.TryGetProperty("reason", out var rElem))
+        {
+            if (rElem.ValueKind != JsonValueKind.String)
+            {
+                return "reason 必须是字符串";
+            }
+
+            var reason = rElem.GetString()!;
+            if (reason.Length > 200 || reason.Any(char.IsControl))
+            {
+                return "reason 不得含控制字符且不超过 200 字";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateMemoryStagedList(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "limit", "status") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("limit", out var limElem))
+        {
+            if (!TryGetExactInt64(limElem, out var l) || l < 1 || l > 100)
+            {
+                return "limit 必须是 1–100 的整数";
+            }
+        }
+
+        if (p.TryGetProperty("status", out var stElem))
+        {
+            if (stElem.ValueKind != JsonValueKind.String
+                || stElem.GetString() is not ("pending" or "approved" or "rejected" or "all"))
+            {
+                return "status 必须是 pending、approved、rejected 或 all";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateMemoryStagedApprove(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "id", "ids", "reason") is { } extra)
+        {
+            return extra;
+        }
+
+        var hasId = p.TryGetProperty("id", out _);
+        var hasIds = p.TryGetProperty("ids", out var idsElem);
+        if (hasId == hasIds)
+        {
+            return "必须且只能提供 id 或 ids 中的一项";
+        }
+
+        if (hasId)
+        {
+            if (!TryGetNonEmptyString(p, "id", 1, 128, out var id) || id.Any(char.IsControl))
+            {
+                return "id 必须是 1–128 字的无控制字符字符串";
+            }
+        }
+        else
+        {
+            if (idsElem.ValueKind != JsonValueKind.Array)
+            {
+                return "ids 必须是字符串数组";
+            }
+
+            var count = 0;
+            foreach (var item in idsElem.EnumerateArray())
+            {
+                count++;
+                if (count > 1)
+                {
+                    return "反社工护栏：memory.staged.approve 禁止批量批准，每次仅允许批准 1 条";
+                }
+
+                if (item.ValueKind != JsonValueKind.String)
+                {
+                    return "ids 元素必须是字符串";
+                }
+
+                var s = item.GetString()!;
+                if (string.IsNullOrWhiteSpace(s) || s.Length > 128 || s.Any(char.IsControl))
+                {
+                    return "ids 元素必须是 1–128 字的无控制字符字符串";
+                }
+            }
+
+            if (count == 0)
+            {
+                return "ids 不能为空";
+            }
+        }
+
+        if (p.TryGetProperty("reason", out var rElem))
+        {
+            if (rElem.ValueKind != JsonValueKind.String)
+            {
+                return "reason 必须是字符串";
+            }
+
+            var reason = rElem.GetString()!;
+            if (reason.Length > 200 || reason.Any(char.IsControl))
+            {
+                return "reason 不得含控制字符且不超过 200 字";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateMemoryStagedReject(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "id", "ids", "reason") is { } extra)
+        {
+            return extra;
+        }
+
+        var hasId = p.TryGetProperty("id", out _);
+        var hasIds = p.TryGetProperty("ids", out var idsElem);
+        if (hasId == hasIds)
+        {
+            return "必须且只能提供 id 或 ids 中的一项";
+        }
+
+        if (hasId)
+        {
+            if (!TryGetNonEmptyString(p, "id", 1, 128, out var id) || id.Any(char.IsControl))
+            {
+                return "id 必须是 1–128 字的无控制字符字符串";
+            }
+        }
+        else
+        {
+            if (idsElem.ValueKind != JsonValueKind.Array)
+            {
+                return "ids 必须是字符串数组";
+            }
+
+            var count = 0;
+            foreach (var item in idsElem.EnumerateArray())
+            {
+                count++;
+                if (count > 50)
+                {
+                    return "ids 最多 50 项";
+                }
+
+                if (item.ValueKind != JsonValueKind.String)
+                {
+                    return "ids 元素必须是字符串";
+                }
+
+                var s = item.GetString()!;
+                if (string.IsNullOrWhiteSpace(s) || s.Length > 128 || s.Any(char.IsControl))
+                {
+                    return "ids 元素必须是 1–128 字的无控制字符字符串";
+                }
+            }
+
+            if (count == 0)
+            {
+                return "ids 不能为空";
+            }
+        }
+
+        if (p.TryGetProperty("reason", out var rElem))
+        {
+            if (rElem.ValueKind != JsonValueKind.String)
+            {
+                return "reason 必须是字符串";
+            }
+
+            var reason = rElem.GetString()!;
+            if (reason.Length > 200 || reason.Any(char.IsControl))
+            {
+                return "reason 不得含控制字符且不超过 200 字";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidatePersonaPublicSet(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "content", "reason") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!p.TryGetProperty("content", out var contentElem) || contentElem.ValueKind != JsonValueKind.String)
+        {
+            return "content 必须是字符串";
+        }
+
+        var content = contentElem.GetString()!;
+        if (content.Length > 32_768)
+        {
+            return "content 不得超过 32768 字";
+        }
+
+        if (content.Contains('\0'))
+        {
+            return "content 不得包含 NUL 控制字符";
+        }
+
+        if (p.TryGetProperty("reason", out var rElem))
+        {
+            if (rElem.ValueKind != JsonValueKind.String)
+            {
+                return "reason 必须是字符串";
+            }
+
+            var reason = rElem.GetString()!;
+            if (reason.Length > 200 || reason.Any(char.IsControl))
+            {
+                return "reason 不得含控制字符且不超过 200 字";
+            }
+        }
+
+        return null;
     }
 
     // EnvVarRegex attribute relocated below

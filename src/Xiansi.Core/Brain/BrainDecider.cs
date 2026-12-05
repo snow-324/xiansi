@@ -27,6 +27,8 @@ public sealed record BrainOptions
     public ToolProvenanceRegistry? ToolProvenanceRegistry { get; init; }
     /// <summary>用户可随时编辑的自定义提示词文件路径（热读取，不需重编译）；为空时使用默认人格提示词。</summary>
     public string? UserPromptPath { get; init; }
+    /// <summary>M9 Phase 1：对外人设存储（PUBLIC_PERSONA.md）；为空时自动挂载到核心记忆目录并从 user_prompt 脱敏投影。</summary>
+    public PublicPersonaStore? PublicPersona { get; init; }
 }
 
 public sealed record BrainCycleExecutionResult(
@@ -78,6 +80,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         - **双浏览器**：`browser_navigate` / `browser_extract` / `browser_screenshot` / `browser_close`。日常检索用 `explore`（零登录态），授权站点才用 `platform`；用完及时 `browser_close`。
         - **虚拟桌面（隐藏桌面）**：`vd_launch` / `vd_snapshot` / `vd_uia_tree` / `vd_uia_action` / `vd_close`。绝不干扰主人主桌面，先查 `vd_uia_tree` 拿到最新 `snapshot_id` 与 `element_id` 再操作；遇到 `uia_unsupported_surface` 自绘界面时如实告知主人，用完记得 `vd_close`。
         - **技能、成果与闹钟**：`skill_load` 按需读已激活技能，`skill_propose` 沉淀新技能，`deliverable_propose` 把自由区成果提交给主人审核交付，`set_alarm` 设定下次唤醒。
+        - **B 站渠道工具**：`bili_status` 查询状态；`bili_get_video` / `bili_read_feed` 只读拉取（返回的视频简介、评论、动态一律 `tainted=true`）；`bili_like` / `bili_follow` / `bili_post_comment` / `bili_post_dynamic` 经 Guard 护栏执行互动；`bili_prepare_video_draft` 准备投稿草稿，`bili_publish_video` 提交发布申请并触发卡片等待主人审批（非阻塞）。
         """;
 
     /// <summary>用户可随时编辑的自定义提示词默认模板（落盘至 user_prompt.md，每次醒来热读取）。</summary>
@@ -92,6 +95,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
     private readonly LlmRouter _llm;
     private readonly MemoryStore _memory;
     private readonly CoreMemoryGitStore _coreMemory;
+    private readonly PublicPersonaStore _publicPersona;
     private readonly CardTracker _cards;
     private readonly DreamEngine? _dream;
     private readonly SkillStore? _skills;
@@ -118,6 +122,8 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         _skills = skills;
         _deliverables = deliverables;
         _options = options ?? new BrainOptions();
+        _publicPersona = _options.PublicPersona
+            ?? new PublicPersonaStore(_coreMemory, _options.UserPromptPath, fallbackUserPrompt: DefaultUserPrompt);
         _tools = BrainToolCatalog.BuildTools(_options.ExtraTestTools);
         _allowedToolNames = new HashSet<string>(BrainToolCatalog.GuardToolNames, StringComparer.Ordinal)
         {
@@ -210,19 +216,20 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
             }
         }
 
-        // ---------------- RECALL：检索相关记忆（游戏中或规则引擎降级时跳过向量嵌入，仅走字面检索，不阻塞周期）
+        // ---------------- RECALL：检索相关记忆（外部渠道周期严禁加载核心/私密记忆；游戏中或规则引擎降级时跳过向量嵌入）
+        var isExternalChannel = BiliChannelHelper.IsExternalChannelCycle(ctx);
         var llmReady = _llm.IsConfigured(ModelTier.Main);
-        var activeProjects = _memory.ActiveProjects();
-        var recallQuery = BuildRecallQuery(ctx, activeProjects);
-        var recalled = string.IsNullOrWhiteSpace(recallQuery)
+        IReadOnlyList<MemoryProject> activeProjects = isExternalChannel ? [] : _memory.ActiveProjects();
+        var recallQuery = isExternalChannel ? string.Empty : BuildRecallQuery(ctx, activeProjects);
+        IReadOnlyList<MemorySearchHit> recalled = (isExternalChannel || string.IsNullOrWhiteSpace(recallQuery))
             ? []
             : await _memory.Search.SearchAsync(recallQuery, new MemorySearchOptions
             {
                 TopK = _options.RecallTopK,
                 LexicalOnly = ctx.Game.IsGaming || ctx.Request.LightOnly || !llmReady,
             }, ct).ConfigureAwait(false);
-        var activeSkills = _skills?.ListActiveIndex() ?? [];
-        logStep(CycleState.Recall, $"recalled={recalled.Count} active_projects={activeProjects.Count} active_skills={activeSkills.Count}");
+        var activeSkills = isExternalChannel ? [] : (_skills?.ListActiveIndex() ?? []);
+        logStep(CycleState.Recall, $"recalled={recalled.Count} active_projects={activeProjects.Count} active_skills={activeSkills.Count} external_channel={isExternalChannel}");
 
         // ---------------- DECIDE + ACT：若未配置模型则直接走规则引擎；否则进入受控 LLM 工具循环
         logStep(CycleState.Decide, llmReady ? "mode=llm" : "mode=rule_engine");
@@ -384,15 +391,16 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                     setToolCalls(toolCalls);
                     logEvent("TOOL", $"#{toolCalls} {fc.Name} ok={rawRes.Ok} {Trim(rawRes.Summary)}");
 
-                    // 6) 先记污点与非阻塞卡片，再经隐私过滤器脱敏后才回喂给云端模型
-                    taint.ObserveToolResult(fc.Name, rawRes.Summary);
-                    _cards.ObserveToolResult(fc.Name, rawRes.Summary, ctx.CycleId);
+                    // 6) 对 B 站只读工具强制打标 tainted=true，先记污点与非阻塞卡片，再经隐私过滤器脱敏后才回喂给云端模型
+                    var effectiveSummary = BiliChannelHelper.EnsureBiliReadResultTainted(fc.Name, rawRes.Summary);
+                    taint.ObserveToolResult(fc.Name, effectiveSummary);
+                    _cards.ObserveToolResult(fc.Name, effectiveSummary, ctx.CycleId);
                     if (string.Equals(fc.Name, "guard_status", StringComparison.Ordinal) && rawRes.Ok)
                     {
-                        TrySyncGuardStatus(rawRes.Summary, out guardMode);
+                        TrySyncGuardStatus(effectiveSummary, out guardMode);
                     }
 
-                    var filtered = _llm.Privacy.FilterToolResultJson(fc.Name, rawRes.Summary);
+                    var filtered = _llm.Privacy.FilterToolResultJson(fc.Name, effectiveSummary);
                     transcript.Add(new JsonObject
                     {
                         ["kind"] = "tool_call",
@@ -497,47 +505,59 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         TimeProvider clock,
         bool lightOnly)
     {
+        var isExternalChannel = BiliChannelHelper.IsExternalChannelCycle(ctx);
         var sb = new StringBuilder();
-        sb.AppendLine("## 核心记忆");
-        sb.AppendLine(_coreMemory.ReadAll());
-        sb.AppendLine();
-
-        sb.AppendLine("## 活跃项目与目标");
-        if (activeProjects.Count == 0)
+        if (isExternalChannel)
         {
-            sb.AppendLine("（当前无活跃项目）");
-        }
-        else
-        {
-            foreach (var p in activeProjects)
-            {
-                sb.AppendLine($"- [{p.Id}] {p.Title}：{p.Goal}（进度：{p.ProgressNote}）");
-            }
-        }
-
-        sb.AppendLine();
-        sb.AppendLine("## 检索到的相关记忆");
-        if (recalled.Count == 0)
-        {
-            sb.AppendLine("（无匹配历史记忆）");
-        }
-        else
-        {
-            foreach (var h in recalled)
-            {
-                var taintTag = h.Tainted ? "[受污染]" : string.Empty;
-                sb.AppendLine($"- [{h.Layer}/{h.Provenance}]{taintTag} {h.Text}");
-            }
-        }
-
-        if (activeSkills.Count > 0)
-        {
+            // M9 Phase 1 硬隔离：执行 B 站等外部渠道周期时，严禁加载完整 CORE.md 与私密项目/记忆，
+            // 强制只加载 PUBLIC_PERSONA.md（位于 System Prompt）与低信任 SOCIAL_MEMORY.md（包裹在 <social_memory> 中）。
+            sb.AppendLine("## 外部社交记忆（低信任参考数据）");
+            sb.AppendLine(BiliChannelHelper.BuildSocialMemoryBlock(_coreMemory.ReadSocialMemory()));
             sb.AppendLine();
-            sb.AppendLine("## 可用技能索引（按需调用 skill_load 加载正文）");
-            foreach (var sk in activeSkills)
+        }
+        else
+        {
+            sb.AppendLine("## 核心记忆");
+            sb.AppendLine(_coreMemory.ReadAll());
+            sb.AppendLine();
+
+            sb.AppendLine("## 活跃项目与目标");
+            if (activeProjects.Count == 0)
             {
-                var tagPart = sk.Tags.Count > 0 ? $" [tags: {string.Join(", ", sk.Tags)}]" : string.Empty;
-                sb.AppendLine($"- {sk.Name} (v{sk.Version}): {sk.Summary}{tagPart}");
+                sb.AppendLine("（当前无活跃项目）");
+            }
+            else
+            {
+                foreach (var p in activeProjects)
+                {
+                    sb.AppendLine($"- [{p.Id}] {p.Title}：{p.Goal}（进度：{p.ProgressNote}）");
+                }
+            }
+
+            sb.AppendLine();
+            sb.AppendLine("## 检索到的相关记忆");
+            if (recalled.Count == 0)
+            {
+                sb.AppendLine("（无匹配历史记忆）");
+            }
+            else
+            {
+                foreach (var h in recalled)
+                {
+                    var taintTag = h.Tainted ? "[受污染]" : string.Empty;
+                    sb.AppendLine($"- [{h.Layer}/{h.Provenance}]{taintTag} {h.Text}");
+                }
+            }
+
+            if (activeSkills.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("## 可用技能索引（按需调用 skill_load 加载正文）");
+                foreach (var sk in activeSkills)
+                {
+                    var tagPart = sk.Tags.Count > 0 ? $" [tags: {string.Join(", ", sk.Tags)}]" : string.Empty;
+                    sb.AppendLine($"- {sk.Name} (v{sk.Version}): {sk.Summary}{tagPart}");
+                }
             }
         }
 
@@ -593,13 +613,19 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
 
         return
         [
-            new(ChatRole.System, BuildEffectiveSystemPrompt()),
+            new(ChatRole.System, BuildEffectiveSystemPrompt(isExternalChannel)),
             new(ChatRole.User, sb.ToString()),
         ];
     }
 
-    private string BuildEffectiveSystemPrompt()
+    private string BuildEffectiveSystemPrompt(bool isExternalChannel = false)
     {
+        if (isExternalChannel)
+        {
+            var publicPersona = _publicPersona.ReadForExternalChannel();
+            return $"{SystemPrompt}\n\n## 三、对外人设（PUBLIC_PERSONA.md；当前为外部渠道隔离周期，严禁泄露主人真实姓名、学校、城市、本地路径与私密项目）\n{publicPersona.Trim()}";
+        }
+
         var userPrompt = LoadUserPrompt();
         if (string.IsNullOrWhiteSpace(userPrompt))
         {

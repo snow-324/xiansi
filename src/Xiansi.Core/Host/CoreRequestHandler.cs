@@ -3,6 +3,7 @@ using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Xiansi.Core.Brain;
 using Xiansi.Core.Cycles;
 using Xiansi.Core.Deliverables;
 using Xiansi.Core.Memory;
@@ -38,6 +39,7 @@ public sealed partial class CoreRequestHandler
     private readonly DeliverableStore? _deliverables;
     private readonly MemoryStore? _memory;
     private readonly CoreMemoryGitStore? _coreMemory;
+    private readonly PublicPersonaStore? _publicPersona;
     private readonly GameListStore? _gameList;
     private readonly Func<int>? _builtinGameCount;
     private readonly Func<string?>? _activeGameProvider;
@@ -55,7 +57,8 @@ public sealed partial class CoreRequestHandler
         GameListStore? gameList = null,
         Func<int>? builtinGameCount = null,
         Func<string?>? activeGameProvider = null,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        PublicPersonaStore? publicPersona = null)
     {
         _cycles = cycles;
         _budget = budget;
@@ -69,6 +72,9 @@ public sealed partial class CoreRequestHandler
         _builtinGameCount = builtinGameCount;
         _activeGameProvider = activeGameProvider;
         _clock = clock ?? TimeProvider.System;
+        _publicPersona = publicPersona ?? (_coreMemory != null
+            ? new PublicPersonaStore(_coreMemory, userPromptPath: null, _clock, BrainDecider.DefaultUserPrompt)
+            : null);
     }
 
     public CoreRequestOutcome Handle(string method, JsonObject? args)
@@ -99,6 +105,11 @@ public sealed partial class CoreRequestHandler
                 "memory.list" => HandleMemoryList(p),
                 "memory.history" => HandleMemoryHistory(p),
                 "memory.rollback" => HandleMemoryRollback(p),
+                "memory.staged.list" => HandleMemoryStagedList(p),
+                "memory.staged.approve" => HandleMemoryStagedApprove(p),
+                "memory.staged.reject" => HandleMemoryStagedReject(p),
+                "persona.public.get" => HandlePersonaPublicGet(),
+                "persona.public.set" => HandlePersonaPublicSet(p),
                 "games.list" => HandleGamesList(p),
                 "games.set" => HandleGamesSet(p),
                 _ => CoreRequestOutcome.Failure("unknown_method", method),
@@ -1704,6 +1715,300 @@ public sealed partial class CoreRequestHandler
         {
             return CoreRequestOutcome.Failure("tainted_content_rejected", "严禁将受污染内容回滚或升格为干净核心记忆");
         }
+    }
+
+    // ------------------------------------------------------------------ persona.public.* & memory.staged.* (M9 Phase 1)
+
+    private CoreRequestOutcome HandlePersonaPublicGet()
+    {
+        if (_publicPersona == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "对外人设存储未启用");
+        }
+
+        var snap = _publicPersona.Get();
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["ok"] = true,
+            ["file"] = CoreMemoryGitStore.PublicPersonaFileName,
+            ["content"] = snap.Content,
+            ["source"] = snap.Source,
+            ["token_estimate"] = snap.TokenEstimate,
+            ["updated_at"] = snap.UpdatedAt.ToUniversalTime().ToString("O"),
+        });
+    }
+
+    private CoreRequestOutcome HandlePersonaPublicSet(JsonObject p)
+    {
+        if (_publicPersona == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "对外人设存储未启用");
+        }
+
+        string? reason = null;
+        if (p["reason"] is { } rNode)
+        {
+            if (!TryGetString(rNode, out var rStr) || rStr.Length > 200)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "reason 必须是长度不超过 200 的字符串");
+            }
+
+            reason = rStr;
+        }
+
+        if (p["reset_from_user_prompt"] is JsonValue resetVal && resetVal.TryGetValue<bool>(out var reset) && reset)
+        {
+            var resetSnap = _publicPersona.ResetFromUserPrompt(reason);
+            return CoreRequestOutcome.Success(new JsonObject
+            {
+                ["ok"] = true,
+                ["file"] = CoreMemoryGitStore.PublicPersonaFileName,
+                ["content"] = resetSnap.Content,
+                ["source"] = resetSnap.Source,
+                ["token_estimate"] = resetSnap.TokenEstimate,
+                ["updated_at"] = resetSnap.UpdatedAt.ToUniversalTime().ToString("O"),
+                ["commit"] = resetSnap.CommitHash,
+            });
+        }
+
+        if (!TryGetString(p["content"], out var content) || string.IsNullOrWhiteSpace(content))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "content 必须是非空字符串");
+        }
+
+        if (content.Length > PublicPersonaStore.MaxChars)
+        {
+            return CoreRequestOutcome.Failure("invalid_params", $"content 长度不能超过 {PublicPersonaStore.MaxChars} 字符");
+        }
+
+        var snap = _publicPersona.Set(content, reason);
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["ok"] = true,
+            ["file"] = CoreMemoryGitStore.PublicPersonaFileName,
+            ["content"] = snap.Content,
+            ["source"] = snap.Source,
+            ["token_estimate"] = snap.TokenEstimate,
+            ["updated_at"] = snap.UpdatedAt.ToUniversalTime().ToString("O"),
+            ["commit"] = snap.CommitHash,
+        });
+    }
+
+    private CoreRequestOutcome HandleMemoryStagedList(JsonObject p)
+    {
+        if (_memory == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "记忆系统未启用");
+        }
+
+        var limit = 50;
+        if (p["limit"] is { } limNode)
+        {
+            if (!TryGetInt(limNode, out var l) || l < 1 || l > 100)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "limit 必须是 1–100 的整数");
+            }
+
+            limit = l;
+        }
+
+        var status = "pending_approval";
+        if (p["status"] is { } stNode)
+        {
+            if (!TryGetString(stNode, out var stStr)
+                || stStr is not ("pending_approval" or "approved" or "rejected" or "all"))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "status 必须是 pending_approval / approved / rejected / all");
+            }
+
+            status = stStr;
+        }
+
+        string? platform = null;
+        if (p["platform"] is { } plNode)
+        {
+            if (!TryGetString(plNode, out var plStr) || string.IsNullOrWhiteSpace(plStr) || plStr.Length > 64)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "platform 必须是长度不超过 64 的非空字符串");
+            }
+
+            platform = plStr.Trim();
+        }
+
+        var list = _memory.ListStagedPromotions(limit, status, platform);
+        var items = new JsonArray();
+        foreach (var item in list)
+        {
+            var risksArr = new JsonArray();
+            if (item.RiskKeywords != null)
+            {
+                foreach (var rk in item.RiskKeywords)
+                {
+                    risksArr.Add(rk);
+                }
+            }
+
+            items.Add(new JsonObject
+            {
+                ["id"] = item.Id,
+                ["target_layer"] = item.TargetLayer,
+                ["category"] = item.Category,
+                ["content"] = item.Content,
+                ["raw_tainted_text"] = item.RawTaintedText,
+                ["evidence"] = item.Evidence,
+                ["source"] = MapProvenance(item.Provenance),
+                ["platform"] = item.Platform,
+                ["sender_id"] = item.SenderId,
+                ["source_timestamp"] = item.SourceTimestamp?.ToUniversalTime().ToString("O"),
+                ["risk_keywords"] = risksArr,
+                ["tainted"] = item.Tainted,
+                ["status"] = item.Status,
+                ["reason"] = item.Reason,
+                ["created_at"] = item.CreatedAt.ToUniversalTime().ToString("O"),
+                ["resolved_at"] = item.ResolvedAt?.ToUniversalTime().ToString("O"),
+                ["resolution_reason"] = item.ResolutionReason,
+                ["approved_commit"] = item.ApprovedCommit,
+            });
+        }
+
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["total"] = list.Count,
+            ["items"] = items,
+        });
+    }
+
+    private CoreRequestOutcome HandleMemoryStagedApprove(JsonObject p)
+    {
+        if (_memory == null || _coreMemory == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "记忆系统未启用");
+        }
+
+        if (!TryReadStagedIdList(p, out var ids, out var idErr))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", idErr ?? "ids 格式不正确");
+        }
+
+        string? reason = null;
+        if (p["reason"] is { } rNode)
+        {
+            if (!TryGetString(rNode, out var rStr) || rStr.Length > 200)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "reason 必须是长度不超过 200 的字符串");
+            }
+
+            reason = rStr;
+        }
+
+        var approvedIds = new JsonArray();
+        var commits = new JsonArray();
+        string? lastCommit = null;
+        var approvedCount = 0;
+
+        foreach (var id in ids)
+        {
+            var res = _memory.ApproveStagedPromotionToSocialMemory(id, reason);
+            if (res.Ok && !string.IsNullOrWhiteSpace(res.CommitHash))
+            {
+                approvedCount++;
+                approvedIds.Add(id);
+                commits.Add(res.CommitHash);
+                lastCommit = res.CommitHash;
+            }
+        }
+
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["ok"] = true,
+            ["approved_count"] = approvedCount,
+            ["approved_ids"] = approvedIds,
+            ["commits"] = commits,
+            ["new_commit"] = lastCommit,
+        });
+    }
+
+    private CoreRequestOutcome HandleMemoryStagedReject(JsonObject p)
+    {
+        if (_memory == null)
+        {
+            return CoreRequestOutcome.Failure("service_unavailable", "记忆系统未启用");
+        }
+
+        if (!TryReadStagedIdList(p, out var ids, out var idErr))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", idErr ?? "ids 格式不正确");
+        }
+
+        string? reason = null;
+        if (p["reason"] is { } rNode)
+        {
+            if (!TryGetString(rNode, out var rStr) || rStr.Length > 200)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "reason 必须是长度不超过 200 的字符串");
+            }
+
+            reason = rStr;
+        }
+
+        var rejectedIds = new JsonArray();
+        var rejectedCount = 0;
+        foreach (var id in ids)
+        {
+            if (_memory.RejectStagedPromotion(id, reason))
+            {
+                rejectedCount++;
+                rejectedIds.Add(id);
+            }
+        }
+
+        return CoreRequestOutcome.Success(new JsonObject
+        {
+            ["ok"] = true,
+            ["rejected_count"] = rejectedCount,
+            ["rejected_ids"] = rejectedIds,
+        });
+    }
+
+    private static bool TryReadStagedIdList(JsonObject p, out List<string> ids, out string? error)
+    {
+        ids = [];
+        error = null;
+        if (p["ids"] is JsonArray arr)
+        {
+            if (arr.Count < 1 || arr.Count > 50)
+            {
+                error = "ids 必须包含 1–50 个条目 ID";
+                return false;
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in arr)
+            {
+                if (!TryGetString(item, out var s) || string.IsNullOrWhiteSpace(s))
+                {
+                    error = "ids 每项都必须是非空字符串";
+                    return false;
+                }
+
+                var trimmed = s.Trim();
+                if (seen.Add(trimmed))
+                {
+                    ids.Add(trimmed);
+                }
+            }
+
+            return true;
+        }
+
+        if (p["id"] is { } singleNode && TryGetString(singleNode, out var singleId) && !string.IsNullOrWhiteSpace(singleId))
+        {
+            ids.Add(singleId.Trim());
+            return true;
+        }
+
+        error = "缺少 ids（1–50 个暂存条目 ID）";
+        return false;
     }
 
     private CoreRequestOutcome HandleGamesList(JsonObject p)

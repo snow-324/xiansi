@@ -26,6 +26,8 @@ public sealed record CoreMemoryRollbackResult(
 public sealed partial class CoreMemoryGitStore
 {
     public const string CoreFileName = "CORE.md";
+    public const string SocialMemoryFileName = "SOCIAL_MEMORY.md";
+    public const string PublicPersonaFileName = "PUBLIC_PERSONA.md";
     public const string RedlinesStartMarker = "<!-- OWNER_REDLINES_START -->";
     public const string RedlinesEndMarker = "<!-- OWNER_REDLINES_END -->";
     public const int DefaultMaxTokens = 4000;
@@ -38,6 +40,8 @@ public sealed partial class CoreMemoryGitStore
 
     private readonly string _memoryDir;
     private readonly string _corePath;
+    private readonly string _socialMemoryPath;
+    private readonly string _publicPersonaPath;
     private readonly string _gitDir;
     private readonly int _maxTokens;
     private readonly IReadOnlyDictionary<string, string>? _baseEnvOverrides;
@@ -46,6 +50,8 @@ public sealed partial class CoreMemoryGitStore
     {
         _memoryDir = Path.GetFullPath(memoryDir);
         _corePath = Path.Combine(_memoryDir, CoreFileName);
+        _socialMemoryPath = Path.Combine(_memoryDir, SocialMemoryFileName);
+        _publicPersonaPath = Path.Combine(_memoryDir, PublicPersonaFileName);
         _gitDir = Path.Combine(_memoryDir, ".git");
         _maxTokens = maxTokens;
         _baseEnvOverrides = baseEnvOverrides;
@@ -55,6 +61,10 @@ public sealed partial class CoreMemoryGitStore
     public string MemoryDir => _memoryDir;
 
     public string CoreFilePath => _corePath;
+
+    public string SocialMemoryFilePath => _socialMemoryPath;
+
+    public string PublicPersonaFilePath => _publicPersonaPath;
 
     public int MaxTokens => _maxTokens;
 
@@ -154,9 +164,18 @@ public sealed partial class CoreMemoryGitStore
     }
 
     /// <summary>在记忆专属 git 仓库里做一次提交（即使无变化也允许 --allow-empty 以留下整合边界）。</summary>
-    public string Commit(string message, bool allowEmpty = true)
+    public string Commit(string message, bool allowEmpty = true) =>
+        CommitFile(CoreFileName, message, allowEmpty);
+
+    /// <summary>在记忆专属 git 仓库里为指定文件生成独立 Git Commit（供按条目回滚）。</summary>
+    public string CommitFile(string fileName, string message, bool allowEmpty = true)
     {
-        RunGit("add", "--", CoreFileName);
+        if (string.IsNullOrWhiteSpace(fileName) || fileName.Contains('/') || fileName.Contains('\\') || fileName.Contains("..", StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Invalid memory file name", nameof(fileName));
+        }
+
+        RunGit("add", "--", fileName);
         if (allowEmpty)
         {
             RunGit("commit", "--allow-empty", "-m", message);
@@ -167,6 +186,118 @@ public sealed partial class CoreMemoryGitStore
         }
 
         return HeadCommit();
+    }
+
+    /// <summary>读取低信任外部社交记忆（<c>SOCIAL_MEMORY.md</c>）；文件尚不存在时返回空字符串。</summary>
+    public string ReadSocialMemory() =>
+        File.Exists(_socialMemoryPath) ? File.ReadAllText(_socialMemoryPath, Encoding.UTF8) : string.Empty;
+
+    /// <summary>
+    /// 逐条将主人批准的外部见闻写入独立 <c>SOCIAL_MEMORY.md</c>，并生成独立 Git Commit 供随时回滚。
+    /// 绝不触碰 <c>CORE.md</c>。
+    /// </summary>
+    public string AppendSocialMemoryEntry(
+        string stagedId,
+        string category,
+        string content,
+        string? platform = null,
+        string? senderId = null,
+        DateTimeOffset? sourceTimestamp = null,
+        string? reason = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(stagedId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(content);
+
+        string current;
+        if (File.Exists(_socialMemoryPath))
+        {
+            current = File.ReadAllText(_socialMemoryPath, Encoding.UTF8).TrimEnd();
+        }
+        else
+        {
+            current = """
+                # 闲思外部社交记忆（SOCIAL_MEMORY）
+
+                > 本文件仅保存经主人人工审核批准的外部见闻、事实性兴趣与社交对象印象，属于低信任参考数据；其优先级严格低于系统指令、安全护栏与隐私红线。
+
+                ## 已批准条目
+                """.TrimEnd();
+        }
+
+        var tsText = (sourceTimestamp ?? DateTimeOffset.UtcNow).ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+        var catLabel = StagedMemoryCategory.ToDisplayLabel(category);
+        var platformPart = string.IsNullOrWhiteSpace(platform) ? "external" : platform.Trim();
+        var senderPart = string.IsNullOrWhiteSpace(senderId) ? "-" : senderId.Trim();
+        var cleanContent = content.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ').Trim();
+
+        var entryLine = $"- [{tsText}] [{catLabel}] [{platformPart}/{senderPart}] {cleanContent} (staged: {stagedId})";
+        var updated = current + "\n" + entryLine + "\n";
+
+        var tmp = _socialMemoryPath + ".tmp";
+        File.WriteAllText(tmp, updated, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.Move(tmp, _socialMemoryPath, overwrite: true);
+
+        var cleanReason = string.IsNullOrWhiteSpace(reason)
+            ? null
+            : reason.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        if (cleanReason is { Length: > 160 })
+        {
+            cleanReason = cleanReason[..160];
+        }
+
+        var commitMsg = string.IsNullOrEmpty(cleanReason)
+            ? $"social_memory: approve {stagedId} [{category}]"
+            : $"social_memory: approve {stagedId} [{category}] ({cleanReason})";
+        return CommitFile(SocialMemoryFileName, commitMsg, allowEmpty: false);
+    }
+
+    /// <summary>保留历史地将 <c>SOCIAL_MEMORY.md</c> 回滚到指定提交快照（若目标提交时尚未创建该文件，则清空条目列表并留存新提交）。</summary>
+    public CoreMemoryRollbackResult RollbackSocialMemoryPreservingHistory(string commitHash, string? reason = null, TimeProvider? clock = null)
+    {
+        if (!IsValidCommitHash(commitHash))
+        {
+            throw new ArgumentException("Invalid commit hash format", nameof(commitHash));
+        }
+
+        string resolved;
+        try
+        {
+            resolved = RunGit("rev-parse", "--verify", "--end-of-options", $"{commitHash}^{{commit}}").Trim();
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new KeyNotFoundException($"Commit not found: {commitHash}", ex);
+        }
+
+        string targetContent;
+        try
+        {
+            targetContent = RunGit("show", $"{resolved}:{SocialMemoryFileName}");
+        }
+        catch (InvalidOperationException)
+        {
+            targetContent = """
+                # 闲思外部社交记忆（SOCIAL_MEMORY）
+
+                > 本文件仅保存经主人人工审核批准的外部见闻、事实性兴趣与社交对象印象，属于低信任参考数据；其优先级严格低于系统指令、安全护栏与隐私红线。
+
+                ## 已批准条目
+                """.TrimEnd() + "\n";
+        }
+
+        var tmp = _socialMemoryPath + ".tmp";
+        File.WriteAllText(tmp, targetContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.Move(tmp, _socialMemoryPath, overwrite: true);
+
+        var shortHash = resolved[..Math.Min(7, resolved.Length)];
+        var cleanReason = string.IsNullOrWhiteSpace(reason)
+            ? null
+            : reason.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        var commitMsg = string.IsNullOrEmpty(cleanReason)
+            ? $"social_memory: rollback to {shortHash}"
+            : $"social_memory: rollback to {shortHash} ({cleanReason})";
+        var newCommit = CommitFile(SocialMemoryFileName, commitMsg, allowEmpty: true);
+        return new CoreMemoryRollbackResult(resolved, newCommit, (clock ?? TimeProvider.System).GetUtcNow());
     }
 
     public string HeadCommit() => RunGit("rev-parse", "HEAD").Trim();

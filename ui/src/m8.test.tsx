@@ -10,10 +10,10 @@ import { MemoryPage } from './pages/MemoryPage';
 import { WorkspacePage } from './pages/WorkspacePage';
 import { callsOf, mock, renderWith } from './test/helpers';
 
-describe('M8-3 桥接契约与 66 方法一致性', () => {
-  it('METHOD_NAMES 与 METHOD_COUNT 精确为 66，且包含全部 9 个 M8 方法', () => {
-    expect(METHOD_COUNT).toBe(66);
-    expect(METHOD_NAMES).toHaveLength(66);
+describe('M8-3 桥接契约与 74 方法一致性', () => {
+  it('METHOD_NAMES 与 METHOD_COUNT 精确为 74，且包含全部 9 个 M8 方法', () => {
+    expect(METHOD_COUNT).toBe(74);
+    expect(METHOD_NAMES).toHaveLength(74);
     for (const m of [
       'audit.list',
       'rules.list',

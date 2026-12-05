@@ -15,8 +15,8 @@ public sealed class Vd2ConsoleBridgeTests
     [Fact]
     public void Whitelist_contains_all_5_new_vd_guard_methods_with_exact_counts()
     {
-        Assert.Equal(66, BridgeValidator.MethodNames.Count);
-        Assert.Equal(38, BridgeValidator.GuardMethods.Count);
+        Assert.Equal(74, BridgeValidator.MethodNames.Count);
+        Assert.Equal(41, BridgeValidator.GuardMethods.Count);
 
         foreach (var m in new[] { "vd.status", "vd.frame", "vd.pause", "vd.resume", "vd.stop" })
         {

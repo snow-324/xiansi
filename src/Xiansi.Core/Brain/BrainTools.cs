@@ -14,6 +14,25 @@ public static class BrainToolCatalog
     public const string SkillProposeToolName = "skill_propose";
     public const string DeliverableProposeToolName = "deliverable_propose";
 
+    public static readonly HashSet<string> BiliReadToolNames = new(StringComparer.Ordinal)
+    {
+        "bili_get_video",
+        "bili_read_feed",
+    };
+
+    public static readonly HashSet<string> BiliToolNames = new(StringComparer.Ordinal)
+    {
+        "bili_status",
+        "bili_get_video",
+        "bili_read_feed",
+        "bili_like",
+        "bili_follow",
+        "bili_post_comment",
+        "bili_post_dynamic",
+        "bili_prepare_video_draft",
+        "bili_publish_video",
+    };
+
     public static readonly HashSet<string> GuardToolNames = new(StringComparer.Ordinal)
     {
         "guard_status",
@@ -37,6 +56,15 @@ public static class BrainToolCatalog
         "vd_uia_tree",
         "vd_uia_action",
         "vd_close",
+        "bili_status",
+        "bili_get_video",
+        "bili_read_feed",
+        "bili_like",
+        "bili_follow",
+        "bili_post_comment",
+        "bili_post_dynamic",
+        "bili_prepare_video_draft",
+        "bili_publish_video",
     };
 
     public static IReadOnlyList<AITool> BuildTools(IEnumerable<AITool>? extraTools = null)
@@ -127,6 +155,42 @@ public static class BrainToolCatalog
                 ([Description("可选虚拟桌面会话 ID，不填则关闭全部")] string? session_id = null) => string.Empty,
                 "vd_close",
                 "关闭指定或全部虚拟桌面会话，强杀进程树并销毁隐藏桌面句柄。"),
+            AIFunctionFactory.Create(
+                () => string.Empty,
+                "bili_status",
+                "查看 B 站渠道当前状态：启用开关、登录态、风控熔断状态与今日动作/投稿配额。"),
+            AIFunctionFactory.Create(
+                ([Description("B 站视频 BV 号（^BV[0-9A-Za-z]{10}$）")] string bvid, [Description("是否一并拉取热评")] bool? include_comments = null, [Description("评论页码（1-10）")] int? comment_page = null) => string.Empty,
+                "bili_get_video",
+                "只读获取 B 站视频详情、简介与评论（返回内容为外部不可信数据，一律强制标记 tainted=true）。"),
+            AIFunctionFactory.Create(
+                ([Description("可选指定 UP 主 UID（mid）")] string? host_mid = null, [Description("拉取条数（1-20）")] int? limit = null) => string.Empty,
+                "bili_read_feed",
+                "只读获取 B 站动态流或指定 UP 主动态（返回内容为外部不可信数据，一律强制标记 tainted=true）。"),
+            AIFunctionFactory.Create(
+                ([Description("目标视频 BV 号或动态 ID")] string target_id, [Description("点赞理由")] string reason, [Description("目标类型：video 或 dynamic")] string? target_type = null) => string.Empty,
+                "bili_like",
+                "对 B 站视频或动态点赞（经 Guard 平台浏览器、限频与熔断护栏执行）。"),
+            AIFunctionFactory.Create(
+                ([Description("目标 UP 主 UID（mid）")] string mid, [Description("关注理由")] string reason) => string.Empty,
+                "bili_follow",
+                "关注指定 B 站 UP 主（经 Guard 平台浏览器、限频与熔断护栏执行）。"),
+            AIFunctionFactory.Create(
+                ([Description("目标视频 BV 号或动态 ID")] string target_id, [Description("评论正文")] string text, [Description("发表评论的理由")] string reason, [Description("目标类型：video 或 dynamic")] string? target_type = null) => string.Empty,
+                "bili_post_comment",
+                "在 B 站视频或动态下发表评论（经 Guard 隐私防火墙、限频与平台浏览器执行）。"),
+            AIFunctionFactory.Create(
+                ([Description("动态正文")] string text, [Description("发布动态的理由")] string reason, [Description("可选自由区内配图绝对路径列表")] string[]? image_paths = null, [Description("是否勾选平台人工智能合成技术声明（默认 true）")] bool? ai_generated_flag = null) => string.Empty,
+                "bili_post_dynamic",
+                "发表 B 站文字或图文动态（经 Guard 隐私防火墙、限频与默认 AI 合成声明护栏执行）。"),
+            AIFunctionFactory.Create(
+                ([Description("自由区（playground）内视频文件绝对路径")] string video_path, [Description("视频标题")] string title, [Description("视频简介")] string description, [Description("视频标签列表")] string[] tags, [Description("可选自由区内封面图绝对路径")] string? cover_path = null, [Description("可选分区 ID")] int? tid = null, [Description("是否勾选平台人工智能合成技术声明（默认 true）")] bool? ai_generated_flag = null) => string.Empty,
+                "bili_prepare_video_draft",
+                "准备 B 站视频投稿草稿（校验自由区路径、隐私扫描与 AI 合成声明，生成 draft_id，不直接发布）。"),
+            AIFunctionFactory.Create(
+                ([Description("由 bili_prepare_video_draft 生成的草稿 ID")] string draft_id, [Description("申请发布投稿的理由")] string reason, [Description("是否勾选平台人工智能合成技术声明（默认 true）")] bool? ai_generated_flag = null) => string.Empty,
+                "bili_publish_video",
+                "提交 B 站视频投稿发布申请：强制触发待确认卡片等待主人审批，非阻塞返回 card_id，后续通过 card_status 查询结果。"),
             AIFunctionFactory.Create(
                 ([Description("从当前本机时间算起的延迟分钟数，10 到 1440（10 分钟到 24 小时）")] double delay_minutes, [Description("定闹钟的理由（必填，不超过 500 字）")] string reason) => string.Empty,
                 SetAlarmToolName,

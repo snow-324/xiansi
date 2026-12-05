@@ -75,6 +75,7 @@ public sealed class CoreHost : IDisposable
     private readonly LlmRouter _llm;
     private readonly OllamaEmbeddingProvider _embedder;
     private readonly CoreMemoryGitStore _coreMemory;
+    private readonly PublicPersonaStore _publicPersona;
     private readonly MemoryStore _memory;
     private readonly DreamEngine _dream;
     private readonly SkillStore _skills;
@@ -123,13 +124,16 @@ public sealed class CoreHost : IDisposable
         _embedder = new OllamaEmbeddingProvider(timeout: TimeSpan.FromSeconds(2));
         var search = new MemorySearchEngine(_db, _embedder, _clock);
         _coreMemory = new CoreMemoryGitStore(Path.Combine(o.DataDir, "memory"));
+        var userPromptPath = Path.Combine(o.DataDir, "user_prompt.md");
+        _publicPersona = new PublicPersonaStore(_coreMemory, userPromptPath, _clock, BrainDecider.DefaultUserPrompt);
         _memory = new MemoryStore(_db, _clock, search, _coreMemory);
         _dream = new DreamEngine(_memory, _coreMemory, _llm);
         var cards = new CardTracker(_db, _clock);
         _brain = new BrainDecider(_llm, _memory, _coreMemory, cards, _dream, new BrainOptions
         {
             DefaultAlarmDelay = TimeSpan.FromMinutes(o.StubAlarmMinutes),
-            UserPromptPath = Path.Combine(o.DataDir, "user_prompt.md"),
+            UserPromptPath = userPromptPath,
+            PublicPersona = _publicPersona,
         }, _skills, _deliverables);
 
         _runtime = new CoreRuntime(_db, _clock, alarms, modes, cycles,
@@ -158,7 +162,8 @@ public sealed class CoreHost : IDisposable
                 var v = game();
                 return v.IsGaming ? v.Process : null;
             },
-            _clock);
+            _clock,
+            _publicPersona);
         _budget.BudgetExceeded += alert => Log("budget_alert", $"paused autonomous waking: {string.Join(",", alert.BreachedThresholds)}");
         _budget.PolicyChanged += () => _runtime.NotifyBudgetPolicyChanged();
         _runtime.StatusChanged += PublishStatus;
@@ -180,6 +185,8 @@ public sealed class CoreHost : IDisposable
     public MemoryStore Memory => _memory;
 
     public CoreMemoryGitStore CoreMemory => _coreMemory;
+
+    public PublicPersonaStore PublicPersona => _publicPersona;
 
     public BrainDecider Brain => _brain;
 

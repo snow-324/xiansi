@@ -10,7 +10,7 @@ namespace Xiansi.Core.Storage;
 /// </summary>
 public sealed class CoreDb : IDisposable
 {
-    public const int SchemaVersion = 5;
+    public const int SchemaVersion = 6;
     private readonly SqliteConnection _conn;
     private readonly object _lock = new();
     private bool _vecLoaded;
@@ -479,6 +479,26 @@ public sealed class CoreDb : IDisposable
                     END;
                     """);
 
+                SetMeta("schema_version", "5");
+                return 0;
+            });
+            current = 5;
+        }
+
+        if (current < 6)
+        {
+            InTransaction(() =>
+            {
+                // M9 Phase 1：受污染外部见闻暂存队列补充类别、原始受污原文、平台、发送者、时间戳、命中风险词与批准提交哈希
+                Exec("ALTER TABLE memory_staged_promotions ADD COLUMN category TEXT NULL");
+                Exec("ALTER TABLE memory_staged_promotions ADD COLUMN raw_tainted_text TEXT NULL");
+                Exec("ALTER TABLE memory_staged_promotions ADD COLUMN platform TEXT NULL");
+                Exec("ALTER TABLE memory_staged_promotions ADD COLUMN sender_id TEXT NULL");
+                Exec("ALTER TABLE memory_staged_promotions ADD COLUMN source_timestamp TEXT NULL");
+                Exec("ALTER TABLE memory_staged_promotions ADD COLUMN risk_keywords_json TEXT NULL");
+                Exec("ALTER TABLE memory_staged_promotions ADD COLUMN resolution_reason TEXT NULL");
+                Exec("ALTER TABLE memory_staged_promotions ADD COLUMN approved_commit TEXT NULL");
+                Exec("CREATE INDEX IF NOT EXISTS ix_memory_staged_status ON memory_staged_promotions(status, created_at DESC)");
                 SetMeta("schema_version", SchemaVersion.ToString(CultureInfo.InvariantCulture));
                 return 0;
             });

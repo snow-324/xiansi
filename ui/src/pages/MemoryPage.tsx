@@ -20,6 +20,7 @@ import { useAction, useBridge } from '../bridge/react';
 import { Section } from '../components/Section';
 import { formatTime } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
+import { StagedMemorySection } from './StagedMemorySection';
 
 const useStyles = makeStyles({
   col: { display: 'flex', flexDirection: 'column', gap: '16px' },
@@ -142,6 +143,12 @@ export function MemoryPage() {
 
   return (
     <div className={s.col} data-testid="memory-page">
+      <StagedMemorySection
+        onApproved={() => {
+          void Promise.all([loadMemories(), loadHistory()]);
+        }}
+      />
+
       <Section
         title={`分层记忆浏览（共 ${total} 条）`}
         testId="memory-list-section"

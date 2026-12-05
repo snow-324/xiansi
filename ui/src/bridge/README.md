@@ -128,8 +128,16 @@
 | `memory.list` | M8-3 新增。按层（core/episodic/semantic）、污点与关键词浏览分层记忆 |
 | `memory.history` | M8-3 新增。查询 CoreMemoryGitStore 提交历史（`limit` 1–50） |
 | `memory.rollback` | M8-3 新增。将核心记忆回滚到指定 7–40 位十六进制提交 |
+| `memory.staged.list` | M9 Phase 1 新增。列出待审核外部受污染记忆升格队列 |
+| `memory.staged.approve` | M9 Phase 1 新增。反社工单条人工审核批准升格（禁止批量批准） |
+| `memory.staged.reject` | M9 Phase 1 新增。丢弃待审核外部受污染记忆条目 |
+| `persona.public.get` | M9 Phase 1 新增。读取公开人设文件 `PUBLIC_PERSONA.md` |
+| `persona.public.set` | M9 Phase 1 新增。保存公开人设文件 `PUBLIC_PERSONA.md` |
 | `games.list` | M8-3 新增。不带参数；查询内置游戏数量、自定义让路进程清单与当前活跃游戏 |
 | `games.set` | M8-3 新增。保存自定义 `.exe` 游戏进程清单（拒绝系统进程、路径与通配符） |
+| `bili.status` | M9 Phase 1 新增（Guard）。查询 B 站小号登录状态、风控冷却状态与今日互动计数 |
+| `bili.login.start` | M9 Phase 1 新增（Guard）。启动隔离平台浏览器供主人亲手扫码登录 B 站小号 |
+| `bili.video.publish` | M9 Phase 1 新增（Guard）。主人对 B 站视频投稿审批卡片执行批准发布或拒绝 |
 
 `models.set_reviewer`（「审查模型用大脑的哪一档」）在 M4 收尾**作废**：审查模型改成 Guard 自己的一套独立配置，见 3.1 的 `reviewer.get` / `reviewer.set`。
 

@@ -38,7 +38,7 @@ public sealed record ToolRequest(string Name, JsonObject? Args = null);
 
 public sealed record Decision(IReadOnlyList<ToolRequest> Tools, TimeSpan NextAlarmDelay, string AlarmReason);
 
-public sealed record CycleRequest(WakeSource Source, ActivityMode Mode, bool LightOnly, string? CommandId = null, string? CommandText = null, string? TicketId = null, string? WakeDetail = null);
+public sealed record CycleRequest(WakeSource Source, ActivityMode Mode, bool LightOnly, string? CommandId = null, string? CommandText = null, string? TicketId = null, string? WakeDetail = null, string? Channel = null);
 
 public sealed record CycleLimits(int MaxToolCalls = 20, TimeSpan? MaxDuration = null)
 {

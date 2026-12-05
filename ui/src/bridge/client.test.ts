@@ -64,11 +64,23 @@ describe('WebView2 桥接客户端', () => {
 });
 
 describe('方法表（M4 收尾「对接契约」第 1 条）', () => {
-  it('一共 66 个方法；包含 models.fetch；没有 models.set_reviewer；审查模型走 reviewer.get / reviewer.set', () => {
-    expect(METHOD_COUNT).toBe(66);
+  it('一共 74 个方法；包含 M9 B 站与记忆升格方法；没有 models.set_reviewer；审查模型走 reviewer.get / reviewer.set', () => {
+    expect(METHOD_COUNT).toBe(74);
     expect(METHOD_NAMES).toHaveLength(METHOD_COUNT);
     expect(METHOD_TABLE_COMPLETE).toBe(true);
     expect(METHOD_NAMES).toContain('models.fetch');
+    for (const m of [
+      'bili.status',
+      'bili.login.start',
+      'bili.video.publish',
+      'memory.staged.list',
+      'memory.staged.approve',
+      'memory.staged.reject',
+      'persona.public.get',
+      'persona.public.set',
+    ] as const) {
+      expect(METHOD_NAMES).toContain(m);
+    }
     expect(METHOD_NAMES as readonly string[]).not.toContain('models.set_reviewer');
     expect(METHOD_NAMES.filter((m) => /set_reviewer/.test(m))).toEqual([]);
     expect(METHOD_NAMES).toContain('reviewer.get');
