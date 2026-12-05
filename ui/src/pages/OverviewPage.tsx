@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Badge,
   Button,
   Dialog,
   DialogActions,
@@ -9,20 +8,32 @@ import {
   DialogSurface,
   DialogTitle,
   makeStyles,
+  mergeClasses,
   MessageBar,
   MessageBarActions,
   MessageBarBody,
   MessageBarTitle,
-  ProgressBar,
   Select,
   Spinner,
   Text,
   tokens,
 } from '@fluentui/react-components';
-import type { ActivityMode, Cycle, IntegrityVerifyResult, Overview, SpendThresholdName, VirtualDesktopStatus } from '../bridge/contract';
+import {
+  ChevronDown12Regular,
+  ChevronRight12Regular,
+  Clock16Regular,
+  Desktop16Regular,
+  Money16Regular,
+  Shield16Regular,
+} from '@fluentui/react-icons';
+import type { ActivityMode, Cycle, IntegrityVerifyResult, Overview, SpendThresholdName, VirtualDesktopFrame, VirtualDesktopStatus } from '../bridge/contract';
+import { describeError } from '../bridge/client';
 import { useAction, useBridge, useBridgeEvent } from '../bridge/react';
-import { KeyValues, Section } from '../components/Section';
+import type { PendingCommandState } from '../components/CommandBox';
+import { LifeOrb } from '../components/LifeOrb';
+import { KeyValues } from '../components/Section';
 import { PermissionModePanel } from '../components/PermissionModePanel';
+import { buildActivityTimeline, cleanReplyText } from '../conversation';
 import {
   ACTIVITY_HINTS,
   ACTIVITY_LABELS,
@@ -31,324 +42,1350 @@ import {
   formatTime,
   LIFE_LABELS,
   lockReasonLabel,
+  PHASE_LABELS,
   THRESHOLD_LABELS,
+  toolLabel,
   WAKE_SOURCE_LABELS,
   yuan,
 } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
+import { formatLastActionText, isUiaUnsupportedSurface, resolveFrameImageSrc } from './VirtualDesktopPanel';
 import type { PageName } from '../App';
 
+const QUICK_PROMPTS = [
+  '查看 D 盘可用空间',
+  '总结最近的工作进展',
+  '检查待确认事项',
+] as const;
+
+const ALERT_LABELS: Record<string, string> = {
+  card_reminder: '卡片 14 天没处理',
+  stale_card: '卡片 14 天没处理',
+  free_zone_size_warning: '自由区容量提醒',
+  snapshot_purge_failed: '快照清理失败',
+  breaker_tripped: '触发熔断',
+  integrity: '完整性异常',
+  llm_error: '模型调用异常',
+  breaker: '触发熔断',
+};
+
 const useStyles = makeStyles({
-  grid: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))',
-    gap: tokens.spacingHorizontalM,
-  },
-  wide: { gridColumn: '1 / -1' },
-  big: { fontSize: tokens.fontSizeBase500, fontWeight: tokens.fontWeightSemibold },
-  hint: { color: tokens.colorNeutralForeground3 },
-  meter: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalXXS },
-  meterHead: { display: 'flex', justifyContent: 'space-between', gap: tokens.spacingHorizontalS },
-  list: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalXS },
-  err: { color: tokens.colorPaletteRedForeground1 },
-  mono: { fontFamily: tokens.fontFamilyMonospace, overflowWrap: 'anywhere' },
-  zoneList: { margin: 0, paddingLeft: tokens.spacingHorizontalL, fontSize: tokens.fontSizeBase200 },
-  msgList: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalS, maxHeight: '320px', overflowY: 'auto' },
-  msgItem: {
-    padding: tokens.spacingHorizontalS,
-    borderRadius: tokens.borderRadiusMedium,
-    backgroundColor: tokens.colorNeutralBackground3,
+  pageWrap: {
     display: 'flex',
     flexDirection: 'column',
-    gap: tokens.spacingVerticalXXS,
+    gap: '20px',
+    minHeight: 'calc(100vh - 196px)',
   },
-  msgHead: { display: 'flex', gap: tokens.spacingHorizontalS, alignItems: 'center', flexWrap: 'wrap' },
+  // 极简单行生命态眉栏：把主视野全部让给「动态」
+  presenceBar: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '16px',
+    flexWrap: 'wrap',
+    paddingBottom: '16px',
+    borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
+  },
+  presenceLeft: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '14px',
+    minWidth: 0,
+  },
+  presenceCopy: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    minWidth: 0,
+  },
+  presenceTitleRow: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: '10px',
+    flexWrap: 'wrap',
+  },
+  lifeTitle: {
+    fontSize: '28px',
+    lineHeight: '36px',
+    fontWeight: tokens.fontWeightSemibold,
+    letterSpacing: '-0.02em',
+    color: tokens.colorNeutralForeground1,
+    margin: 0,
+  },
+  metaLine: {
+    fontSize: '12px',
+    lineHeight: '18px',
+    color: tokens.colorNeutralForeground3,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  presenceActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '10px',
+    flexWrap: 'wrap',
+  },
+  pendingBtn: {
+    borderRadius: '7px',
+    fontWeight: tokens.fontWeightMedium,
+  },
+  calmHint: {
+    fontSize: '12px',
+    color: tokens.colorNeutralForeground3,
+  },
+  // 核心画布：以动态为主角的时间线
+  chronicleSection: {
+    flexGrow: 1,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '10px',
+    minWidth: 0,
+  },
+  sectionHead: {
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: '12px',
+  },
+  sectionHeading: {
+    fontSize: '18px',
+    lineHeight: '26px',
+    fontWeight: tokens.fontWeightSemibold,
+    color: tokens.colorNeutralForeground1,
+    letterSpacing: '-0.01em',
+    margin: 0,
+  },
+  textLinkBtn: {
+    border: 'none',
+    backgroundColor: 'transparent',
+    color: tokens.colorBrandForeground1,
+    fontSize: '13px',
+    fontFamily: 'inherit',
+    padding: '2px 0',
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    ':hover': {
+      textDecoration: 'underline',
+    },
+  },
+  timelineFeed: {
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  timelineEntry: {
+    display: 'grid',
+    gridTemplateColumns: '56px minmax(0, 1fr)',
+    columnGap: '20px',
+    paddingTop: '18px',
+    paddingBottom: '18px',
+    borderBottom: `1px solid ${tokens.colorNeutralStroke3}`,
+    '@media (max-width: 520px)': {
+      gridTemplateColumns: 'minmax(0, 1fr)',
+      rowGap: '6px',
+    },
+  },
+  entryTime: {
+    fontSize: '12px',
+    lineHeight: '24px',
+    color: tokens.colorNeutralForeground3,
+    fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
+  },
+  entryBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '10px',
+    minWidth: 0,
+  },
+  userNote: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '3px',
+    padding: '10px 14px',
+    borderRadius: '8px',
+    backgroundColor: tokens.colorNeutralBackground2,
+  },
+  userNoteLabel: {
+    fontSize: '11px',
+    lineHeight: '16px',
+    fontWeight: tokens.fontWeightMedium,
+    color: tokens.colorNeutralForeground3,
+  },
+  userNoteText: {
+    fontSize: '13px',
+    lineHeight: '1.65',
+    color: tokens.colorNeutralForeground2,
+  },
+  replyProse: {
+    fontSize: '15px',
+    lineHeight: '1.8',
+    color: tokens.colorNeutralForeground1,
+    maxWidth: '100%',
+    letterSpacing: '0.005em',
+  },
+  paragraphs: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+  },
+  paragraph: {
+    margin: 0,
+    overflowWrap: 'anywhere',
+  },
+  wakeCue: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: '6px',
+    flexWrap: 'wrap',
+    fontSize: '13px',
+    lineHeight: '20px',
+    color: tokens.colorNeutralForeground3,
+  },
+  wakeSourceTag: {
+    fontWeight: tokens.fontWeightMedium,
+    color: tokens.colorNeutralForeground2,
+    whiteSpace: 'nowrap',
+  },
+  thinkingToggle: {
+    alignSelf: 'flex-start',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    border: 'none',
+    backgroundColor: 'transparent',
+    padding: '2px 0',
+    fontSize: '12px',
+    lineHeight: '18px',
+    fontFamily: 'inherit',
+    color: tokens.colorNeutralForeground3,
+    fontVariantNumeric: 'tabular-nums',
+    cursor: 'pointer',
+    transitionProperty: 'color',
+    transitionDuration: '140ms',
+    ':hover': {
+      color: tokens.colorBrandForeground1,
+    },
+  },
+  thinkingToggleOpen: {
+    color: tokens.colorBrandForeground1,
+  },
+  thinkingPanel: {
+    marginTop: '4px',
+    paddingLeft: '14px',
+    borderLeft: `2px solid ${tokens.colorNeutralStroke2}`,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+  },
+  thinkingStepList: {
+    margin: 0,
+    padding: 0,
+    listStyleType: 'none',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+  },
+  thinkingStep: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
+    fontSize: '13px',
+    lineHeight: '1.6',
+    color: tokens.colorNeutralForeground2,
+  },
+  thinkingStepHead: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: '8px',
+    flexWrap: 'wrap',
+  },
+  thinkingStepTime: {
+    fontSize: '11px',
+    color: tokens.colorNeutralForeground3,
+    fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
+  },
+  thinkingPhase: {
+    fontSize: '12px',
+    fontWeight: tokens.fontWeightSemibold,
+    color: tokens.colorNeutralForeground1,
+    whiteSpace: 'nowrap',
+  },
+  thinkingToolBox: {
+    marginTop: '2px',
+    padding: '6px 10px',
+    borderRadius: '6px',
+    backgroundColor: tokens.colorNeutralBackground2,
+    border: `1px solid ${tokens.colorNeutralStroke3}`,
+    fontSize: '12px',
+    lineHeight: '1.55',
+    color: tokens.colorNeutralForeground2,
+    overflowWrap: 'anywhere',
+  },
+  thinkingToolOk: {
+    color: tokens.colorBrandForeground1,
+    fontWeight: tokens.fontWeightMedium,
+  },
+  thinkingToolErr: {
+    color: tokens.colorPaletteRedForeground1,
+    fontWeight: tokens.fontWeightMedium,
+  },
+  thinkingFootnote: {
+    fontSize: '12px',
+    lineHeight: '18px',
+    color: tokens.colorNeutralForeground3,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  // 直接融入动态末尾的「睡觉留闹钟」条目
+  alarmEntry: {
+    display: 'grid',
+    gridTemplateColumns: '56px minmax(0, 1fr)',
+    columnGap: '20px',
+    paddingTop: '18px',
+    paddingBottom: '18px',
+    '@media (max-width: 520px)': {
+      gridTemplateColumns: 'minmax(0, 1fr)',
+      rowGap: '6px',
+    },
+  },
+  alarmLead: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '7px',
+    flexWrap: 'wrap',
+    fontSize: '15px',
+    lineHeight: '24px',
+    fontWeight: tokens.fontWeightSemibold,
+    color: tokens.colorBrandForeground1,
+  },
+  alarmClock: {
+    fontSize: '12px',
+    lineHeight: '18px',
+    fontWeight: tokens.fontWeightRegular,
+    color: tokens.colorNeutralForeground3,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  alarmReason: {
+    fontSize: '14px',
+    lineHeight: '1.7',
+    color: tokens.colorNeutralForeground2,
+  },
+  thinkingRow: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '8px',
+    fontSize: '14px',
+    color: tokens.colorBrandForeground1,
+  },
+  emptyChronicle: {
+    padding: '20px 0 8px 0',
+    fontSize: '14px',
+    color: tokens.colorNeutralForeground3,
+  },
+  quickBar: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: '16px',
+    flexWrap: 'wrap',
+    paddingTop: '4px',
+  },
+  quickLabel: {
+    fontSize: '12px',
+    color: tokens.colorNeutralForeground3,
+  },
+  quickLink: {
+    border: 'none',
+    backgroundColor: 'transparent',
+    color: tokens.colorNeutralForeground2,
+    fontSize: '13px',
+    fontFamily: 'inherit',
+    padding: '2px 0',
+    borderBottom: `1px dashed ${tokens.colorNeutralStroke1}`,
+    cursor: 'pointer',
+    transitionProperty: 'color, border-color',
+    transitionDuration: '140ms',
+    ':hover': {
+      color: tokens.colorBrandForeground1,
+      borderBottomColor: tokens.colorBrandStroke1,
+    },
+  },
+  // Codex 风格的底部紧凑集成按钮条（活动模式 / 花费 / 权限 / 虚拟桌面）
+  codexBar: {
+    position: 'sticky',
+    bottom: 0,
+    zIndex: 15,
+    marginTop: 'auto',
+    paddingTop: '10px',
+    paddingBottom: '2px',
+    backgroundColor: tokens.colorNeutralBackground1,
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    flexWrap: 'wrap',
+  },
+  codexItemWrap: {
+    position: 'relative',
+    display: 'inline-flex',
+    alignItems: 'center',
+    '@media (max-width: 640px)': {
+      position: 'static',
+    },
+  },
+  codexBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    height: '32px',
+    padding: '0 11px',
+    borderRadius: '7px',
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    backgroundColor: tokens.colorNeutralBackground1,
+    color: tokens.colorNeutralForeground2,
+    fontSize: '13px',
+    fontFamily: 'inherit',
+    fontVariantNumeric: 'tabular-nums',
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    transitionProperty: 'border-color, color, background-color',
+    transitionDuration: '140ms',
+    ':hover': {
+      borderTopColor: tokens.colorNeutralStroke1,
+      borderRightColor: tokens.colorNeutralStroke1,
+      borderBottomColor: tokens.colorNeutralStroke1,
+      borderLeftColor: tokens.colorNeutralStroke1,
+      color: tokens.colorNeutralForeground1,
+      backgroundColor: tokens.colorNeutralBackground2,
+    },
+  },
+  codexBtnActive: {
+    borderTopColor: tokens.colorBrandStroke1,
+    borderRightColor: tokens.colorBrandStroke1,
+    borderBottomColor: tokens.colorBrandStroke1,
+    borderLeftColor: tokens.colorBrandStroke1,
+    color: tokens.colorBrandForeground1,
+    backgroundColor: tokens.colorBrandBackground2,
+  },
+  codexSelectWrap: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    '& select': {
+      height: '32px',
+      minHeight: '32px',
+      fontSize: '13px',
+      borderRadius: '7px',
+      backgroundColor: tokens.colorNeutralBackground1,
+      color: tokens.colorNeutralForeground2,
+      borderTopColor: tokens.colorNeutralStroke2,
+      borderRightColor: tokens.colorNeutralStroke2,
+      borderBottomColor: tokens.colorNeutralStroke2,
+      borderLeftColor: tokens.colorNeutralStroke2,
+    },
+  },
+  codexVdGroup: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '8px',
+    minHeight: '32px',
+    padding: '0 11px',
+    borderRadius: '7px',
+    border: `1px solid ${tokens.colorBrandStroke2}`,
+    backgroundColor: tokens.colorBrandBackground2,
+    color: tokens.colorNeutralForeground1,
+    fontSize: '13px',
+    maxWidth: '100%',
+  },
+  codexVdText: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  codexPopover: {
+    position: 'absolute',
+    left: 0,
+    bottom: '38px',
+    zIndex: 35,
+    width: '320px',
+    maxWidth: 'calc(100vw - 88px)',
+    '@media (max-width: 640px)': {
+      bottom: 'calc(100% + 8px)',
+      width: '100%',
+      maxWidth: '100%',
+    },
+    padding: '16px',
+    borderRadius: '10px',
+    backgroundColor: tokens.colorNeutralBackground1,
+    border: `1px solid ${tokens.colorNeutralStroke1}`,
+    boxShadow: tokens.shadow28,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+  },
+  codexVdWrap: {
+    position: 'static',
+    display: 'inline-flex',
+    alignItems: 'center',
+  },
+  codexVdPopover: {
+    position: 'absolute',
+    left: 0,
+    bottom: 'calc(100% + 8px)',
+    zIndex: 35,
+    width: '460px',
+    maxWidth: '100%',
+    padding: '16px',
+    borderRadius: '10px',
+    backgroundColor: tokens.colorNeutralBackground1,
+    border: `1px solid ${tokens.colorNeutralStroke1}`,
+    boxShadow: tokens.shadow28,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+  },
+  vdFrameBox: {
+    border: `1px solid ${tokens.colorNeutralStroke2}`,
+    borderRadius: '8px',
+    backgroundColor: tokens.colorNeutralBackground2,
+    padding: '10px',
+    display: 'flex',
+    justifyContent: 'center',
+    alignItems: 'center',
+    minHeight: '140px',
+  },
+  vdFrameImg: {
+    maxWidth: '100%',
+    maxHeight: '240px',
+    borderRadius: '6px',
+    display: 'block',
+  },
+  vdActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    flexWrap: 'wrap',
+  },
+  vdMetaList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
+    fontSize: '12px',
+    color: tokens.colorNeutralForeground2,
+  },
+  popoverHead: {
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: '8px',
+  },
+  popoverTitle: {
+    fontSize: '14px',
+    lineHeight: '20px',
+    fontWeight: tokens.fontWeightSemibold,
+    color: tokens.colorNeutralForeground1,
+  },
+  spendFigure: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: '8px',
+    fontVariantNumeric: 'tabular-nums',
+  },
+  spendNum: {
+    fontSize: '26px',
+    lineHeight: '32px',
+    fontWeight: tokens.fontWeightSemibold,
+    letterSpacing: '-0.02em',
+    color: tokens.colorNeutralForeground1,
+  },
+  meterList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+  },
+  meter: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
+  },
+  meterHead: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    gap: '8px',
+    fontSize: '13px',
+    fontVariantNumeric: 'tabular-nums',
+  },
+  thinTrack: {
+    height: '2px',
+    borderRadius: '999px',
+    backgroundColor: tokens.colorNeutralBackground4,
+    overflow: 'hidden',
+  },
+  thinFill: {
+    height: '100%',
+    borderRadius: '999px',
+    backgroundColor: tokens.colorBrandBackground,
+  },
+  thinFillWarn: {
+    backgroundColor: '#9A5B13',
+  },
+  thinFillDanger: {
+    backgroundColor: '#B83227',
+  },
+  hint: {
+    color: tokens.colorNeutralForeground3,
+    lineHeight: '1.6',
+  },
+  err: {
+    color: tokens.colorPaletteRedForeground1,
+  },
+  mono: {
+    fontFamily: tokens.fontFamilyMonospace,
+    fontSize: '12px',
+    fontVariantNumeric: 'tabular-nums',
+  },
+  list: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '10px',
+  },
+  zoneList: {
+    margin: '6px 0 0 0',
+    paddingLeft: '18px',
+    fontSize: '12px',
+    lineHeight: '1.6',
+  },
 });
 
-function pickCycleReply(c: Cycle): string | null {
-  for (let i = c.steps.length - 1; i >= 0; i--) {
-    const st = c.steps[i];
-    if ((st.phase === 'act' || st.phase === 'reflect' || st.phase === 'sleep') && st.summary.trim()) {
-      return st.summary;
-    }
-  }
-  const last = c.steps[c.steps.length - 1];
-  return last?.summary?.trim() ? last.summary : null;
-}
-
-export function OverviewPage({ overview, onOpen }: { overview: Overview | null; onOpen: (p: PageName) => void }) {
+export function OverviewPage({
+  overview,
+  error,
+  onRetry,
+  onOpen,
+  pendingCommand,
+  onPendingResolved,
+  onQuickPrompt,
+}: {
+  overview: Overview | null;
+  error?: string | null;
+  onRetry?: () => void;
+  onOpen: (p: PageName) => void;
+  pendingCommand?: PendingCommandState | null;
+  onPendingResolved?: (commandId: string) => void;
+  onQuickPrompt?: (text: string) => void;
+}) {
   const s = useStyles();
   const bridge = useBridge();
   const [vdStatus, setVdStatus] = useState<VirtualDesktopStatus | null>(null);
-  const [recentCycles, setRecentCycles] = useState<Cycle[]>([]);
-
-  const loadRecentCycles = useCallback(() => {
-    if (!overview?.connections.core) {
-      setRecentCycles([]);
-      return;
-    }
-    void bridge
-      .call('journal.list', { limit: 6 })
-      .then((res) => setRecentCycles(res.cycles))
-      .catch(() => {});
-  }, [bridge, overview?.connections.core]);
+  const [openTool, setOpenTool] = useState<'spend' | 'permission' | 'vd' | null>(null);
+  const barRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    loadRecentCycles();
-  }, [loadRecentCycles, overview?.generated_at]);
-
-  useBridgeEvent('journal.appended', () => {
-    loadRecentCycles();
-  });
-
-  useEffect(() => {
-    if (!overview?.connections.guard) {
-      setVdStatus(null);
-      return;
-    }
-    let cancelled = false;
+    let alive = true;
     void bridge
       .call('vd.status', {})
-      .then((res) => {
-        if (!cancelled) setVdStatus(res);
+      .then((st) => {
+        if (alive) setVdStatus(st);
       })
       .catch(() => {
-        if (!cancelled) setVdStatus(null);
+        // 虚拟桌面未就绪时忽略
       });
     return () => {
-      cancelled = true;
+      alive = false;
     };
-  }, [bridge, overview?.connections.guard, overview?.generated_at]);
+  }, [bridge, overview]);
 
-  if (!overview) return <Spinner label="正在读取状态…" />;
+  useEffect(() => {
+    if (!openTool) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (barRef.current && !barRef.current.contains(e.target as Node)) {
+        setOpenTool(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenTool(null);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openTool]);
+
+  if (error) {
+    return (
+      <MessageBar intent="error">
+        <MessageBarBody>
+          <MessageBarTitle>读取状态失败</MessageBarTitle>
+          {error}
+        </MessageBarBody>
+        {onRetry && (
+          <MessageBarActions>
+            <Button size="small" onClick={onRetry}>
+              重试
+            </Button>
+          </MessageBarActions>
+        )}
+      </MessageBar>
+    );
+  }
+
+  if (!overview) {
+    return <Spinner size="small" label="正在读取闲思近况…" />;
+  }
+
   const o = overview;
+  const pendingTotal = o.pending.escalation + o.pending.delete;
+  const connText =
+    o.connections.guard && o.connections.core
+      ? 'Guard 与大脑已连接'
+      : o.connections.guard
+        ? 'Guard 已连接 · 大脑未运行'
+        : '服务未连接';
+
   return (
-    <div className={s.grid}>
+    <div className={s.pageWrap}>
+      {/* 按需关键告警横幅（无告警时完全隐身） */}
       <AlertsAndBreakers o={o} onOpen={onOpen} />
-      <Section
-        title="最近对话与回复"
-        testId="recent-messages-section"
-        className={s.wide}
-        actions={
-          <Button size="small" onClick={() => onOpen('journal')}>
-            查看完整日志
-          </Button>
-        }
-      >
-        {recentCycles.length === 0 ? (
-          <Text size={200} className={s.hint}>
-            还没有对话记录——在底部输入框发一句话，闲思的回复会实时显示在这里。
-          </Text>
-        ) : (
-          <div className={s.msgList}>
-            {recentCycles.map((c) => {
-              const reply = pickCycleReply(c);
-              return (
-                <div key={c.cycle_id} className={s.msgItem} data-testid={`overview-msg-${c.cycle_id}`}>
-                  <div className={s.msgHead}>
-                    <Text size={200} className={s.hint}>
-                      {formatTime(c.started_at)}
-                    </Text>
-                    <Badge size="small" appearance="tint" color={c.status === 'failed' ? 'danger' : c.status === 'running' ? 'brand' : 'success'}>
-                      {CYCLE_STATUS_LABELS[c.status]}
-                    </Badge>
-                    <Text size={200} weight="semibold">
-                      {WAKE_SOURCE_LABELS[c.wake_source]}
-                    </Text>
-                  </div>
-                  {c.wake_detail && (
-                    <Text size={200}>
-                      <strong>{c.wake_source === 'user_command' ? '你：' : '唤醒：'}</strong>
-                      <UntrustedText text={c.wake_detail} />
-                    </Text>
-                  )}
-                  <Text>
-                    <strong>闲思：</strong>
-                    {reply ? <UntrustedText text={reply} multiline /> : <span className={s.hint}>（正在思考或无输出）</span>}
-                  </Text>
-                </div>
-              );
-            })}
+
+      {/* 极简单行生命态眉栏 */}
+      <header className={s.presenceBar} data-testid="status-section">
+        <div className={s.presenceLeft}>
+          <LifeOrb state={o.life.state} size={40} thinking={pendingCommand != null} />
+          <div className={s.presenceCopy}>
+            <div className={s.presenceTitleRow}>
+              <h1 className={s.lifeTitle} data-testid="life-state">
+                {LIFE_LABELS[o.life.state]}
+              </h1>
+              <span className={s.metaLine}>
+                {connText}
+                {o.pre_quarantine ? ' · 预隔离开启' : ''}
+              </span>
+            </div>
           </div>
-        )}
-      </Section>
-      <Section title="状态" testId="status-section">
-        <span className={s.big} data-testid="life-state">
-          {LIFE_LABELS[o.life.state]}
-        </span>
-        {o.life.state === 'yielding' && o.life.game_process && (
-          <Text>
-            命中的游戏进程：<UntrustedText text={o.life.game_process} path />
-          </Text>
-        )}
-        {o.life.state === 'safe_mode' && o.life.safe_mode_reason && (
-          <Text>
-            原因：<UntrustedText text={o.life.safe_mode_reason} />
-          </Text>
-        )}
-        <ActivityModeSelect mode={o.activity_mode} coreUp={o.connections.core} />
-        <KeyValues
-          items={[
-            ['Guard', o.connections.guard ? '已连接' : '未连接'],
-            ['大脑（Core）', o.connections.core ? '已连接' : '未运行'],
-            ['语义审查', o.reviewer_configured ? '已配置' : '未配置（照样出卡片，只是没有审查意见）'],
-          ]}
-        />
-      </Section>
-      <Section title="下一个闹钟" testId="alarm-section">
-        {o.next_alarm ? (
-          <>
-            <span className={s.big}>{formatTime(o.next_alarm.at)}</span>
-            <Text>
-              理由（大脑所写）：<UntrustedText text={o.next_alarm.reason} multiline />
-            </Text>
-          </>
-        ) : (
-          <Text className={s.hint}>
-            {o.life.state === 'awake'
-              ? '正醒着，这个周期结束时会定下一个闹钟。'
-              : o.activity_mode === 'paused' || o.activity_mode === 'respond_only'
-                ? '不自主唤醒（暂停或仅响应）。'
-                : o.spend.autonomous_paused
-                  ? '花费触顶，自主唤醒已暂停。'
-                  : '没有闹钟。'}
-          </Text>
-        )}
-      </Section>
-      <Section title="花费" testId="spend-section" actions={<Button size="small" onClick={() => onOpen('settings')}>调整上限</Button>}>
-        <Meter label="今日" used={o.spend.used.today_cny} name="daily" o={o} />
-        <Meter label="本月" used={o.spend.used.month_cny} name="monthly" o={o} />
-        <Meter label="最近 1 小时" used={o.spend.used.last_hour_cny} name="hourly" o={o} />
-        <Text size={200} className={s.hint}>
-          本月其中 Guard 语义审查 {yuan(o.spend.guard_review_month_cny)}
-        </Text>
-        {o.spend.override && (
-          <Text size={200}>
-            临时放行中：<UntrustedText text={o.spend.override.reason} />
-            {o.spend.override.expires_at && `，到 ${formatTime(o.spend.override.expires_at)}`}
-            {o.spend.override.extra_cny !== null && `，额外 ${yuan(o.spend.override.extra_cny)}`}
-          </Text>
-        )}
-      </Section>
-      <Section title="权限模式" testId="permission-section">
-        <PermissionModePanel permission={o.permission} fullAccessWitnessGap={o.full_access_witness_gap} />
-      </Section>
-      <Section
-        title="待确认卡片"
-        actions={
-          <Button size="small" appearance="primary" onClick={() => onOpen('cards')}>
-            去处理
-          </Button>
-        }
-      >
-        <KeyValues
-          items={[
-            ['越权请求', `${o.pending.escalation} 张`],
-            ['删除', `${o.pending.delete} 张`],
-            ['预隔离', o.pre_quarantine ? '开（申请删除时先移进同卷隔离区）' : '关'],
-          ]}
-        />
-      </Section>
-      <Section
-        title="安全与见证"
-        testId="security-witness-section"
-        actions={
-          <Button size="small" onClick={() => onOpen('settings')}>
-            配置见证与代理
-          </Button>
-        }
-      >
-        <KeyValues
-          items={[
-            [
-              '审计链头',
-              o.audit_head ? (
-                <span className={s.mono} data-testid="audit-head">
-                  #{o.audit_head.seq} · {o.audit_head.short_hash}
+        </div>
+
+        <div className={s.presenceActions} data-testid="pending-digest">
+          {pendingTotal > 0 ? (
+            <Button
+              appearance="primary"
+              size="small"
+              className={s.pendingBtn}
+              onClick={() => onOpen('cards')}
+            >
+              {pendingTotal} 项待确认（越权 {o.pending.escalation} · 删除 {o.pending.delete}）→
+            </Button>
+          ) : (
+            <span className={s.calmHint}>暂无待确认事项</span>
+          )}
+        </div>
+      </header>
+
+      {/* 核心画布：以动态为主角，并将「睡觉留下的闹钟」自然写入动态末尾 */}
+      <ChronicleSection
+        overview={o}
+        pendingCommand={pendingCommand}
+        onPendingResolved={onPendingResolved}
+        onQuickPrompt={onQuickPrompt}
+      />
+
+      {/* Codex 风格紧凑集成按钮条：活动模式 / 花费 / 权限 / 虚拟桌面 */}
+      <div ref={barRef} className={s.codexBar} aria-label="运行控制与状态快捷栏" data-testid="codex-action-bar">
+        {/* 1. 活动模式 */}
+        <ActivityModeCompact mode={o.activity_mode} coreUp={o.connections.core} />
+
+        {/* 2. 花费按钮 + 向上浮层 */}
+        <div className={s.codexItemWrap}>
+          <button
+            type="button"
+            className={mergeClasses(s.codexBtn, openTool === 'spend' && s.codexBtnActive)}
+            aria-expanded={openTool === 'spend'}
+            onClick={() => setOpenTool((cur) => (cur === 'spend' ? null : 'spend'))}
+            data-testid="codex-spend-btn"
+          >
+            <Money16Regular />
+            <span>
+              今日 {yuan(o.spend.used.today_cny)}
+              {o.spend.limits.daily.enabled ? ` / ${yuan(o.spend.limits.daily.limit_cny)}` : ''}
+            </span>
+            <ChevronDown12Regular />
+          </button>
+
+          {openTool === 'spend' && (
+            <section className={s.codexPopover} data-testid="spend-section" aria-label="实时花费详情">
+              <div className={s.popoverHead}>
+                <span className={s.popoverTitle}>实时花费</span>
+                <button
+                  type="button"
+                  className={s.textLinkBtn}
+                  onClick={() => {
+                    setOpenTool(null);
+                    onOpen('settings');
+                  }}
+                >
+                  调整上限
+                </button>
+              </div>
+              <div className={s.spendFigure}>
+                <span className={s.spendNum}>{yuan(o.spend.used.today_cny)}</span>
+                <Text size={200} className={s.hint}>
+                  {o.spend.limits.daily.enabled ? `/ ${yuan(o.spend.limits.daily.limit_cny)} 今日` : '今日'}
+                </Text>
+              </div>
+              <div className={s.meterList}>
+                <Meter label="今日" used={o.spend.used.today_cny} name="daily" o={o} />
+                <Meter label="本月" used={o.spend.used.month_cny} name="monthly" o={o} />
+                <Meter label="最近 1 小时" used={o.spend.used.last_hour_cny} name="hourly" o={o} />
+              </div>
+              <Text size={200} className={s.hint}>
+                本月其中 Guard 语义审查 {yuan(o.spend.guard_review_month_cny)}
+              </Text>
+              {o.spend.override && (
+                <Text size={200}>
+                  临时放行中：<UntrustedText text={o.spend.override.reason} />
+                  {o.spend.override.expires_at && `，到 ${formatTime(o.spend.override.expires_at)}`}
+                  {o.spend.override.extra_cny !== null && `，额外 ${yuan(o.spend.override.extra_cny)}`}
+                </Text>
+              )}
+            </section>
+          )}
+        </div>
+
+        {/* 3. 权限模式按钮 + 向上浮层 */}
+        <div className={s.codexItemWrap}>
+          <button
+            type="button"
+            className={mergeClasses(s.codexBtn, openTool === 'permission' && s.codexBtnActive)}
+            aria-expanded={openTool === 'permission'}
+            onClick={() => setOpenTool((cur) => (cur === 'permission' ? null : 'permission'))}
+            data-testid="codex-permission-btn"
+          >
+            <Shield16Regular />
+            <span>{o.permission.mode === 'FullAccess' ? '全权限模式' : '沙箱模式'}</span>
+            <ChevronDown12Regular />
+          </button>
+
+          {openTool === 'permission' && (
+            <section className={s.codexPopover} data-testid="permission-section" aria-label="权限模式控制">
+              <div className={s.popoverHead}>
+                <span className={s.popoverTitle}>权限边界</span>
+              </div>
+              <PermissionModePanel permission={o.permission} fullAccessWitnessGap={o.full_access_witness_gap} />
+            </section>
+          )}
+        </div>
+
+        {/* 4. 虚拟桌面集成按钮 + 页内向上画中画浮层（不跳转页面） */}
+        <div className={s.codexVdWrap} data-testid="virtual-desktop-section">
+          {vdStatus?.active ? (
+            <div className={s.codexVdGroup}>
+              <span className={s.codexVdText}>
+                <Desktop16Regular />
+                <span data-testid="overview-vd-state">
+                  {vdStatus.paused ? '已暂停（Guard 拦截中）' : '运行中'}
                 </span>
-              ) : (
-                <span data-testid="audit-head">—</span>
-              ),
-            ],
-            [
-              '本机事件日志见证',
-              o.witness ? (
-                <span className={o.witness.forged_detected || o.witness.event_log !== 'ok' ? s.err : undefined} data-testid="event-log-witness-status">
-                  {o.witness.event_log === 'ok' ? '正常' : `异常（${o.witness.event_log}）`}
-                  {o.witness.forged_detected ? ' · 检测到伪造条目' : ''}
-                </span>
-              ) : (
-                '—'
-              ),
-            ],
-            [
-              '机外 HTTPS 见证',
-              o.witness ? (
-                <span data-testid="remote-witness-status">
-                  {o.witness.remote === 'ok'
-                    ? '正常'
-                    : o.witness.remote === 'failing'
-                      ? '推送异常'
-                      : '未配置'}
-                  {o.witness.remote_last_ok_at ? ` · 最近成功 ${formatTime(o.witness.remote_last_ok_at)}` : ''}
-                  {o.witness.pending_count > 0 ? ` · 待补发 ${o.witness.pending_count} 条` : ''}
-                </span>
-              ) : (
-                '—'
-              ),
-            ],
-            [
-              'UAC 基线',
-              o.uac_baseline ? (
-                <span className={o.uac_baseline.compliant ? undefined : s.err} data-testid="uac-baseline-status">
-                  {o.uac_baseline.compliant ? '已达标（始终通知 + 安全桌面）' : '未达标（请手动调至始终通知）'}
-                </span>
-              ) : (
-                '—'
-              ),
-            ],
-            [
-              'Guard 显式代理',
-              o.outbound_proxy?.configured && o.outbound_proxy.proxy_url ? (
-                <UntrustedText text={o.outbound_proxy.proxy_url} path showWarnings={false} />
-              ) : (
-                '未配置（直连）'
-              ),
-            ],
-          ]}
-        />
-      </Section>
-      <Section
-        title="虚拟桌面"
-        testId="virtual-desktop-section"
-        actions={
-          <Button size="small" appearance={vdStatus?.active ? 'primary' : 'secondary'} onClick={() => onOpen('virtual_desktop')}>
-            打开画中画
-          </Button>
-        }
-      >
-        <KeyValues
-          items={[
-            [
-              '会话状态',
-              <span data-testid="overview-vd-state">
-                {!vdStatus || !vdStatus.active ? '未启动' : vdStatus.paused ? '已暂停（Guard 拦截中）' : '运行中'}
-              </span>,
-            ],
-            [
-              '当前窗口',
-              vdStatus?.active && vdStatus.window_title ? (
-                <UntrustedText text={vdStatus.window_title} />
-              ) : vdStatus?.active && vdStatus.target_app ? (
-                <UntrustedText text={vdStatus.target_app} path showWarnings={false} />
-              ) : (
-                '—'
-              ),
-            ],
-          ]}
-        />
-      </Section>
+                <span aria-hidden="true">·</span>
+                {vdStatus.window_title ? (
+                  <UntrustedText text={vdStatus.window_title} />
+                ) : vdStatus.target_app ? (
+                  <UntrustedText text={vdStatus.target_app} path showWarnings={false} />
+                ) : (
+                  '虚拟桌面'
+                )}
+              </span>
+              <Button
+                size="small"
+                appearance="primary"
+                aria-expanded={openTool === 'vd'}
+                onClick={() => setOpenTool((cur) => (cur === 'vd' ? null : 'vd'))}
+                data-testid="codex-vd-btn"
+              >
+                {openTool === 'vd' ? '收起画中画' : '打开画中画'}
+              </Button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className={mergeClasses(s.codexBtn, openTool === 'vd' && s.codexBtnActive)}
+              aria-expanded={openTool === 'vd'}
+              onClick={() => setOpenTool((cur) => (cur === 'vd' ? null : 'vd'))}
+              data-testid="codex-vd-btn"
+            >
+              <Desktop16Regular />
+              <span>
+                虚拟桌面 · <span data-testid="overview-vd-state">未启动</span>
+              </span>
+              <ChevronDown12Regular />
+            </button>
+          )}
+
+          {openTool === 'vd' && (
+            <VirtualDesktopInlinePopover
+              status={vdStatus}
+              guardConnected={o.connections.guard}
+              onStatusChange={setVdStatus}
+              onClose={() => setOpenTool(null)}
+            />
+          )}
+        </div>
+      </div>
     </div>
+  );
+}
+
+function VirtualDesktopInlinePopover({
+  status,
+  guardConnected,
+  onStatusChange,
+  onClose,
+}: {
+  status: VirtualDesktopStatus | null;
+  guardConnected: boolean;
+  onStatusChange: (next: VirtualDesktopStatus) => void;
+  onClose: () => void;
+}) {
+  const s = useStyles();
+  const bridge = useBridge();
+  const act = useAction();
+  const [frame, setFrame] = useState<VirtualDesktopFrame | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    if (!guardConnected) {
+      setLoading(false);
+      return;
+    }
+    setLoadErr(null);
+    try {
+      const st = await bridge.call('vd.status', {});
+      onStatusChange(st);
+      if (st.active) {
+        const fr = await bridge.call('vd.frame', { max_width: 960 });
+        setFrame(fr);
+      } else {
+        setFrame(null);
+      }
+    } catch (e) {
+      setLoadErr(describeError(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [bridge, guardConnected, onStatusChange]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  useEffect(() => {
+    if (!guardConnected || !status?.active) return;
+    const timer = window.setInterval(() => {
+      void refresh();
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [guardConnected, status?.active, refresh]);
+
+  const active = status?.active ?? false;
+  const paused = status?.paused ?? false;
+  const imgSrc = resolveFrameImageSrc(frame);
+  const unsupportedSurface = isUiaUnsupportedSurface(status);
+  const lastActionText = formatLastActionText(status?.last_action ?? null);
+
+  return (
+    <section className={s.codexVdPopover} data-testid="vd-inline-popover" aria-label="虚拟桌面画中画">
+      <div className={s.popoverHead}>
+        <span className={s.popoverTitle}>
+          虚拟桌面 · {!active ? '未启动' : paused ? '已暂停' : '运行中'}
+        </span>
+        <div className={s.vdActions}>
+          <button type="button" className={s.textLinkBtn} disabled={loading || !guardConnected} onClick={() => void refresh()}>
+            刷新
+          </button>
+          <button type="button" className={s.textLinkBtn} onClick={onClose}>
+            收起
+          </button>
+        </div>
+      </div>
+
+      {loadErr && (
+        <Text size={200} className={s.err} role="alert">
+          读取虚拟桌面状态失败：{loadErr}
+        </Text>
+      )}
+
+      {unsupportedSurface && (
+        <MessageBar intent="warning" layout="multiline" data-testid="vd-uia-unsupported-alert">
+          <MessageBarBody>
+            该窗口属于自绘界面，当前无法通过无输入 UIA 操作；你可以通过下方画面查看当前状态，或在主桌面直接下新指令。
+          </MessageBarBody>
+        </MessageBar>
+      )}
+
+      {loading && !status ? (
+        <Spinner size="tiny" label="正在读取虚拟桌面状态…" />
+      ) : active ? (
+        <>
+          <div className={s.vdFrameBox}>
+            {imgSrc ? (
+              <img className={s.vdFrameImg} src={imgSrc} alt="虚拟桌面只读画面" data-testid="vd-preview-image" />
+            ) : (
+              <Text size={200} className={s.hint}>
+                暂无可展示的只读画面帧，可点击「刷新」拉取最新帧。
+              </Text>
+            )}
+          </div>
+          <div className={s.vdMetaList}>
+            {status?.window_title && (
+              <div>
+                窗口：<UntrustedText text={status.window_title} />
+              </div>
+            )}
+            {lastActionText && (
+              <div>
+                最近动作：<UntrustedText text={lastActionText} />
+              </div>
+            )}
+          </div>
+          <div className={s.vdActions}>
+            {!paused ? (
+              <Button
+                size="small"
+                appearance="primary"
+                disabled={act.busy}
+                onClick={async () => {
+                  const r = await act.run(() => bridge.call('vd.pause', { reason: '用户在控制台暂停虚拟桌面操作' }));
+                  if (r) await refresh();
+                }}
+              >
+                暂停 AI 操作
+              </Button>
+            ) : (
+              <Button
+                size="small"
+                appearance="primary"
+                disabled={act.busy}
+                onClick={async () => {
+                  const r = await act.run(() => bridge.call('vd.resume', {}));
+                  if (r) await refresh();
+                }}
+              >
+                恢复运行
+              </Button>
+            )}
+            <Button
+              size="small"
+              appearance="secondary"
+              disabled={act.busy}
+              onClick={async () => {
+                const r = await act.run(() => bridge.call('vd.stop', { reason: '用户在控制台强制关闭虚拟桌面' }));
+                if (r) await refresh();
+              }}
+            >
+              强制关闭虚拟桌面
+            </Button>
+          </div>
+          {act.error && (
+            <Text size={200} className={s.err} role="alert">
+              操作失败：{act.error}
+            </Text>
+          )}
+        </>
+      ) : (
+        <div className={s.vdFrameBox} data-testid="vd-inline-empty">
+          <Text size={200} className={s.hint}>
+            当前没有活跃的虚拟桌面会话。闲思操作桌面程序时会在隐藏桌面运行，绝不切换你的主桌面或抢占键鼠。
+          </Text>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function UntrustedParagraphs({ text }: { text: string }) {
+  const s = useStyles();
+  const lines = text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((line) => line.trim().length > 0);
+  if (lines.length === 0) return <UntrustedText text={text} />;
+  return (
+    <div className={s.paragraphs}>
+      {lines.map((line, i) => (
+        <p key={i} className={s.paragraph}>
+          <UntrustedText text={line} />
+        </p>
+      ))}
+    </div>
+  );
+}
+
+function ChronicleSection({
+  overview,
+  pendingCommand,
+  onPendingResolved,
+  onQuickPrompt,
+}: {
+  overview: Overview;
+  pendingCommand?: PendingCommandState | null;
+  onPendingResolved?: (commandId: string) => void;
+  onQuickPrompt?: (text: string) => void;
+}) {
+  const s = useStyles();
+  const bridge = useBridge();
+  const [cycles, setCycles] = useState<Cycle[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [expandedCycles, setExpandedCycles] = useState<Record<string, boolean>>({});
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const prevTurnCountRef = useRef<number | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await bridge.call('journal.list', { limit: 20 });
+      setCycles(res.cycles);
+      setErr(null);
+    } catch (e) {
+      setErr(describeError(e));
+    }
+  }, [bridge]);
+
+  useEffect(() => {
+    void load();
+  }, [load, pendingCommand?.commandId]);
+
+  useBridgeEvent('journal.appended', () => {
+    void load();
+  });
+
+  const turns = useMemo(() => buildActivityTimeline(cycles ?? []), [cycles]);
+
+  const pendingMatched =
+    pendingCommand?.commandId != null &&
+    turns.some((t) => t.cycleId === pendingCommand.commandId && (t.replyText !== null || t.status !== 'running'));
+
+  useEffect(() => {
+    if (pendingMatched && pendingCommand?.commandId) {
+      onPendingResolved?.(pendingCommand.commandId);
+    }
+  }, [pendingMatched, pendingCommand?.commandId, onPendingResolved]);
+
+  const showPendingEntry = pendingCommand != null && !pendingMatched;
+
+  useEffect(() => {
+    if (!cycles) return;
+    const prev = prevTurnCountRef.current;
+    prevTurnCountRef.current = turns.length;
+    if ((prev !== null && turns.length > prev) || showPendingEntry) {
+      bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
+    }
+  }, [cycles, turns.length, showPendingEntry]);
+
+  const toggleThinking = (cycleId: string) => {
+    setExpandedCycles((prev) => ({ ...prev, [cycleId]: !prev[cycleId] }));
+  };
+
+  const coreUp = overview.connections.core;
+  const alarm = overview.next_alarm;
+
+  return (
+    <section className={s.chronicleSection} data-testid="conversation-section">
+      <div className={s.sectionHead}>
+        <h2 className={s.sectionHeading}>动态</h2>
+      </div>
+
+      {err && (
+        <Text size={200} className={s.err} role="alert">
+          读取动态纪要失败：{err}
+        </Text>
+      )}
+      {!cycles && !err && <Spinner size="tiny" label="正在读取最近动态…" />}
+
+      {cycles && (
+        <div className={s.timelineFeed} data-testid="conversation-feed" aria-live="polite">
+          {turns.length === 0 && !showPendingEntry && (
+            <div className={s.emptyChronicle} data-testid="conversation-empty">
+              {coreUp
+                ? '暂无近期动态，闲思正在安静待命；你可以在下方留一句指令随时唤醒它。'
+                : '大脑当前未运行（安全模式），恢复后即可看到自主活动与回复纪要。'}
+            </div>
+          )}
+
+          {turns.map((turn) => {
+            const stamp = (turn.replyAt ? formatTime(turn.replyAt) : formatTime(turn.startedAt)).slice(11);
+            const isOpen = Boolean(expandedCycles[turn.cycleId]);
+            return (
+              <article key={turn.cycleId} className={s.timelineEntry} data-testid={`conversation-turn-${turn.cycleId}`}>
+                <time className={s.entryTime}>{stamp}</time>
+                <div className={s.entryBody}>
+                  {turn.wakeSource === 'user_command' && turn.userText ? (
+                    <div className={s.userNote} data-testid={`conversation-user-${turn.cycleId}`}>
+                      <span className={s.userNoteLabel}>你的指令</span>
+                      <div className={s.userNoteText}>
+                        <UntrustedParagraphs text={turn.userText} />
+                      </div>
+                    </div>
+                  ) : turn.userText ? (
+                    <div className={s.wakeCue}>
+                      <span className={s.wakeSourceTag}>{WAKE_SOURCE_LABELS[turn.wakeSource]}</span>
+                      <span aria-hidden="true">·</span>
+                      <UntrustedText text={turn.userText} />
+                    </div>
+                  ) : null}
+
+                  <div className={s.replyProse} data-testid={`conversation-reply-${turn.cycleId}`}>
+                    {turn.replyText ? (
+                      <UntrustedParagraphs text={turn.replyText} />
+                    ) : turn.status === 'running' ? (
+                      <span className={s.thinkingRow}>
+                        <Spinner size="extra-tiny" />
+                        <span>闲思正在处理中…</span>
+                      </span>
+                    ) : turn.status === 'yielded' ? (
+                      <Text className={s.hint}>你在打游戏时已自动让路并暂存进度。</Text>
+                    ) : turn.status === 'interrupted' ? (
+                      <Text className={s.hint}>本轮行动已中断。</Text>
+                    ) : turn.status === 'failed' ? (
+                      <Text className={s.hint}>本轮周期执行失败。</Text>
+                    ) : (
+                      <Text className={s.hint}>本次周期未产生文本回复。</Text>
+                    )}
+                  </div>
+
+                  {turn.steps.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        className={mergeClasses(s.thinkingToggle, isOpen && s.thinkingToggleOpen)}
+                        aria-expanded={isOpen}
+                        onClick={() => toggleThinking(turn.cycleId)}
+                        data-testid={`thinking-toggle-${turn.cycleId}`}
+                      >
+                        {isOpen ? <ChevronDown12Regular /> : <ChevronRight12Regular />}
+                        <span>
+                          思考过程 · {turn.steps.length} 步
+                          {turn.toolCalls > 0 ? ` · ${turn.toolCalls} 次工具` : ''}
+                          {turn.status !== 'completed' ? ` · ${CYCLE_STATUS_LABELS[turn.status]}` : ''}
+                        </span>
+                      </button>
+
+                      {isOpen && (
+                        <div className={s.thinkingPanel} data-testid={`thinking-panel-${turn.cycleId}`}>
+                          <ol className={s.thinkingStepList}>
+                            {turn.steps.map((st, idx) => {
+                              const cleaned = st.phase === 'reply' ? cleanReplyText(st.summary) || st.summary : st.summary;
+                              return (
+                                <li key={idx} className={s.thinkingStep}>
+                                  <div className={s.thinkingStepHead}>
+                                    <span className={s.thinkingStepTime}>{formatTime(st.at).slice(11)}</span>
+                                    <span className={s.thinkingPhase}>{PHASE_LABELS[st.phase] ?? st.phase}</span>
+                                    <span>
+                                      <UntrustedText text={cleaned} multiline />
+                                    </span>
+                                  </div>
+                                  {st.tool_call && (
+                                    <div className={s.thinkingToolBox}>
+                                      <strong>{toolLabel(st.tool_call.tool)}</strong>（{st.tool_call.tool}）{' '}
+                                      <UntrustedText text={st.tool_call.args_summary} path /> →{' '}
+                                      <span className={st.tool_call.ok ? s.thinkingToolOk : s.thinkingToolErr}>
+                                        {st.tool_call.result_code}
+                                      </span>
+                                      {st.tool_call.result_summary && (
+                                        <>
+                                          {' · '}
+                                          <UntrustedText text={st.tool_call.result_summary} />
+                                        </>
+                                      )}
+                                      {st.tool_call.card_id && <> · 卡片 {st.tool_call.card_id}</>}
+                                    </div>
+                                  )}
+                                </li>
+                              );
+                            })}
+                          </ol>
+                          <div className={s.thinkingFootnote}>
+                            周期 {turn.cycleId} · {formatTime(turn.startedAt)} — {turn.endedAt ? formatTime(turn.endedAt) : '进行中'} · 花费 {yuan(turn.costCny)}
+                            {turn.alarmSet && (
+                              <>
+                                {' · 定闹钟 '}
+                                {formatTime(turn.alarmSet.at)}（<UntrustedText text={turn.alarmSet.reason} />）
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+
+          {showPendingEntry && (
+            <article className={s.timelineEntry} data-testid="conversation-pending">
+              <time className={s.entryTime}>此刻</time>
+              <div className={s.entryBody}>
+                <div className={s.userNote}>
+                  <span className={s.userNoteLabel}>你的指令</span>
+                  <div className={s.userNoteText}>
+                    <UntrustedParagraphs text={pendingCommand.text} />
+                  </div>
+                </div>
+                <div className={s.thinkingRow}>
+                  <Spinner size="tiny" />
+                  <span>
+                    {pendingCommand.phase === 'sending'
+                      ? '正在发送你的指令…'
+                      : '已收到指令，闲思正在思考并整理回复…'}
+                  </span>
+                </div>
+              </div>
+            </article>
+          )}
+
+          {/* 睡觉前留下的闹钟：自然写进动态最后一条 */}
+          <article className={s.alarmEntry} data-testid="alarm-section" aria-label="下次唤醒闹钟">
+            <time className={s.entryTime}>{alarm ? formatTime(alarm.at).slice(11) : '—'}</time>
+            <div className={s.entryBody}>
+              <div className={s.alarmLead}>
+                <Clock16Regular />
+                <span>{alarm ? '留好闹钟，准备休息' : '下次唤醒'}</span>
+              </div>
+              {alarm ? (
+                <>
+                  <div className={s.alarmReason}>
+                    <UntrustedText text={alarm.reason} multiline />
+                  </div>
+                  <div className={s.alarmClock}>下次醒来：{formatTime(alarm.at)}</div>
+                </>
+              ) : (
+                <Text size={200} className={s.hint}>
+                  {overview.life.state === 'awake'
+                    ? '正醒着，这个周期结束时会定下下一个闹钟。'
+                    : overview.activity_mode === 'paused' || overview.activity_mode === 'respond_only'
+                      ? '不自主唤醒（暂停或仅响应）。'
+                      : overview.spend.autonomous_paused
+                        ? '花费触顶，自主唤醒已暂停。'
+                        : '当前没有设定闹钟。'}
+                </Text>
+              )}
+            </div>
+          </article>
+
+          <div ref={bottomRef} />
+        </div>
+      )}
+
+      {onQuickPrompt && coreUp && (
+        <div className={s.quickBar} data-testid="quick-prompts">
+          <span className={s.quickLabel}>顺手吩咐：</span>
+          {QUICK_PROMPTS.map((prompt) => (
+            <button key={prompt} type="button" className={s.quickLink} onClick={() => onQuickPrompt(prompt)}>
+              {prompt}
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -360,37 +1397,46 @@ function Meter({ label, used, name, o }: { label: string; used: number; name: Sp
   return (
     <div className={s.meter} data-testid={`meter-${name}`}>
       <div className={s.meterHead}>
-        <Text>
+        <span>
           {label} {yuan(used)}
-        </Text>
-        <Text className={capped ? s.err : s.hint}>
+        </span>
+        <span className={capped ? s.err : s.hint}>
           {t.enabled ? `${THRESHOLD_LABELS[name]} ${yuan(t.limit_cny)}` : `${THRESHOLD_LABELS[name]}：已关闭`}
           {capped && '（已触顶）'}
-        </Text>
+        </span>
       </div>
-      {t.enabled && <ProgressBar value={ratio} color={capped ? 'error' : ratio >= 0.8 ? 'warning' : 'brand'} thickness="large" />}
+      {t.enabled && (
+        <div className={s.thinTrack}>
+          <div
+            className={mergeClasses(
+              s.thinFill,
+              capped ? s.thinFillDanger : ratio >= 0.8 ? s.thinFillWarn : undefined,
+            )}
+            style={{ width: `${Math.max(ratio * 100, used > 0 ? 3 : 0)}%` }}
+          />
+        </div>
+      )}
     </div>
   );
 }
 
-function ActivityModeSelect({ mode, coreUp }: { mode: ActivityMode; coreUp: boolean }) {
+function ActivityModeCompact({ mode, coreUp }: { mode: ActivityMode; coreUp: boolean }) {
   const s = useStyles();
   const bridge = useBridge();
   const act = useAction();
   return (
-    <div className={s.meter}>
-      <Text size={200} className={s.hint}>
-        活动模式（和权限模式是两个独立的开关）
-      </Text>
+    <div className={s.codexSelectWrap}>
       <Select
+        size="small"
         value={mode}
         disabled={!coreUp || act.busy}
         aria-label="活动模式"
+        title={ACTIVITY_HINTS[mode]}
         onChange={(_, d) => void act.run(() => bridge.call('activity.set', { mode: d.value as ActivityMode }))}
       >
         {(Object.keys(ACTIVITY_LABELS) as ActivityMode[]).map((m) => (
           <option key={m} value={m}>
-            {ACTIVITY_LABELS[m]}：{ACTIVITY_HINTS[m]}
+            {ACTIVITY_LABELS[m]}
           </option>
         ))}
       </Select>
@@ -422,9 +1468,9 @@ function AlertsAndBreakers({ o, onOpen }: { o: Overview; onOpen: (p: PageName) =
   };
 
   const hasForged = o.witness?.forged_detected === true;
-  const hasUacIssue = o.uac_baseline != null && !o.uac_baseline.compliant;
-  const hasServiceAlert = !!o.guard_service_alert;
-  const hasWitnessGap = o.full_access_witness_gap === true;
+  const hasUacIssue = o.uac_baseline?.compliant === false;
+  const hasServiceAlert = Boolean(o.guard_service_alert);
+  const hasWitnessGap = o.full_access_witness_gap === true && o.permission.mode === 'FullAccess';
 
   const items =
     o.breakers.length +
@@ -440,7 +1486,7 @@ function AlertsAndBreakers({ o, onOpen }: { o: Overview; onOpen: (p: PageName) =
   if (items === 0) return null;
 
   return (
-    <div className={`${s.wide} ${s.list}`} data-testid="alerts">
+    <div className={s.list} data-testid="alerts">
       {hasServiceAlert && (
         <MessageBar intent="error" layout="multiline" data-testid="guard-service-alert">
           <MessageBarBody>
@@ -453,7 +1499,17 @@ function AlertsAndBreakers({ o, onOpen }: { o: Overview; onOpen: (p: PageName) =
         <MessageBar intent="error" layout="multiline" data-testid="forged-witness-alert">
           <MessageBarBody>
             <MessageBarTitle>安全警报：检测到伪造的事件日志见证条目</MessageBarTitle>
-            Windows「应用程序」事件日志中出现未通过 Guard 服务独占 MAC 验签的伪造见证记录。真链头未被污染，但说明本机存在试图伪造或干扰审计见证的进程，请立即排查。
+            Windows「应用程序」事件日志中出现未通过 Guard 服务独占 MAC 验签的伪造见证记录。真链头
+            {o.audit_head && (
+              <>
+                （
+                <span className={s.mono} data-testid="audit-head">
+                  #{o.audit_head.seq} · {o.audit_head.short_hash}
+                </span>
+                ）
+              </>
+            )}
+            未被污染，但说明本机存在试图伪造或干扰审计见证的进程，请立即排查。
           </MessageBarBody>
         </MessageBar>
       )}
@@ -541,7 +1597,7 @@ function AlertsAndBreakers({ o, onOpen }: { o: Overview; onOpen: (p: PageName) =
         <MessageBar
           key={a.id}
           intent={a.kind === 'free_zone_size_warning' ? 'info' : 'warning'}
-          layout="multiline"
+          layout={a.kind === 'free_zone_size_warning' ? 'multiline' : 'auto'}
           data-testid={a.kind === 'free_zone_size_warning' ? 'free-zone-size-warning' : undefined}
         >
           <MessageBarBody>
@@ -639,12 +1695,3 @@ function AlertsAndBreakers({ o, onOpen }: { o: Overview; onOpen: (p: PageName) =
     </div>
   );
 }
-
-const ALERT_LABELS: Record<string, string> = {
-  card_reminder: '卡片 14 天没处理',
-  breaker_tripped: '熔断',
-  integrity: '完整性',
-  recycle_unverified: '没能证实进了回收站',
-  snapshot_purge_failed: '快照清理失败',
-  free_zone_size_warning: '自由区容量提醒',
-};

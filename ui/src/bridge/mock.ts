@@ -16,6 +16,7 @@ import {
   type ReviewerConfig,
   type SpendStatus,
   type SpendThresholdName,
+  type ThinkingEffort,
 } from './contract';
 import { buildScenario, emptyReviewer, emptyWitness, type MockData, type ScenarioName } from './scenarios';
 
@@ -344,6 +345,10 @@ export class MockBridge implements Bridge {
         if (typeof text !== 'string' || !text.trim()) this.fail('invalid_params', '指令不能为空');
         const id = `C-${this.nextCycle++}`;
         const at = this.now().toISOString();
+        const trimmed = text.trim();
+        const replyBody =
+          `收到你的指令「${trimmed.slice(0, 80)}${trimmed.length > 80 ? '…' : ''}」。` +
+          (o.activity_mode === 'paused' ? '\n\n当前处于暂停模式，但你的指令已照常处理，完成后会继续保持暂停。' : '\n\n（模拟回复）我已记录需求并检查当前状态；若涉及文件删除或越权操作，会先生成待确认卡片请你审批。');
         const cycle: Cycle = {
           cycle_id: id,
           wake_source: 'user_command',
@@ -356,7 +361,9 @@ export class MockBridge implements Bridge {
           alarm_set: null,
           steps: [
             { at, phase: 'wake', summary: '你的指令' + (o.activity_mode === 'paused' ? '（暂停中照常执行，执行完回到暂停）' : '') },
-            { at, phase: 'commit', summary: '（模拟）收到，已记下。' },
+            { at, phase: 'reply', summary: `${replyBody}\nSLEEP` },
+            { at, phase: 'commit', summary: 'llm_tool_loop' },
+            { at, phase: 'sleep', summary: 'SLEEP' },
           ],
         };
         this.data.cycles.unshift(cycle);
@@ -613,6 +620,16 @@ export class MockBridge implements Bridge {
           case 'keep':
             break;
         }
+        if (cfg.thinking_effort !== undefined && !['default', 'none', 'low', 'medium', 'high'].includes(cfg.thinking_effort)) {
+          this.fail('invalid_params', 'thinking_effort 必须是 default / none / low / medium / high');
+        }
+        const optionalPrices = [cfg.price.cached_input_per_mtok_cny, cfg.price.reasoning_output_per_mtok_cny];
+        for (const pv of optionalPrices) {
+          if (pv !== undefined && pv !== null && (typeof pv !== 'number' || !Number.isFinite(pv) || pv < 0 || pv > 100_000)) {
+            this.fail('invalid_params', '可选单价必须是 0–100000 之间的数字');
+          }
+        }
+        const thinkingEffort: ThinkingEffort = cfg.thinking_effort ?? 'default';
         this.data.models.tiers[tier] = {
           protocol: cfg.protocol,
           base_url: cfg.base_url,
@@ -621,8 +638,36 @@ export class MockBridge implements Bridge {
           key_env_var: envVar,
           price: clone(cfg.price),
           use_system_proxy: cfg.use_system_proxy,
+          thinking_effort: thinkingEffort,
         };
         return this.data.models;
+      }
+      case 'models.fetch': {
+        this.coreReady();
+        const protocol = p.protocol;
+        const baseUrl = p.base_url;
+        if (protocol !== 'openai_compatible' && protocol !== 'anthropic') {
+          this.fail('invalid_params', 'protocol 必须是 openai_compatible 或 anthropic');
+        }
+        if (typeof baseUrl !== 'string' || !mockBackendUrlOk(baseUrl, false)) {
+          return {
+            ok: false,
+            models: [],
+            error: 'base_url: only https, or http on loopback (127.0.0.1, ::1, localhost)',
+          };
+        }
+        const lower = baseUrl.toLowerCase();
+        let models: string[];
+        if (protocol === 'anthropic') {
+          models = ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-3-5'];
+        } else if (lower.includes('deepseek')) {
+          models = ['deepseek-chat', 'deepseek-reasoner'];
+        } else if (lower.includes('127.0.0.1') || lower.includes('localhost') || lower.includes('[::1]')) {
+          models = ['qwen2.5:14b', 'deepseek-r1:14b', 'llama3.3:70b'];
+        } else {
+          models = ['gpt-4.1', 'gpt-4.1-mini', 'o4-mini', 'deepseek-chat', 'deepseek-reasoner'];
+        }
+        return { ok: true, models };
       }
       case 'reviewer.get':
         this.guardReady();
@@ -1065,6 +1110,7 @@ export class MockBridge implements Bridge {
         const idx = this.data.autoRules.findIndex((r) => r.rule_id === p.rule_id);
         if (idx < 0) this.fail('rule_not_found', '未找到指定自动放行规则');
         const [removed] = this.data.autoRules.splice(idx, 1);
+        if (!removed) this.fail('rule_not_found', '未找到指定自动放行规则');
         const nowIso = this.now().toISOString();
         return { ok: true, rule_id: removed.rule_id, deleted: true, updated_at: nowIso };
       }
@@ -1110,7 +1156,8 @@ export class MockBridge implements Bridge {
         if (typeof p.commit !== 'string' || !/^[0-9a-fA-F]{7,40}$/.test(p.commit)) {
           this.fail('invalid_params', 'commit must be 7..40 hex chars');
         }
-        const target = this.data.memoryHistory.find((h) => h.commit === p.commit || h.commit.startsWith(p.commit));
+        const commit = p.commit;
+        const target = this.data.memoryHistory.find((h) => h.commit === commit || h.commit.startsWith(commit));
         if (!target) this.fail('commit_not_found', '未找到指定历史提交');
         const nowIso = this.now().toISOString();
         const newCommit = `f0${String(this.nextDecision++).padStart(5, '0')}a1b2c3d4`;

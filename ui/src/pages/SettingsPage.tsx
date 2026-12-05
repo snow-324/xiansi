@@ -16,6 +16,7 @@ import {
 import { useEffect, useState } from 'react';
 import type {
   ModelKeyUpdate,
+  ModelPrice,
   ModelProtocol,
   ModelSettings,
   ModelTierConfig,
@@ -23,12 +24,13 @@ import type {
   Overview,
   SpendLimits,
   SpendThresholdName,
+  ThinkingEffort,
 } from '../bridge/contract';
 import { rawError, type RawError } from '../bridge/client';
 import { useAction, useBridge } from '../bridge/react';
 import { BackendError } from '../components/BackendError';
 import { KeyValues, Section } from '../components/Section';
-import { formatTime, THRESHOLD_LABELS, TIER_LABELS, yuan } from '../format';
+import { formatTime, THINKING_EFFORT_LABELS, THRESHOLD_LABELS, TIER_LABELS, yuan } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
 import { checkBaseUrl } from '../validation/baseUrl';
 import { AutoRulesSettings } from './AutoRulesSettings';
@@ -37,29 +39,132 @@ import { NetProxyRulesSettings } from './NetProxyRulesSettings';
 import { ReviewerSettings } from './ReviewerSettings';
 import { WitnessAndProxySettings } from './WitnessAndProxySettings';
 
+const JUMP_ITEMS = [
+  { id: 'sec-models', label: '模型接口' },
+  { id: 'sec-spend', label: '花费上限' },
+  { id: 'sec-reviewer', label: '安全审查' },
+  { id: 'sec-network', label: '见证与代理' },
+  { id: 'sec-automation', label: '游戏与规则' },
+  { id: 'sec-delete', label: '删除设置' },
+] as const;
+
 const useStyles = makeStyles({
-  col: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalM },
+  col: { display: 'flex', flexDirection: 'column', gap: '28px' },
+  jumpNav: {
+    position: 'sticky',
+    top: 0,
+    zIndex: 5,
+    display: 'flex',
+    alignItems: 'center',
+    gap: '4px',
+    flexWrap: 'wrap',
+    padding: '6px 0 8px 0',
+    backgroundColor: tokens.colorNeutralBackground2,
+  },
+  jumpLabel: {
+    fontSize: '12px',
+    color: tokens.colorNeutralForeground3,
+    marginRight: '6px',
+  },
+  jumpBtn: {
+    borderRadius: '8px',
+    fontSize: '12px',
+  },
+  anchorGroup: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '24px',
+    scrollMarginTop: '56px',
+  },
   row: { display: 'flex', gap: tokens.spacingHorizontalM, alignItems: 'flex-end', flexWrap: 'wrap' },
-  narrow: { width: '140px' },
-  wide: { minWidth: '320px', flexGrow: 1 },
+  narrow: { width: '148px', fontVariantNumeric: 'tabular-nums' },
+  wide: { minWidth: '300px', flexGrow: 1 },
+  modelField: { minWidth: '280px', flexGrow: 1 },
+  modelInputRow: { display: 'flex', gap: tokens.spacingHorizontalS, alignItems: 'center', flexWrap: 'wrap' },
+  modelInput: { flexGrow: 1, minWidth: '180px' },
   hint: { color: tokens.colorNeutralForeground3 },
   err: { color: tokens.colorPaletteRedForeground1 },
   ok: { color: tokens.colorPaletteGreenForeground1 },
-  form: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalS, maxWidth: '720px' },
+  form: { display: 'flex', flexDirection: 'column', gap: '20px', maxWidth: '840px' },
+  subPanel: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: tokens.spacingVerticalS,
+    paddingTop: '14px',
+    borderTop: `1px solid ${tokens.colorNeutralStroke3}`,
+  },
+  subTitle: {
+    fontSize: '12px',
+    letterSpacing: '0.04em',
+    fontWeight: tokens.fontWeightSemibold,
+    color: tokens.colorNeutralForeground3,
+  },
+  priceGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
+    gap: tokens.spacingHorizontalM,
+    alignItems: 'start',
+  },
+  priceInput: { width: '100%', fontVariantNumeric: 'tabular-nums' },
+  effortSelect: { minWidth: '220px' },
 });
 
 export function SettingsPage({ overview }: { overview: Overview | null }) {
   const s = useStyles();
+  const [activeAnchor, setActiveAnchor] = useState<string>('sec-models');
+
+  const jumpTo = (id: string) => {
+    setActiveAnchor(id);
+    const el = document.getElementById(id);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
+
   return (
     <div className={s.col}>
-      <SpendSettings overview={overview} />
-      <ModelSettingsSection />
-      <ReviewerSettings />
-      <WitnessAndProxySettings />
-      <NetProxyRulesSettings />
-      <GamesSettings />
-      <AutoRulesSettings />
-      {overview && <GuardSettings preQuarantine={overview.pre_quarantine} />}
+      <nav className={s.jumpNav} aria-label="设置分类快速跳转" data-testid="settings-jump-nav">
+        <span className={s.jumpLabel}>快速定位：</span>
+        {JUMP_ITEMS.map((item) => (
+          <Button
+            key={item.id}
+            size="small"
+            appearance={activeAnchor === item.id ? 'primary' : 'subtle'}
+            className={s.jumpBtn}
+            onClick={() => jumpTo(item.id)}
+          >
+            {item.label}
+          </Button>
+        ))}
+      </nav>
+
+      <div id="sec-models" className={s.anchorGroup}>
+        <ModelSettingsSection />
+      </div>
+
+      <div id="sec-spend" className={s.anchorGroup}>
+        <SpendSettings overview={overview} />
+      </div>
+
+      <div id="sec-reviewer" className={s.anchorGroup}>
+        <ReviewerSettings />
+      </div>
+
+      <div id="sec-network" className={s.anchorGroup}>
+        <WitnessAndProxySettings />
+        <NetProxyRulesSettings />
+      </div>
+
+      <div id="sec-automation" className={s.anchorGroup}>
+        <GamesSettings />
+        <AutoRulesSettings />
+      </div>
+
+      {overview && (
+        <div id="sec-delete" className={s.anchorGroup}>
+          <GuardSettings preQuarantine={overview.pre_quarantine} />
+        </div>
+      )}
     </div>
   );
 }
@@ -92,10 +197,7 @@ function SpendSettings({ overview }: { overview: Overview | null }) {
   };
 
   return (
-    <Section title="花费上限" testId="spend-settings">
-      <Text size={200} className={s.hint}>
-        三道阈值都可以单独关闭，改了立即生效。触顶后暂停自主唤醒并提醒你；你的指令照常执行，同样计费。
-      </Text>
+    <Section title="花费上限" subtitle="三道阈值单独开关、改完即生效；触顶只停自主唤醒，你的指令照常执行" testId="spend-settings">
       {NAMES.map((n) => {
         const t = limits[n];
         const v = parse(draft[n]);
@@ -220,6 +322,7 @@ function OverrideControl({ overview }: { overview: Overview }) {
 // ============================================================================ 模型接口
 
 const TIERS: ModelTierName[] = ['triage', 'main', 'deep'];
+const THINKING_EFFORTS: ThinkingEffort[] = ['default', 'none', 'low', 'medium', 'high'];
 
 function ModelSettingsSection() {
   const s = useStyles();
@@ -236,9 +339,13 @@ function ModelSettingsSection() {
   }, [bridge]);
 
   return (
-    <Section title="大脑的模型接口" testId="model-settings">
+    <Section
+      title="大脑的模型接口"
+      subtitle="只填一档时其他档位自动共用；Key 使用 Windows DPAPI 加密保存，永不回显"
+      testId="model-settings"
+    >
       <Text size={200} className={s.hint}>
-        大脑（Core）用的三档模型。首次启动全部为空，没配置时只运行规则引擎。只填一档时，其他档位共用它。Key 用 Windows DPAPI 加密保存，界面上永远不显示已保存的 Key。审查模型不在这里，见下面单独一块。
+        首次启动全部为空，未配置时只运行规则引擎。Guard 语义审查模型不在这里，见下方「安全审查」。
       </Text>
       <BackendError error={err} prefix="读取失败" />
       {!models && !err && <Spinner size="tiny" />}
@@ -269,6 +376,9 @@ interface TierDraft {
   keyEnv: string;
   priceIn: string;
   priceOut: string;
+  priceCachedIn: string;
+  priceReasoningOut: string;
+  thinkingEffort: ThinkingEffort;
   proxy: boolean;
 }
 
@@ -282,8 +392,19 @@ function draftFrom(c: ModelTierConfig | null): TierDraft {
     keyEnv: c?.key_env_var ?? '',
     priceIn: String(c?.price.input_per_mtok_cny ?? 0),
     priceOut: String(c?.price.output_per_mtok_cny ?? 0),
+    priceCachedIn: c?.price.cached_input_per_mtok_cny != null ? String(c.price.cached_input_per_mtok_cny) : '',
+    priceReasoningOut: c?.price.reasoning_output_per_mtok_cny != null ? String(c.price.reasoning_output_per_mtok_cny) : '',
+    thinkingEffort: c?.thinking_effort ?? 'default',
     proxy: c?.use_system_proxy ?? false,
   };
+}
+
+function parseOptionalPrice(raw: string): { ok: true; value: number | null } | { ok: false } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  const n = Number(trimmed);
+  if (Number.isFinite(n) && n >= 0 && n <= 100_000) return { ok: true, value: n };
+  return { ok: false };
 }
 
 const KEY_STATUS: Record<ModelTierConfig['key_status'], string> = {
@@ -299,18 +420,31 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
   const [err, setErr] = useState<RawError | null>(null);
   const [d, setD] = useState<TierDraft>(() => draftFrom(config));
   const [saved, setSaved] = useState(false);
+  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchStatus, setFetchStatus] = useState<{ ok: boolean; text: string } | null>(null);
+
   const set = <K extends keyof TierDraft>(k: K, v: TierDraft[K]) => {
     // 换成别的 Key 处理方式时，已经敲进去的 Key 立即丢掉（不藏在看不见的状态里）
     setD((x) => ({ ...x, [k]: v, ...(k === 'keyAction' && v !== 'set' ? { keyValue: '' } : {}) }));
+    if (k === 'protocol' || k === 'base_url') {
+      setFetchedModels([]);
+      setFetchStatus(null);
+    }
     setSaved(false);
   };
 
   const priceIn = Number(d.priceIn);
   const priceOut = Number(d.priceOut);
+  const priceInOk = d.priceIn.trim().length > 0 && Number.isFinite(priceIn) && priceIn >= 0 && priceIn <= 100_000;
+  const priceOutOk = d.priceOut.trim().length > 0 && Number.isFinite(priceOut) && priceOut >= 0 && priceOut <= 100_000;
+  const cachedIn = parseOptionalPrice(d.priceCachedIn);
+  const reasoningOut = parseOptionalPrice(d.priceReasoningOut);
+
   // 第 3 条：只允许 https，http 只允许本机回环（控制台这一处自己查，Shell 和 Core 另外各查一遍）
   const url = checkBaseUrl(d.base_url);
   const keyOk = d.keyAction === 'set' ? d.keyValue.length > 0 : d.keyAction === 'env' ? /^[A-Za-z_][A-Za-z0-9_]*$/.test(d.keyEnv) : true;
-  const valid = url.ok && d.model.trim().length > 0 && priceIn >= 0 && priceOut >= 0 && keyOk;
+  const valid = url.ok && d.model.trim().length > 0 && priceInOk && priceOutOk && cachedIn.ok && reasoningOut.ok && keyOk;
 
   const run = async <T,>(fn: () => Promise<T>): Promise<T | undefined> => {
     setBusy(true);
@@ -325,12 +459,53 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
     }
   };
 
+  const fetchModels = async () => {
+    if (!url.ok || fetchingModels) return;
+    setFetchingModels(true);
+    setFetchStatus(null);
+    try {
+      const res = await bridge.call('models.fetch', {
+        protocol: d.protocol,
+        base_url: url.value,
+        ...(d.keyAction === 'set' && d.keyValue.length > 0 ? { api_key: d.keyValue } : {}),
+        tier,
+        use_system_proxy: d.proxy,
+      });
+      if (!res.ok) {
+        setFetchedModels([]);
+        setFetchStatus({
+          ok: false,
+          text: res.error?.trim() || '获取模型列表失败，请检查接口地址、协议和 Key，或直接在上方手填模型名。',
+        });
+        return;
+      }
+      const unique = Array.from(new Set(res.models.map((m) => m.trim()).filter((m) => m.length > 0)));
+      setFetchedModels(unique);
+      if (unique.length === 0) {
+        setFetchStatus({ ok: false, text: '接口返回了空列表，请直接在上方手填模型名。' });
+      } else {
+        setFetchStatus({ ok: true, text: `已获取 ${unique.length} 个模型，可下拉选择，也可以继续手填。` });
+      }
+    } catch (e) {
+      setFetchedModels([]);
+      setFetchStatus({ ok: false, text: rawError(e).message });
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
   const save = async () => {
     const key: ModelKeyUpdate =
       d.keyAction === 'set' ? { action: 'set', value: d.keyValue } : d.keyAction === 'env' ? { action: 'env', env_var: d.keyEnv } : { action: d.keyAction };
     // 无论成功与否，Key 都立即从表单里清掉（不留在界面状态里）
     setD((x) => ({ ...x, keyValue: '' }));
-    if (!valid || !url.ok) return; // 前端再拦一次
+    if (!valid || !url.ok || !cachedIn.ok || !reasoningOut.ok) return; // 前端再拦一次
+    const price: ModelPrice = {
+      input_per_mtok_cny: priceIn,
+      output_per_mtok_cny: priceOut,
+      cached_input_per_mtok_cny: cachedIn.value,
+      reasoning_output_per_mtok_cny: reasoningOut.value,
+    };
     const r = await run(() =>
       bridge.call('models.set', {
         tier,
@@ -339,7 +514,8 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
           base_url: url.value,
           model: d.model.trim(),
           key,
-          price: { input_per_mtok_cny: priceIn, output_per_mtok_cny: priceOut },
+          price,
+          thinking_effort: d.thinkingEffort,
           use_system_proxy: d.proxy,
         },
       }),
@@ -356,64 +532,190 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
     if (r) {
       onSaved(r);
       setD(draftFrom(null));
+      setFetchedModels([]);
+      setFetchStatus(null);
     }
   };
 
   return (
     <div className={s.form} data-testid={`tier-form-${tier}`}>
-      <div className={s.row}>
-        <Field label="协议">
-          <Select value={d.protocol} onChange={(_, v) => set('protocol', v.value as ModelProtocol)}>
-            <option value="openai_compatible">OpenAI 兼容</option>
-            <option value="anthropic">Anthropic</option>
-          </Select>
-        </Field>
-        <Field
-          label="Base URL"
-          className={s.wide}
-          validationState={d.base_url && !url.ok ? 'error' : 'none'}
-          validationMessage={d.base_url && !url.ok ? url.message : undefined}
-        >
-          <Input value={d.base_url} onChange={(_, v) => set('base_url', v.value)} placeholder="https://api.example.com/v1" aria-label={`${TIER_LABELS[tier]} Base URL`} />
-        </Field>
-        <Field label="模型名">
-          <Input value={d.model} onChange={(_, v) => set('model', v.value)} />
-        </Field>
+      <div className={s.subPanel}>
+        <Text className={s.subTitle}>接口与模型</Text>
+        <div className={s.row}>
+          <Field label="协议">
+            <Select value={d.protocol} onChange={(_, v) => set('protocol', v.value as ModelProtocol)} aria-label="协议">
+              <option value="openai_compatible">OpenAI 兼容</option>
+              <option value="anthropic">Anthropic</option>
+            </Select>
+          </Field>
+          <Field
+            label="Base URL"
+            className={s.wide}
+            validationState={d.base_url && !url.ok ? 'error' : 'none'}
+            validationMessage={d.base_url && !url.ok ? url.message : undefined}
+          >
+            <Input value={d.base_url} onChange={(_, v) => set('base_url', v.value)} placeholder="https://api.example.com/v1" aria-label={`${TIER_LABELS[tier]} Base URL`} />
+          </Field>
+        </div>
+
+        <div className={s.row}>
+          <Field label="模型名" className={s.modelField}>
+            <div className={s.modelInputRow}>
+              <Input
+                className={s.modelInput}
+                value={d.model}
+                onChange={(_, v) => set('model', v.value)}
+                placeholder="例如 deepseek-chat，或拉取后下拉选择"
+                aria-label="模型名"
+                data-testid="model-name-input"
+              />
+              <Button
+                disabled={!url.ok || fetchingModels || busy}
+                onClick={() => void fetchModels()}
+                data-testid="fetch-models-btn"
+              >
+                {fetchingModels ? '获取中…' : '获取模型列表'}
+              </Button>
+            </div>
+          </Field>
+        </div>
+
+        {fetchedModels.length > 0 && (
+          <Field label="已获取的模型列表（选择后自动填入模型名，仍可手填覆盖）">
+            <Select
+              aria-label="已获取的模型列表"
+              data-testid="fetched-models-select"
+              value={fetchedModels.includes(d.model) ? d.model : ''}
+              onChange={(_, v) => {
+                if (v.value) set('model', v.value);
+              }}
+            >
+              <option value="">请选择一个模型（共 {fetchedModels.length} 个）</option>
+              {fetchedModels.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </Select>
+          </Field>
+        )}
+
+        {fetchStatus && (
+          fetchStatus.ok ? (
+            <Text size={200} className={s.ok} role="status" data-testid="fetch-models-status">
+              {fetchStatus.text}
+            </Text>
+          ) : (
+            <Text size={200} className={s.err} role="alert" data-testid="fetch-models-error">
+              <UntrustedText text={fetchStatus.text} />
+            </Text>
+          )
+        )}
       </div>
-      <KeyValues items={[['Key 现状', <span data-testid="key-status">{config ? KEY_STATUS[config.key_status] : '（这一档还没填）'}{config?.key_status === 'env' && config.key_env_var ? `：${config.key_env_var}` : ''}</span>]]} />
-      <RadioGroup layout="horizontal" value={d.keyAction} onChange={(_, v) => set('keyAction', v.value as ModelKeyUpdate['action'])} aria-label="Key 的处理方式">
-        {config && <Radio value="keep" label="保留现有 Key" />}
-        <Radio value="set" label="填写新 Key" />
-        <Radio value="env" label="用环境变量" />
-        {config && <Radio value="clear" label="清除 Key" />}
-      </RadioGroup>
-      {d.keyAction === 'set' && (
-        <Field label="新 Key（只发送一次，加密保存后不再显示）">
-          <Input
-            type="password"
-            autoComplete="new-password"
-            spellCheck={false}
-            value={d.keyValue}
-            onChange={(_, v) => set('keyValue', v.value)}
-            aria-label="新 Key"
-            data-testid="key-input"
-          />
-        </Field>
-      )}
-      {d.keyAction === 'env' && (
-        <Field label="环境变量名（只填名字；闲思不会自己去找别的变量）">
-          <Input value={d.keyEnv} onChange={(_, v) => set('keyEnv', v.value)} placeholder="MY_LLM_KEY" />
-        </Field>
-      )}
-      <div className={s.row}>
-        <Field label="输入单价（元 / 百万 token）">
-          <Input className={s.narrow} type="number" min={0} step={0.1} value={d.priceIn} onChange={(_, v) => set('priceIn', v.value)} />
-        </Field>
-        <Field label="输出单价（元 / 百万 token）">
-          <Input className={s.narrow} type="number" min={0} step={0.1} value={d.priceOut} onChange={(_, v) => set('priceOut', v.value)} />
-        </Field>
-        <Switch checked={d.proxy} onChange={(_, v) => set('proxy', v.checked)} label="走系统代理" />
+
+      <div className={s.subPanel}>
+        <Text className={s.subTitle}>鉴权 Key</Text>
+        <KeyValues items={[['Key 现状', <span data-testid="key-status">{config ? KEY_STATUS[config.key_status] : '（这一档还没填）'}{config?.key_status === 'env' && config.key_env_var ? `：${config.key_env_var}` : ''}</span>]]} />
+        <RadioGroup layout="horizontal" value={d.keyAction} onChange={(_, v) => set('keyAction', v.value as ModelKeyUpdate['action'])} aria-label="Key 的处理方式">
+          {config && <Radio value="keep" label="保留现有 Key" />}
+          <Radio value="set" label="填写新 Key" />
+          <Radio value="env" label="用环境变量" />
+          {config && <Radio value="clear" label="清除 Key" />}
+        </RadioGroup>
+        {d.keyAction === 'set' && (
+          <Field label="新 Key（只发送一次，加密保存后不再显示）">
+            <Input
+              type="password"
+              autoComplete="new-password"
+              spellCheck={false}
+              value={d.keyValue}
+              onChange={(_, v) => set('keyValue', v.value)}
+              aria-label="新 Key"
+              data-testid="key-input"
+            />
+          </Field>
+        )}
+        {d.keyAction === 'env' && (
+          <Field label="环境变量名（只填名字；闲思不会自己去找别的变量）">
+            <Input value={d.keyEnv} onChange={(_, v) => set('keyEnv', v.value)} placeholder="MY_LLM_KEY" />
+          </Field>
+        )}
       </div>
+
+      <div className={s.subPanel}>
+        <Text className={s.subTitle}>思考强度与计费单价</Text>
+        <div className={s.row}>
+          <Field label="思考强度" hint="控制推理模型的思考预算；非推理模型保持默认即可">
+            <Select
+              className={s.effortSelect}
+              aria-label="思考强度"
+              data-testid="thinking-effort-select"
+              value={d.thinkingEffort}
+              onChange={(_, v) => set('thinkingEffort', v.value as ThinkingEffort)}
+            >
+              {THINKING_EFFORTS.map((ef) => (
+                <option key={ef} value={ef}>
+                  {THINKING_EFFORT_LABELS[ef]}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Switch checked={d.proxy} onChange={(_, v) => set('proxy', v.checked)} label="走系统代理" />
+        </div>
+        <div className={s.priceGrid}>
+          <Field
+            label="输入单价（元 / 百万 token）"
+            validationState={!priceInOk ? 'error' : 'none'}
+            validationMessage={!priceInOk ? '请输入 0–100000 的数字' : undefined}
+          >
+            <Input className={s.priceInput} type="number" min={0} step={0.1} value={d.priceIn} onChange={(_, v) => set('priceIn', v.value)} aria-label="输入单价" />
+          </Field>
+          <Field
+            label="输出单价（元 / 百万 token）"
+            validationState={!priceOutOk ? 'error' : 'none'}
+            validationMessage={!priceOutOk ? '请输入 0–100000 的数字' : undefined}
+          >
+            <Input className={s.priceInput} type="number" min={0} step={0.1} value={d.priceOut} onChange={(_, v) => set('priceOut', v.value)} aria-label="输出单价" />
+          </Field>
+          <Field
+            label="缓存命中输入单价（可选）"
+            hint="元 / 百万 token，留空则不单独计价"
+            validationState={!cachedIn.ok ? 'error' : 'none'}
+            validationMessage={!cachedIn.ok ? '请输入 0–100000 的数字或留空' : undefined}
+          >
+            <Input
+              className={s.priceInput}
+              type="number"
+              min={0}
+              step={0.1}
+              value={d.priceCachedIn}
+              onChange={(_, v) => set('priceCachedIn', v.value)}
+              placeholder="可选"
+              aria-label="缓存命中输入单价"
+              data-testid="price-cached-in"
+            />
+          </Field>
+          <Field
+            label="思考输出单价（可选）"
+            hint="元 / 百万 token，留空则按普通输出计价"
+            validationState={!reasoningOut.ok ? 'error' : 'none'}
+            validationMessage={!reasoningOut.ok ? '请输入 0–100000 的数字或留空' : undefined}
+          >
+            <Input
+              className={s.priceInput}
+              type="number"
+              min={0}
+              step={0.1}
+              value={d.priceReasoningOut}
+              onChange={(_, v) => set('priceReasoningOut', v.value)}
+              placeholder="可选"
+              aria-label="思考输出单价"
+              data-testid="price-reasoning-out"
+            />
+          </Field>
+        </div>
+      </div>
+
       <div className={s.row}>
         <Button appearance="primary" disabled={!valid || busy} onClick={() => void save()}>
           保存这一档
@@ -437,7 +739,7 @@ function GuardSettings({ preQuarantine }: { preQuarantine: boolean }) {
   const bridge = useBridge();
   const act = useAction();
   return (
-    <Section title="删除">
+    <Section title="删除" subtitle="决定删除申请在确认前的安全缓冲方式">
       <Switch
         checked={preQuarantine}
         disabled={act.busy}

@@ -64,18 +64,30 @@ describe('WebView2 桥接客户端', () => {
 });
 
 describe('方法表（M4 收尾「对接契约」第 1 条）', () => {
-  it('一共 65 个方法；没有 models.set_reviewer；审查模型走 reviewer.get / reviewer.set', () => {
-    expect(METHOD_COUNT).toBe(65);
+  it('一共 66 个方法；包含 models.fetch；没有 models.set_reviewer；审查模型走 reviewer.get / reviewer.set', () => {
+    expect(METHOD_COUNT).toBe(66);
     expect(METHOD_NAMES).toHaveLength(METHOD_COUNT);
     expect(METHOD_TABLE_COMPLETE).toBe(true);
+    expect(METHOD_NAMES).toContain('models.fetch');
     expect(METHOD_NAMES as readonly string[]).not.toContain('models.set_reviewer');
     expect(METHOD_NAMES.filter((m) => /set_reviewer/.test(m))).toEqual([]);
     expect(METHOD_NAMES).toContain('reviewer.get');
     expect(METHOD_NAMES).toContain('reviewer.set');
   });
 
-  it('模拟桥接也不认识 models.set_reviewer', async () => {
+  it('模拟桥接支持 models.fetch 且不回显 api_key，不认识 models.set_reviewer', async () => {
     const b = new MockBridge();
+    const fetched = await b.call('models.fetch', {
+      protocol: 'openai_compatible',
+      base_url: 'https://api.deepseek.com/v1',
+      api_key: 'sk-never-store-this',
+      tier: 'triage',
+      use_system_proxy: false,
+    });
+    expect(fetched.ok).toBe(true);
+    expect(fetched.models.length).toBeGreaterThan(0);
+    expect(JSON.stringify(fetched)).not.toContain('sk-never-store-this');
+    expect(JSON.stringify(b.data.models)).not.toContain('sk-never-store-this');
     await expect(b.call('models.set_reviewer' as never, { reviewer: 'triage' } as never)).rejects.toMatchObject({ code: 'unknown_method' });
   });
 

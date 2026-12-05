@@ -39,7 +39,7 @@
 
 1. **来源**：只处理 `e.Source` 以控制台虚拟主机开头的消息（建议 `https://console.xiansi.example/`，用 `SetVirtualHostNameToFolderMapping` 映射到 `ui/dist`，`CoreWebView2HostResourceAccessKind.Deny`）。
 2. **导航**：`NavigationStarting` 里拒绝所有不在虚拟主机下的地址；`NewWindowRequested` 一律 `Handled = true` 不开窗。关闭 `AreHostObjectsAllowed`、`AreDefaultContextMenusEnabled`，发布版关闭 `AreDevToolsEnabled`。
-3. **白名单**：`method` 必须在 `METHOD_NAMES` 里（65 个，其中 Guard 38 个）；`params` 按 `contract.ts` 严格校验类型、必填项、长度和取值范围，**不允许多余字段**。不认识的方法回 `unknown_method`，参数不对回 `invalid_params`。
+3. **白名单**：`method` 必须在 `METHOD_NAMES` 里（66 个，其中 Guard 38 个）；`params` 按 `contract.ts` 严格校验类型、必填项、长度和取值范围，**不允许多余字段**。不认识的方法回 `unknown_method`，参数不对回 `invalid_params`。
    - `reviewer.set` 照 `docs/handoff/Guard-审查配置.md`「新接口契约」第 2 节校验（`mode: "off"` 不许带别的字段；`api_key` 只在 `key_action = set` 时出现、`key_env_var` 只在 `key_action = env` 时出现）。
    - **模型接口地址**（`models.set` 的 `config.base_url`、`reviewer.set` 的 `base_url`）：只允许 `https`；`http` 只允许 `127.0.0.1`、`[::1]`、`localhost`；其他协议一律拒绝。控制台表单已经先查过一遍（`ui/src/validation/baseUrl.ts`），Shell 不能因此省掉自己这一遍。
 4. **原样转发**：标 `[Guard]` 的方法把 `params` 原样交给审批管道的同名方法，Guard 的结果原样放进 `result`；Guard 拒绝时把 Guard 的 `code` 放进 `error.code`。
@@ -113,7 +113,8 @@
 | `spend.grant_override` | 新增。`BudgetController.GrantTemporaryOverride(reason, hours → TimeSpan, extra_cny)` |
 | `spend.revoke_override` | 新增。`BudgetController.RevokeTemporaryOverride()` |
 | `models.get` | 新增。读 `LlmRouterConfig`，三档按 `TriageEndpointId / MainEndpointId / DeepEndpointId` 展开成 `tiers`；`key_status` 由 `EncryptedApiKey`（`stored`）/`ApiKeyEnvVar`（`env`）推出。**绝不返回 `EncryptedApiKey`** |
-| `models.set` | 新增。`key.action = set` 时用 `DpapiSecretProtector` 加密后落盘，明文用完即丢、不写日志；`keep` 保留原值；`env` 只存变量名；`clear` 两者都清。`config: null` 清空这一档。**写入前按模型接口地址规则检查 `base_url`**（M4 收尾），不符合就拒绝，原有配置不变 |
+| `models.set` | 新增。`key.action = set` 时用 `DpapiSecretProtector` 加密后落盘，明文用完即丢、不写日志；`keep` 保留原值；`env` 只存变量名；`clear` 两者都清。`config: null` 清空这一档。**写入前按模型接口地址规则检查 `base_url`**（M4 收尾），不符合就拒绝，原有配置不变。支持可选 `thinking_effort` 与缓存命中输入/思考输出单价 |
+| `models.fetch` | 新增。按 `{protocol, base_url, api_key?, tier?, use_system_proxy?}` 拉取远端模型列表，返回 `{ok, models, error?}`；校验 `base_url` 且永不回显 Key |
 | `skills.list` | M6-4 新增。按 `status` / `name` / `limit` 列出技能轻量索引（不含正文） |
 | `skills.get` | M6-4 新增。按 `skill_id` 或 `name` 按需读取技能完整正文与审计信息 |
 | `skills.approve` | M6-4 新增。批准 `pending_approval` 受污染技能转正为 `active`（旧版自动归档） |

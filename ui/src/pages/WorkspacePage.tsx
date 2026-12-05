@@ -17,23 +17,32 @@ import { ACTIVITY_LABELS, CYCLE_STATUS_LABELS, formatTime, LIFE_LABELS, WAKE_SOU
 import { UntrustedText } from '../text/UntrustedText';
 
 const useStyles = makeStyles({
-  col: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalM },
+  col: { display: 'flex', flexDirection: 'column', gap: '24px' },
   row: { display: 'flex', gap: tokens.spacingHorizontalS, alignItems: 'center', flexWrap: 'wrap' },
   grid: {
     display: 'grid',
     gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
-    gap: tokens.spacingHorizontalM,
+    gap: '32px',
   },
-  card: { padding: tokens.spacingHorizontalM, display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalXS },
-  item: {
-    padding: `${tokens.spacingVerticalXS} ${tokens.spacingHorizontalS}`,
-    borderRadius: tokens.borderRadiusMedium,
-    backgroundColor: tokens.colorNeutralBackground3,
+  card: {
+    padding: '14px 0 0 0',
     display: 'flex',
     flexDirection: 'column',
-    gap: '2px',
+    gap: '10px',
+    borderRadius: 0,
+    boxShadow: 'none',
+    border: 'none',
+    borderTop: `1px solid ${tokens.colorNeutralStroke2}`,
+    backgroundColor: 'transparent',
   },
-  hint: { color: tokens.colorNeutralForeground3 },
+  item: {
+    padding: '10px 0',
+    borderBottom: `1px solid ${tokens.colorNeutralStroke3}`,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
+  },
+  hint: { color: tokens.colorNeutralForeground3, fontVariantNumeric: 'tabular-nums' },
   err: { color: tokens.colorPaletteRedForeground1 },
 });
 

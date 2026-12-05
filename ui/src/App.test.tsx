@@ -66,6 +66,19 @@ describe('指令输入框', () => {
     expect(callsOf(b, 'tickets.create')).toEqual([{ source: 'console', text: '把下载里的旧安装包删掉' }]);
     expect((callsOf(b, 'command.send')[0] as { ticket_id?: string }).ticket_id).toMatch(/^T-/);
   });
+
+  it('发送指令后，总览页「对话与回复」自动呈现最新 reply 正文且不含 SLEEP / llm_tool_loop', async () => {
+    const b = mock();
+    render(<App bridge={b} />);
+    await screen.findByTestId('conversation-section');
+    await userEvent.type(screen.getByRole('textbox', { name: '指令' }), '汇报一下当前工作进展');
+    await userEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(callsOf(b, 'command.send')).toEqual([{ text: '汇报一下当前工作进展' }]));
+    const feed = screen.getByTestId('conversation-feed');
+    await waitFor(() => expect(feed).toHaveTextContent('收到你的指令「汇报一下当前工作进展」'));
+    expect(feed).not.toHaveTextContent('SLEEP');
+    expect(feed).not.toHaveTextContent('llm_tool_loop');
+  });
 });
 
 describe('其他状态', () => {
@@ -89,3 +102,82 @@ describe('其他状态', () => {
     }
   });
 });
+
+describe('重塑后的日常交互体验', () => {
+  it('总览页点击快捷指令后自动填入底部输入框，可直接发送', async () => {
+    const b = mock();
+    render(<App bridge={b} />);
+    const quickBox = await screen.findByTestId('quick-prompts');
+    const firstQuick = quickBox.querySelector('button');
+    expect(firstQuick).not.toBeNull();
+    await userEvent.click(firstQuick!);
+
+    const input = screen.getByRole('textbox', { name: '指令' }) as HTMLTextAreaElement;
+    expect(input.value).toBe('查看 D 盘可用空间');
+
+    await userEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(callsOf(b, 'command.send')).toEqual([{ text: '查看 D 盘可用空间' }]));
+  });
+
+  it('侧边栏主题切换支持在自动/浅色/深色间切换并记忆偏好', async () => {
+    window.localStorage.removeItem('xiansi.theme.mode');
+    const b = mock();
+    render(<App bridge={b} />);
+    await screen.findByTestId('theme-switcher');
+    const darkBtn = screen.getByRole('button', { name: '深色' });
+    const lightBtn = screen.getByRole('button', { name: '浅色' });
+
+    await userEvent.click(darkBtn);
+    expect(darkBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(window.localStorage.getItem('xiansi.theme.mode')).toBe('dark');
+
+    await userEvent.click(lightBtn);
+    expect(lightBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(window.localStorage.getItem('xiansi.theme.mode')).toBe('light');
+    window.localStorage.removeItem('xiansi.theme.mode');
+  });
+
+  it('设置页顶部展示快速定位栏并把模型接口放在最前面', async () => {
+    const b = mock();
+    render(<App bridge={b} />);
+    await userEvent.click(screen.getByRole('tab', { name: '设置' }));
+    const nav = await screen.findByTestId('settings-jump-nav');
+    expect(nav).toHaveTextContent('模型接口');
+    expect(nav).toHaveTextContent('花费上限');
+    expect(await screen.findByTestId('model-settings')).toBeInTheDocument();
+    expect(await screen.findByTestId('spend-settings')).toBeInTheDocument();
+  });
+
+  it('点击空间直达面板（Ctrl+K）支持关键词搜索并一键切换页面', async () => {
+    const b = mock();
+    render(<App bridge={b} />);
+    await screen.findByTestId('life-state');
+
+    await userEvent.click(screen.getByTestId('open-command-palette'));
+    expect(await screen.findByTestId('command-palette')).toBeInTheDocument();
+
+    const search = screen.getByRole('textbox', { name: '搜索命令或页面' });
+    await userEvent.type(search, '记忆{Enter}');
+    expect(await screen.findByTestId('memory-page')).toBeInTheDocument();
+  });
+
+  it('左侧图标导轨配页内分组标签可直接切换事项与活动子视图，无需遮罩抽屉', async () => {
+    const b = mock();
+    render(<App bridge={b} />);
+    await screen.findByTestId('life-state');
+
+    await userEvent.click(screen.getByTestId('rail-inbox'));
+    const inboxTabs = await screen.findByTestId('domain-subtabs');
+    expect(inboxTabs).toHaveTextContent('待确认卡片');
+    expect(inboxTabs).toHaveTextContent('成果交付');
+
+    await userEvent.click(screen.getByTestId('rail-activity'));
+    const activityTabs = await screen.findByTestId('domain-subtabs');
+    expect(activityTabs).toHaveTextContent('工作视图');
+    expect(activityTabs).toHaveTextContent('虚拟桌面');
+    expect(activityTabs).toHaveTextContent('思考日志');
+  });
+});
+
+
+

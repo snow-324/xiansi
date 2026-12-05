@@ -22,20 +22,30 @@ import { formatTime } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
 
 const useStyles = makeStyles({
-  col: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalM },
+  col: { display: 'flex', flexDirection: 'column', gap: '16px' },
   row: { display: 'flex', gap: tokens.spacingHorizontalS, alignItems: 'center', flexWrap: 'wrap' },
-  card: { padding: tokens.spacingHorizontalM, display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalXS },
+  card: {
+    padding: '12px 0',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+    borderRadius: 0,
+    boxShadow: 'none',
+    backgroundColor: 'transparent',
+    border: 'none',
+    borderBottom: `1px solid ${tokens.colorNeutralStroke3}`,
+  },
   confirmBox: {
-    padding: tokens.spacingHorizontalM,
-    borderRadius: tokens.borderRadiusMedium,
+    padding: '16px',
+    borderRadius: '12px',
     border: `1px solid ${tokens.colorPaletteYellowBorder2}`,
     backgroundColor: tokens.colorPaletteYellowBackground1,
     display: 'flex',
     flexDirection: 'column',
     gap: tokens.spacingVerticalS,
   },
-  mono: { fontFamily: tokens.fontFamilyMonospace, fontSize: tokens.fontSizeBase200 },
-  hint: { color: tokens.colorNeutralForeground3 },
+  mono: { fontFamily: tokens.fontFamilyMonospace, fontSize: tokens.fontSizeBase200, fontVariantNumeric: 'tabular-nums' },
+  hint: { color: tokens.colorNeutralForeground3, fontVariantNumeric: 'tabular-nums' },
   err: { color: tokens.colorPaletteRedForeground1 },
   ok: { color: tokens.colorPaletteGreenForeground1 },
 });
@@ -267,7 +277,11 @@ export function MemoryPage() {
           <div className={s.col}>
             {history.map((h) => {
               const isHead = currentCommit === h.commit;
-              const filesChangedCount = Array.isArray(h.files_changed) ? h.files_changed.length : h.files_changed;
+              const filesChangedCount = Array.isArray(h.files_changed)
+                ? h.files_changed.length
+                : typeof h.files_changed === 'number' && Number.isFinite(h.files_changed)
+                  ? h.files_changed
+                  : 0;
               return (
                 <Card key={h.commit} className={s.card} data-testid={`memory-commit-${h.commit.slice(0, 7)}`}>
                   <div className={s.row}>
@@ -279,7 +293,7 @@ export function MemoryPage() {
                         当前版本
                       </Badge>
                     )}
-                    <Text size={200} className={s.hint}>
+                    <Text size={200} className={s.hint} data-testid={`memory-commit-files-${h.commit.slice(0, 7)}`}>
                       {formatTime(h.timestamp)} · 变更 {filesChangedCount} 个文件
                     </Text>
                     {!isHead && (

@@ -10,10 +10,10 @@ import { MemoryPage } from './pages/MemoryPage';
 import { WorkspacePage } from './pages/WorkspacePage';
 import { callsOf, mock, renderWith } from './test/helpers';
 
-describe('M8-3 桥接契约与 65 方法一致性', () => {
-  it('METHOD_NAMES 与 METHOD_COUNT 精确为 65，且包含全部 9 个 M8 方法', () => {
-    expect(METHOD_COUNT).toBe(65);
-    expect(METHOD_NAMES).toHaveLength(65);
+describe('M8-3 桥接契约与 66 方法一致性', () => {
+  it('METHOD_NAMES 与 METHOD_COUNT 精确为 66，且包含全部 9 个 M8 方法', () => {
+    expect(METHOD_COUNT).toBe(66);
+    expect(METHOD_NAMES).toHaveLength(66);
     for (const m of [
       'audit.list',
       'rules.list',
@@ -105,6 +105,27 @@ describe('M8-3 记忆管理、筛选与二次确认回滚', () => {
       reason: '撤销误写入',
     });
     expect(await screen.findByTestId('memory-rollback-success')).toHaveTextContent('已安全回滚至 9f8e7d6');
+  });
+
+  it('历史版本兼容 files_changed 为数组或数字并显示数量', async () => {
+    const b = mock();
+    b.data.memoryHistory = [
+      {
+        commit: 'aaaa11122223333',
+        timestamp: '2026-12-03T10:00:00Z',
+        message: '数组形式变更文件',
+        files_changed: ['memory/core.md', 'memory/work.md', 'memory/sem.md'],
+      },
+      {
+        commit: 'bbbb44455556666',
+        timestamp: '2026-12-03T09:00:00Z',
+        message: '数字形式变更文件',
+        files_changed: 5,
+      },
+    ];
+    renderWith(<MemoryPage />, b);
+    expect(await screen.findByTestId('memory-commit-files-aaaa111')).toHaveTextContent('变更 3 个文件');
+    expect(await screen.findByTestId('memory-commit-files-bbbb444')).toHaveTextContent('变更 5 个文件');
   });
 });
 

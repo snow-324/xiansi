@@ -487,6 +487,7 @@ export type CyclePhase =
   | 'recall'
   | 'decide'
   | 'act'
+  | 'reply'
   | 'reflect'
   | 'commit'
   | 'set_alarm'
@@ -531,6 +532,17 @@ export type ModelTierName = 'triage' | 'main' | 'deep';
 
 export type ModelProtocol = 'openai_compatible' | 'anthropic';
 
+export type ThinkingEffort = 'default' | 'none' | 'low' | 'medium' | 'high';
+
+export interface ModelPrice {
+  input_per_mtok_cny: number;
+  output_per_mtok_cny: number;
+  /** 可选：缓存命中输入单价（元 / 百万 token）。 */
+  cached_input_per_mtok_cny?: number | null;
+  /** 可选：思考输出单价（元 / 百万 token）。 */
+  reasoning_output_per_mtok_cny?: number | null;
+}
+
 /** 模型接口（读出来的样子）。**没有 Key 字段**：只告诉你有没有、用的是哪种。 */
 export interface ModelTierConfig {
   protocol: ModelProtocol;
@@ -540,8 +552,10 @@ export interface ModelTierConfig {
   key_status: 'none' | 'stored' | 'env';
   /** `key_status = env` 时的变量名（只是名字，不是值）。 */
   key_env_var: string | null;
-  price: { input_per_mtok_cny: number; output_per_mtok_cny: number };
+  price: ModelPrice;
   use_system_proxy: boolean;
+  /** 思考强度（默认 `default`，交由模型端点自行决定）。 */
+  thinking_effort?: ThinkingEffort;
 }
 
 /** 写入时 Key 的处理方式。 */
@@ -556,8 +570,25 @@ export interface ModelTierInput {
   base_url: string;
   model: string;
   key: ModelKeyUpdate;
-  price: { input_per_mtok_cny: number; output_per_mtok_cny: number };
+  price: ModelPrice;
   use_system_proxy: boolean;
+  thinking_effort?: ThinkingEffort;
+}
+
+export interface ModelsFetchParams {
+  protocol: ModelProtocol;
+  base_url: string;
+  /** 可选：当尚未保存 Key 时临时随本次请求发送一次，绝不落盘、绝不回显。 */
+  api_key?: string;
+  /** 可选：若已保存该档位 Key，则由后端使用对应档位已保存的 Key 拉取模型列表。 */
+  tier?: ModelTierName;
+  use_system_proxy?: boolean;
+}
+
+export interface ModelsFetchResult {
+  ok: boolean;
+  models: string[];
+  error?: string | null;
 }
 
 /**
@@ -749,6 +780,10 @@ export interface MethodMap {
    * `base_url` 只允许 `https`，`http` 只允许本机回环（控制台、Shell、Core 各查一遍）。
    */
   'models.set': { params: { tier: ModelTierName; config: ModelTierInput | null }; result: ModelSettings };
+  /**
+   * [Core] 从模型接口拉取可用模型列表。可选传入临时 `api_key` 或 `tier`（使用已保存 Key），结果只返回模型名列表与错误说明。
+   */
+  'models.fetch': { params: ModelsFetchParams; result: ModelsFetchResult };
 
   // ---------------------------------------------------------------- 审查模型 [Guard]
   /** [Guard] `reviewer.get`：不带任何参数（Guard 对任何多余字段都返回 `invalid_args`）。**结果里永远没有 Key。** */
@@ -906,7 +941,7 @@ export interface MemoryHistoryItem {
   commit: string;
   timestamp: IsoTime;
   message: string;
-  files_changed: number;
+  files_changed: number | string[];
 }
 
 export interface MemoryHistoryResult {
@@ -1101,6 +1136,7 @@ export const METHOD_NAMES = [
   'spend.revoke_override',
   'models.get',
   'models.set',
+  'models.fetch',
   'reviewer.get',
   'reviewer.set',
   'witness.get',
@@ -1137,8 +1173,8 @@ export const METHOD_NAMES = [
   'games.set',
 ] as const satisfies readonly MethodName[];
 
-/** 方法总数（M8-3：新增 4 个 Guard 审计/规则方法与 5 个 Core 记忆/游戏清单方法，56 → 65）。 */
-export const METHOD_COUNT = 65;
+/** 方法总数（新增 `models.fetch`，65 → 66）。 */
+export const METHOD_COUNT = 66;
 
 /** 编译期检查：`MethodMap` 里的每个方法都列进了 `METHOD_NAMES`（漏列一个，这一行就过不了类型检查）。 */
 export const METHOD_TABLE_COMPLETE: Exclude<MethodName, (typeof METHOD_NAMES)[number]> extends never ? true : false = true;
