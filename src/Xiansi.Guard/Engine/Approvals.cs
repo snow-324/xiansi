@@ -36,7 +36,8 @@ public sealed partial class GuardEngine
                 new ArgSpec("text", ArgType.String) { MinLength = 1, MaxLength = 2000 },
                 new ArgSpec("scope_roots", ArgType.StringArray, false) { MaxItems = 16, MaxLength = 1024 },
                 new ArgSpec("extensions", ArgType.StringArray, false) { MaxItems = 32, MaxLength = 16 },
-                new ArgSpec("max_items", ArgType.Integer, false) { Min = 1, Max = 200 }),
+                new ArgSpec("max_items", ArgType.Integer, false) { Min = 1, Max = 200 },
+                new ArgSpec("inbox_seq", ArgType.Integer, false) { Min = 1, Max = long.MaxValue }),
             (e, a) => e.ApCreateTicket(a)),
         new("tickets.revoke", new ArgSchema(Id("ticket_id")), (e, a) => e.ApRevokeTicket(a.Str("ticket_id"))),
         new("rules.create", new ArgSchema(
@@ -125,6 +126,26 @@ public sealed partial class GuardEngine
         new("bili.channel.status", new ArgSchema(), (e, a) => e.ApBiliChannelStatus()),
         new("bili.channel.login_start", new ArgSchema(), (e, a) => e.ApBiliChannelLoginStart()),
         new("bili.channel.reset_cooldown", new ArgSchema(), (e, a) => e.ApBiliChannelResetCooldown()),
+        new("qq.channel.status", new ArgSchema(), (e, a) => e.ApQqChannelStatus()),
+        new("qq.channel.config_get", new ArgSchema(), (e, a) => e.ApQqConfigGet()),
+        new("qq.channel.config_set", new ArgSchema(
+                new ArgSpec("bot_qq", ArgType.Integer, false) { Min = 1, Max = long.MaxValue },
+                new ArgSpec("owner_qq", ArgType.Integer, false) { Min = 1, Max = long.MaxValue },
+                new ArgSpec("ws_url", ArgType.String, false) { MinLength = 1, MaxLength = 512 },
+                new ArgSpec("token", ArgType.String, false) { MinLength = 0, MaxLength = 512 },
+                new ArgSpec("allowed_groups", ArgType.IntOrStringArray, false) { MaxItems = 64, MaxLength = 32 },
+                new ArgSpec("friend_request_policy", ArgType.String, false) { Enum = ["card", "deny"] }),
+            (e, a) => e.ApQqConfigSet(a)),
+        new("qq.channel.generate_token", new ArgSchema(), (e, a) => e.ApQqGenerateToken()),
+        new("qq.channel.connect", new ArgSchema(), (e, a) => e.ApQqChannelStatus()),
+        new("qq.channel.disconnect", new ArgSchema(), (e, a) => e.ApQqChannelStatus()),
+        new("qq.channel.reset_circuit", new ArgSchema(
+                new ArgSpec("action_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }),
+            (e, a) => e.ApQqResetCircuit(a)),
+        new("qq.channel.friend_request_decide", new ArgSchema(
+                Id("request_id"),
+                new ArgSpec("approve", ArgType.Boolean)),
+            (e, a) => e.ApQqChannelStatus()),
     ];
 
     private static readonly ArgSchema BiliVideoPublishApprovalSchema = new(
@@ -146,8 +167,23 @@ public sealed partial class GuardEngine
     ];
 
     /// <summary>审批管道的唯一入口。调用方身份（Shell）由通道层核验。</summary>
-    public ToolOutcome Approve(string method, IReadOnlyDictionary<string, JsonElement>? args)
+    public ToolOutcome Approve(string method, IReadOnlyDictionary<string, JsonElement>? args) =>
+        Approve(method, args, ShellActor);
+
+    /// <summary>带调用来源通道标识的审批入口（用于校验 QQ 来源禁提权、非控制台对端禁审批好友申请、非 Core 对端禁调 inbox_wait）。</summary>
+    public ToolOutcome Approve(string method, IReadOnlyDictionary<string, JsonElement>? args, string callerChannel)
     {
+        if (method == "qq.channel.inbox_wait")
+        {
+            return FinalizeApprovalAudit(method, args, ToolOutcome.Denied("peer_not_allowed", "qq.channel.inbox_wait is only callable by Core peer"));
+        }
+
+        if (string.Equals(callerChannel, "qq", StringComparison.OrdinalIgnoreCase)
+            && Policy.Qq.QqOutboundPolicy.IsElevatedMethodForbiddenForQq(method))
+        {
+            return FinalizeApprovalAudit(method, args, ToolOutcome.Denied("qq_elevation_forbidden", "ADR-036 elevated confirmation actions are forbidden from QQ source"));
+        }
+
         var def = ApprovalMethods.FirstOrDefault(d => d.Method == method)
             ?? ConsoleAlignedApprovalMethods.FirstOrDefault(d => d.Method == method);
         if (def == null)
@@ -186,6 +222,22 @@ public sealed partial class GuardEngine
         if (method == "bili.video.publish")
         {
             return ApproveBiliVideoPublishOutsideGate(args);
+        }
+
+        // M9-QQ：WebSocket 连接/断开/好友申请审批在 _gate 锁外执行
+        if (method == "qq.channel.connect")
+        {
+            return ApproveQqConnectOutsideGate(args);
+        }
+
+        if (method == "qq.channel.disconnect")
+        {
+            return ApproveQqDisconnectOutsideGate(args);
+        }
+
+        if (method == "qq.channel.friend_request_decide")
+        {
+            return ApproveQqFriendRequestDecideOutsideGate(args, callerChannel);
         }
 
         // 要求 2：emergency.stop 进来后，先不拿 _gate、用原子操作设停止标记，再拿锁持久化并写审计
@@ -350,10 +402,16 @@ public sealed partial class GuardEngine
             return ToolOutcome.Denied("bad_extension");
         }
 
+        var source = a.Str("source") == "console" ? TicketSource.Console : TicketSource.OwnerQq;
+        if (source == TicketSource.OwnerQq && VerifyOwnerQqTicket(a) is { } qqTicketDeny)
+        {
+            return qqTicketDeny;
+        }
+
         var t = new InstructionTicket
         {
             Id = NewId("T"),
-            Source = a.Str("source") == "console" ? TicketSource.Console : TicketSource.OwnerQq,
+            Source = source,
             IssuedAt = Now,
             Text = a.Str("text"),
             ScopeRoots = roots,

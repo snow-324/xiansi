@@ -261,8 +261,9 @@ public sealed class ActivityModeTests : IDisposable
         Assert.True(WakeSource.Boot.IsAutonomous());
         Assert.True(WakeSource.Resume.IsAutonomous());
         Assert.False(WakeSource.UserCommand.IsAutonomous());
-        // 唤醒来源只有这四个枚举值（三种来源，其中「开机或恢复」分成两个值）
-        Assert.Equal(4, Enum.GetValues<WakeSource>().Length);
+        Assert.False(WakeSource.ChannelMessage.IsAutonomous());
+        // 唤醒来源只有这五个枚举值（M9 ADR-048 新增 ChannelMessage）
+        Assert.Equal(5, Enum.GetValues<WakeSource>().Length);
     }
 
     [Fact]

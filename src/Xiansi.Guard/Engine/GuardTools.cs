@@ -194,6 +194,34 @@ public static class GuardTools
                 new ArgSpec("also_like", ArgType.Boolean, false),
                 Reason), true,
             (e, a, c) => e.ToolBilibiliStub()),
+        new("qq_recent_messages", "只读查询指定 QQ 会话的近期消息（输出一律标污）。",
+            new ArgSchema(
+                new ArgSpec("session_key", ArgType.String) { MinLength = 3, MaxLength = 64 },
+                new ArgSpec("limit", ArgType.Integer, false) { Min = 1, Max = 100 },
+                new ArgSpec("wake_batch_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), false,
+            (e, a, c) => e.ToolQqStub()),
+        new("qq_send_private", "向指定 QQ 用户发送私聊消息（经目标权限、内部标签清洗、隐私防火墙与防失控熔断护栏）。",
+            new ArgSchema(
+                new ArgSpec("user_id", ArgType.Integer) { Min = 1, Max = long.MaxValue },
+                new ArgSpec("text", ArgType.String) { MinLength = 1, MaxLength = 4000 },
+                new ArgSpec("reply_to", ArgType.String, false) { MinLength = 1, MaxLength = 64 },
+                new ArgSpec("segments_mode", ArgType.String, false) { Enum = ["single", "split"] },
+                new ArgSpec("wake_batch_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), true,
+            (e, a, c) => e.ToolQqStub()),
+        new("qq_send_group", "向白名单 QQ 群发送消息（经群白名单、@ 成员核对、内部标签清洗、隐私防火墙与防失控熔断护栏）。",
+            new ArgSchema(
+                new ArgSpec("group_id", ArgType.Integer) { Min = 1, Max = long.MaxValue },
+                new ArgSpec("text", ArgType.String) { MinLength = 1, MaxLength = 4000 },
+                new ArgSpec("at_user_ids", ArgType.IntOrStringArray, false) { MaxItems = 16, MaxLength = 32 },
+                new ArgSpec("reply_to", ArgType.String, false) { MinLength = 1, MaxLength = 64 },
+                new ArgSpec("segments_mode", ArgType.String, false) { Enum = ["single", "split"] },
+                new ArgSpec("wake_batch_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), true,
+            (e, a, c) => e.ToolQqStub()),
+        new("qq.channel.inbox_wait", "Core 专用：长轮询拉取 Guard QQ 收件箱新增消息（非 Core 对端一律拒绝）。",
+            new ArgSchema(
+                new ArgSpec("after_seq", ArgType.Integer) { Min = 0, Max = long.MaxValue },
+                new ArgSpec("timeout_ms", ArgType.Integer, false) { Min = 0, Max = 30_000 }), false,
+            (e, a, c) => e.ToolQqStub()),
     ];
 
     public static ToolDef? Find(string name) => All.FirstOrDefault(t => t.Name == name);

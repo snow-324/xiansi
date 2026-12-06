@@ -63,7 +63,7 @@ public sealed class CoreRuntime : IDisposable
     private readonly CoreRuntimeOptions _o;
     private readonly object _sync = new();
     private readonly HashSet<WakeSource> _autoPending = [];
-    private readonly Queue<(string Id, string Text, string? TicketId)> _commands = new();
+    private readonly Queue<(string Id, string Text, string? TicketId, WakeSource Source, string? Channel, bool IsOffline)> _commands = new();
     private string? _lastAlarmReason;
     private readonly ConcurrentBag<Task> _inflight = [];
     private ITimer? _timer;
@@ -198,7 +198,31 @@ public sealed class CoreRuntime : IDisposable
         bool busy;
         lock (_sync)
         {
-            _commands.Enqueue((id, text, ticketId));
+            _commands.Enqueue((id, text, ticketId, WakeSource.UserCommand, null, false));
+            busy = _pumping;
+        }
+
+        Post(PumpAsync);
+        return busy ? CommandDisposition.Queued : CommandDisposition.Accepted;
+    }
+
+    /// <summary>
+    /// M9 渠道消息唤醒入口（ADR-048 第 6.1 节）：
+    /// - 主人私聊（isOwnerPrivate=true）：按 UserCommand 规则处理，游戏期间照常唤醒（只做轻量回复）；
+    /// - 非主人来源（isOwnerPrivate=false）：P1 阶段不唤醒，只留在收件箱里。
+    /// </summary>
+    public CommandDisposition SubmitChannelMessage(string id, string text, string channel, bool isOwnerPrivate = true, bool isOfflineCatchup = false, string? ticketId = null)
+    {
+        if (!isOwnerPrivate)
+        {
+            WakeLog("channel_ignored_non_owner", $"channel={channel} id={id}", WakeSource.ChannelMessage);
+            return CommandDisposition.RejectedPaused;
+        }
+
+        bool busy;
+        lock (_sync)
+        {
+            _commands.Enqueue((id, text, ticketId, WakeSource.ChannelMessage, channel, isOfflineCatchup));
             busy = _pumping;
         }
 
@@ -391,8 +415,8 @@ public sealed class CoreRuntime : IDisposable
     /// <summary>处理一件待办。返回 true 表示做了事、还要再看一遍。</summary>
     private async Task<bool> StepAsync()
     {
-        // 1) 用户指令优先
-        (string Id, string Text, string? TicketId)? cmd = null;
+        // 1) 用户指令与主人渠道私聊优先
+        (string Id, string Text, string? TicketId, WakeSource Source, string? Channel, bool IsOffline)? cmd = null;
         lock (_sync)
         {
             if (_commands.Count > 0)
@@ -533,20 +557,25 @@ public sealed class CoreRuntime : IDisposable
         return true;
     }
 
-    private async Task RunCommandAsync((string Id, string Text, string? TicketId) cmd)
+    private async Task RunCommandAsync((string Id, string Text, string? TicketId, WakeSource Source, string? Channel, bool IsOffline) cmd)
     {
         var mode = _modes.Get();
-        if (ActivityPolicy.Blocks(mode, WakeSource.UserCommand) is { } why)
+        if (ActivityPolicy.Blocks(mode, cmd.Source) is { } why)
         {
-            WakeLog("rejected", why, WakeSource.UserCommand);
+            WakeLog("rejected", why, cmd.Source);
             return;
         }
 
         var gaming = Game().IsGaming;
         var detail = string.IsNullOrWhiteSpace(cmd.TicketId) ? $"id={cmd.Id}" : $"id={cmd.Id} ticket_id={cmd.TicketId}";
-        WakeLog(gaming ? "light_reply" : "command", detail, WakeSource.UserCommand);
-        var req = new CycleRequest(WakeSource.UserCommand, mode, gaming, cmd.Id, cmd.Text, cmd.TicketId, cmd.Text);
-        await RunCycleAsync(() => _runner!.RunAsync(req, ActivityPolicy.Scope(mode, WakeSource.UserCommand), _cycleCts!.Token), "command").ConfigureAwait(false);
+        if (cmd.IsOffline)
+        {
+            detail += " offline_catchup=true";
+        }
+
+        WakeLog(gaming ? "light_reply" : (cmd.Source == WakeSource.ChannelMessage ? "channel_message" : "command"), detail, cmd.Source);
+        var req = new CycleRequest(cmd.Source, mode, gaming, cmd.Id, cmd.Text, cmd.TicketId, cmd.Text, cmd.Channel);
+        await RunCycleAsync(() => _runner!.RunAsync(req, ActivityPolicy.Scope(mode, cmd.Source), _cycleCts!.Token), cmd.Source == WakeSource.ChannelMessage ? "channel_message" : "command").ConfigureAwait(false);
     }
 
     private async Task RunCycleAsync(Func<Task<CycleOutcome>> run, string what)

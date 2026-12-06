@@ -177,6 +177,7 @@ public sealed partial class GuardEngine : IDisposable
         _configHash = ComputeCompositeConfigHash(configHash);
         _db = new GuardDb(dbPath);
         _audit = new AuditLog(_db, Path.Combine(settings.DataDir, "audit"), svc.Clock);
+        InitQqComponents();
     }
 
     public GuardDb Db => _db;
@@ -453,6 +454,7 @@ public sealed partial class GuardEngine : IDisposable
             {
                 CancelEmergencyStopToken();
                 RevokeActiveProxyAndSandboxes("emergency_stop");
+                OnQqEmergencyStop();
                 return;
             }
         }
@@ -603,6 +605,7 @@ public sealed partial class GuardEngine : IDisposable
         try { StopAllVirtualDesktops("guard_dispose"); } catch { }
         try { KillAllActiveBrowsers("guard_dispose"); } catch { }
         try { DisposeBilibiliComponents(); } catch { }
+        try { DisposeQqComponents(); } catch { }
         try { _outboundProxy?.Dispose(); } catch { }
         _db.Dispose();
     }

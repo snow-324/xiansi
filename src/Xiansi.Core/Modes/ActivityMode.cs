@@ -2,7 +2,7 @@ using Xiansi.Core.Storage;
 
 namespace Xiansi.Core.Modes;
 
-/// <summary>唤醒来源只有三种：用户指令、闹钟、开机或从睡眠恢复（总方案 6.1）。</summary>
+/// <summary>唤醒来源：用户指令、渠道消息（如 QQ 主人私聊）、闹钟、开机或从睡眠恢复（总方案 6.1、ADR-048）。</summary>
 public enum WakeSource
 {
     Alarm,
@@ -11,12 +11,14 @@ public enum WakeSource
     Boot,
     /// <summary>从睡眠（系统电源）中恢复。</summary>
     Resume,
+    /// <summary>外部渠道消息（M9 QQ：主人私聊按 UserCommand 规则处理，游戏期间也唤醒轻回复）。</summary>
+    ChannelMessage,
 }
 
 public static class WakeSourceExtensions
 {
-    /// <summary>自主唤醒：闹钟、开机、恢复。打游戏时这三种一律推迟；用户指令则照样执行（只做轻量回复）。</summary>
-    public static bool IsAutonomous(this WakeSource s) => s != WakeSource.UserCommand;
+    /// <summary>自主唤醒：闹钟、开机、恢复。打游戏时这三种一律推迟；用户指令与主人私聊渠道消息照样执行（只做轻量回复）。</summary>
+    public static bool IsAutonomous(this WakeSource s) => s is not (WakeSource.UserCommand or WakeSource.ChannelMessage);
 }
 
 /// <summary>活动模式（总方案 6.4）：和权限模式是两个独立的开关。</summary>
@@ -45,7 +47,7 @@ public static class ActivityPolicy
     };
 
     /// <summary>周期的作用范围：交给 M3 的大脑决定怎么受限。</summary>
-    public static string Scope(ActivityMode mode, WakeSource source) => source == WakeSource.UserCommand
+    public static string Scope(ActivityMode mode, WakeSource source) => source is WakeSource.UserCommand or WakeSource.ChannelMessage
         ? "respond"
         : mode == ActivityMode.StewardOnly ? "steward" : "full";
 }
