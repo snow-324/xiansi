@@ -184,11 +184,22 @@ public sealed class QqInboxPoller : IDisposable
     /// <summary>执行单次拉取与游标推进（便于测试确定性驱动）。</summary>
     public async Task<int> PollOnceAsync(CancellationToken ct = default)
     {
+        var (count, _) = await PollOnceInternalAsync(ct).ConfigureAwait(false);
+        return count;
+    }
+
+    private async Task<(int Count, bool Succeeded)> PollOnceInternalAsync(CancellationToken ct)
+    {
         var current = Interlocked.Read(ref _lastSeq);
         var resp = await _client.WaitAsync(current, _waitTimeoutMs, ct).ConfigureAwait(false);
-        if (resp == null || resp.Items.Count == 0)
+        if (resp == null)
         {
-            return 0;
+            return (0, false);
+        }
+
+        if (resp.Items.Count == 0)
+        {
+            return (0, true);
         }
 
         var privateItems = new List<QqInboxItem>();
@@ -248,7 +259,7 @@ public sealed class QqInboxPoller : IDisposable
             SaveCursor(maxSeq);
         }
 
-        return resp.Items.Count;
+        return (resp.Items.Count, true);
     }
 
     private void OnPrivateBatchReady(QqPrivateBatch batch)
@@ -301,7 +312,12 @@ public sealed class QqInboxPoller : IDisposable
         {
             try
             {
-                await PollOnceAsync(ct).ConfigureAwait(false);
+                var (_, ok) = await PollOnceInternalAsync(ct).ConfigureAwait(false);
+                if (!ok)
+                {
+                    // Guard 未就绪、急停或调用失败时退避，绝不零间隔空转刷 Guard 审计
+                    await Task.Delay(1500, ct).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -309,7 +325,7 @@ public sealed class QqInboxPoller : IDisposable
             }
             catch
             {
-                try { await Task.Delay(500, ct).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
+                try { await Task.Delay(1500, ct).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
             }
         }
     }

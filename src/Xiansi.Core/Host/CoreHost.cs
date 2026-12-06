@@ -9,6 +9,7 @@ using Xiansi.Core.Deliverables;
 using Xiansi.Core.Mcp;
 using Xiansi.Core.Memory;
 using Xiansi.Core.Modes;
+using Xiansi.Core.Qq;
 using Xiansi.Core.Skills;
 using Xiansi.Core.Storage;
 using Xiansi.Core.Wake;
@@ -86,6 +87,8 @@ public sealed class CoreHost : IDisposable
     private readonly CoreRuntime _runtime;
     private readonly CoreRequestHandler _requests;
     private readonly GuardMcpClient _guard;
+    private readonly GuardMcpClient _qqInboxGuard;
+    private readonly QqInboxPoller _qqPoller;
     private readonly TimeProvider _clock = TimeProvider.System;
     private readonly SystemPowerEvents _power;
     private readonly TuningState _tuning;
@@ -102,6 +105,8 @@ public sealed class CoreHost : IDisposable
         var modes = new ModeStore(_db, _clock);
         var cycles = new CycleStore(_db, _clock);
         _guard = new GuardMcpClient(m => Log("security", m));
+        // QQ 收件箱长轮询使用独立 MCP 连接，避免阻塞主 _guard 的大脑工具调用
+        _qqInboxGuard = new GuardMcpClient(m => Log("security", m));
         _gameList = new GameListStore(_db, _clock);
         var (game, builtinGameCount) = BuildGameProbe(o, _gameList);
 
@@ -144,6 +149,16 @@ public sealed class CoreHost : IDisposable
             game,
             new CoreRuntimeOptions { GameRecheck = TimeSpan.FromMinutes(o.GameRecheckMinutes) },
             autonomousGate: _ => _budget.CheckAutonomousGate());
+        _qqPoller = new QqInboxPoller(
+            _db,
+            new McpQqInboxClient(_qqInboxGuard),
+            _runtime,
+            _clock,
+            debouncerOptions: new PrivateDebouncerOptions(),
+            waitTimeoutMs: 25_000,
+            groupOptions: new GroupDebouncerOptions(),
+            airReader: new GroupAirReader(_llm),
+            enableNonOwnerSessions: true);
         _requests = new CoreRequestHandler(
             cycles,
             _budget,
@@ -266,11 +281,17 @@ public sealed class CoreHost : IDisposable
         switch (Wire.Type(msg))
         {
             case Wire.GuardReady:
-                _guard.Configure(msg["mcp_pipe"]!.GetValue<string>(), msg["guard_pid"]!.GetValue<int>(), msg["token"]!.GetValue<string>());
-                Log("guard_ready", $"guard_pid={msg["guard_pid"]}");
+                var mcpPipe = msg["mcp_pipe"]!.GetValue<string>();
+                var guardPid = msg["guard_pid"]!.GetValue<int>();
+                var guardToken = msg["token"]!.GetValue<string>();
+                _guard.Configure(mcpPipe, guardPid, guardToken);
+                _qqInboxGuard.Configure(mcpPipe, guardPid, guardToken);
+                _qqPoller.Start();
+                Log("guard_ready", $"guard_pid={guardPid}");
                 break;
             case Wire.GuardDown:
                 _guard.Clear();
+                _qqInboxGuard.Clear();
                 Log("guard_down", string.Empty);
                 break;
             case Wire.UserCommand:
@@ -417,8 +438,10 @@ public sealed class CoreHost : IDisposable
         _disposed = true;
         _brain.StreamEmitted -= _streamThrottler.Push;
         _streamThrottler.Dispose();
+        _qqPoller.Dispose();
         _power.Dispose();
         _runtime.Dispose();
+        _qqInboxGuard.DisposeAsync().AsTask().GetAwaiter().GetResult();
         _guard.DisposeAsync().AsTask().GetAwaiter().GetResult();
         _embedder.Dispose();
         _costStore.Dispose();
