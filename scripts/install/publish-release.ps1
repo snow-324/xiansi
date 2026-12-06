@@ -122,6 +122,27 @@ foreach ($comp in $componentDefs) {
     )
     Invoke-Native -FilePath "dotnet" -ArgumentList $pubArgs
 
+    if ($name -eq "Guard") {
+        $workerSrc = Join-Path $repoRoot "src\Xiansi.Guard\Bilibili\Workers\bili-platform-worker.mjs"
+        $workerDstDir = Join-Path (Join-Path $destDir "Bilibili") "Workers"
+        $workerDst = Join-Path $workerDstDir "bili-platform-worker.mjs"
+        if (Test-Path -LiteralPath $workerSrc) {
+            if (-not $DryRun) {
+                if (-not (Test-Path -LiteralPath $workerDst)) {
+                    Write-Info "补齐 B 站平台浏览器执行脚本：$workerSrc -> $workerDst"
+                    New-Item -ItemType Directory -Path $workerDstDir -Force | Out-Null
+                    Copy-Item -LiteralPath $workerSrc -Destination $workerDst -Force
+                }
+            }
+            else {
+                Write-Info "[DRY-RUN] 将包含 B 站平台浏览器执行脚本：$workerDst"
+            }
+        }
+        else {
+            throw "缺少 B 站平台浏览器执行脚本：$workerSrc"
+        }
+    }
+
     if ($name -eq "Shell") {
         $uiDistSrc = Join-Path (Join-Path $repoRoot "ui") "dist"
         $uiIndex = Join-Path $uiDistSrc "index.html"

@@ -82,6 +82,7 @@ public sealed class CoreHost : IDisposable
     private readonly DeliverableStore _deliverables;
     private readonly GameListStore _gameList;
     private readonly BrainDecider _brain;
+    private readonly CycleStreamThrottler _streamThrottler;
     private readonly CoreRuntime _runtime;
     private readonly CoreRequestHandler _requests;
     private readonly GuardMcpClient _guard;
@@ -135,6 +136,8 @@ public sealed class CoreHost : IDisposable
             UserPromptPath = userPromptPath,
             PublicPersona = _publicPersona,
         }, _skills, _deliverables);
+        _streamThrottler = new CycleStreamThrottler(WriteCycleStream);
+        _brain.StreamEmitted += _streamThrottler.Push;
 
         _runtime = new CoreRuntime(_db, _clock, alarms, modes, cycles,
             rt => new CycleRunner(cycles, alarms, _brain, _guard, game, new NoActiveWork(), _clock, abortReason: () => rt.AbortReason),
@@ -362,6 +365,31 @@ public sealed class CoreHost : IDisposable
         }
     }
 
+    private void WriteCycleStream(CycleStreamPacket pkt)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        lock (_out)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                _out.WriteLine(Wire.Line(Wire.CycleStream, ("payload", pkt.ToPayloadJson())));
+                _out.Flush();
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or IOException)
+            {
+            }
+        }
+    }
+
     private void PublishStatus(CoreStatus s)
     {
         lock (_out)
@@ -387,6 +415,8 @@ public sealed class CoreHost : IDisposable
     public void Dispose()
     {
         _disposed = true;
+        _brain.StreamEmitted -= _streamThrottler.Push;
+        _streamThrottler.Dispose();
         _power.Dispose();
         _runtime.Dispose();
         _guard.DisposeAsync().AsTask().GetAwaiter().GetResult();

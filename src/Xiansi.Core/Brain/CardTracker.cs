@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Xiansi.Common.Protocol;
 using Xiansi.Core.Storage;
 
 namespace Xiansi.Core.Brain;
@@ -75,7 +76,7 @@ public sealed class CardTracker
                 if (!string.IsNullOrWhiteSpace(state))
                 {
                     var now = _clock.GetUtcNow();
-                    var resJson = root["result"]?.ToJsonString();
+                    var resJson = root["result"]?.ToJsonString(Wire.RelaxedJsonOptions);
                     _db.Exec("""
                         UPDATE tracked_cards
                         SET status=$s, last_checked_at=$at, last_result_json=COALESCE($r, last_result_json)

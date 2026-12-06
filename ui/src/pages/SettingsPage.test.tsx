@@ -205,5 +205,74 @@ describe('模型配置升级：获取模型列表、思考强度与可选单价'
     expect(sent.config.price.reasoning_output_per_mtok_cny).toBe(16);
     await within(form).findByText('已保存');
   });
+
+  it('拉取模型后下拉选择自动回填单价并标注来源，手动修改后更新为手动修改', async () => {
+    const b = mock();
+    renderWith(<SettingsPage overview={b.data.overview} />, b);
+    const form = await screen.findByTestId('tier-form-triage');
+
+    await userEvent.click(within(form).getByTestId('fetch-models-btn'));
+    const select = await within(form).findByTestId('fetched-models-select');
+    await userEvent.selectOptions(select, 'deepseek-reasoner');
+
+    expect((within(form).getByRole('spinbutton', { name: '输入单价' }) as HTMLInputElement).value).toBe('2');
+    expect((within(form).getByRole('spinbutton', { name: '输出单价' }) as HTMLInputElement).value).toBe('3');
+    expect((within(form).getByTestId('price-cached-in') as HTMLInputElement).value).toBe('0.2');
+    expect((within(form).getByTestId('price-reasoning-out') as HTMLInputElement).value).toBe('3');
+    expect(within(form).getByTestId('price-source-badge')).toHaveTextContent('内置参考价');
+
+    // 手动覆盖修改
+    const inInput = within(form).getByRole('spinbutton', { name: '输入单价' });
+    await userEvent.clear(inInput);
+    await userEvent.type(inInput, '4.5');
+    expect(within(form).getByTestId('price-source-badge')).toHaveTextContent('手动修改');
+  });
+
+  it('开启分时优惠计费后随 models.set 提交北京时间区间与折扣系数', async () => {
+    const b = mock();
+    renderWith(<SettingsPage overview={b.data.overview} />, b);
+    const form = await screen.findByTestId('tier-form-triage');
+
+    await userEvent.click(within(form).getByTestId('tod-discount-switch'));
+    expect(within(form).getByTestId('tod-discount-fields')).toBeInTheDocument();
+
+    await userEvent.click(within(form).getByRole('button', { name: '保存这一档' }));
+    await waitFor(() => expect(callsOf(b, 'models.set')).toHaveLength(1));
+    const sent = callsOf(b, 'models.set')[0] as {
+      config: {
+        time_of_day_discount?: {
+          enabled: boolean;
+          off_peak_start_bjt: string;
+          off_peak_end_bjt: string;
+          off_peak_multiplier: number;
+          peak_multiplier: number;
+        };
+      };
+    };
+    expect(sent.config.time_of_day_discount).toEqual({
+      enabled: true,
+      off_peak_start_bjt: '00:30',
+      off_peak_end_bjt: '08:30',
+      off_peak_multiplier: 0.5,
+      peak_multiplier: 1,
+    });
+  });
+
+  it('点击「查询网关余额」展示实测余额；不支持的网关优雅提示不报错', async () => {
+    const b = mock();
+    renderWith(<SettingsPage overview={b.data.overview} />, b);
+    const form = await screen.findByTestId('tier-form-triage');
+
+    // 默认 DeepSeek 端点：返回余额
+    await userEvent.click(within(form).getByTestId('check-balance-btn'));
+    expect(await within(form).findByTestId('gateway-balance-value')).toHaveTextContent('¥42.68');
+
+    // 切换到不支持余额接口的网关：优雅提示，不弹红框报错
+    const urlInput = within(form).getByRole('textbox', { name: `${TIER_LABELS.triage} Base URL` });
+    await userEvent.clear(urlInput);
+    await userEvent.type(urlInput, 'https://api.example.com/v1');
+    await userEvent.click(within(form).getByTestId('check-balance-btn'));
+    expect(await within(form).findByTestId('gateway-balance-unsupported')).toHaveTextContent('该网关未提供余额接口');
+  });
 });
 

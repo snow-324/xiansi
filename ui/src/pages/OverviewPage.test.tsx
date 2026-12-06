@@ -1,7 +1,7 @@
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { BreakerStatus } from '../bridge/contract';
+import type { BreakerStatus, CycleStreamEvent } from '../bridge/contract';
 import { formatTime } from '../format';
 import { callsOf, mock, renderWith } from '../test/helpers';
 import { OverviewPage } from './OverviewPage';
@@ -15,6 +15,10 @@ function emitJournalAppended(b: ReturnType<typeof mock>, cycleId: string) {
   (b as unknown as { emit: (event: 'journal.appended', data: { cycle_id: string }) => void }).emit('journal.appended', {
     cycle_id: cycleId,
   });
+}
+
+function emitCycleStream(b: ReturnType<typeof mock>, ev: CycleStreamEvent) {
+  (b as unknown as { emit: (event: 'cycle.stream', data: CycleStreamEvent) => void }).emit('cycle.stream', ev);
 }
 
 function show(breakers: BreakerStatus[]) {
@@ -174,17 +178,28 @@ describe('总览页顶部「对话与回复」区', () => {
     expect(screen.queryByTestId('vd-inline-popover')).toBeNull();
   });
 
-  it('每条动态内可折叠展开完整思考步骤与工具调用，并对不可信内容做 UntrustedText 隔离', async () => {
+  it('每条动态内可折叠展开 P2 过程摘要与合并工具调用，按需展开单条详情并对不可信内容做 UntrustedText 隔离', async () => {
     const b = mock();
     const { container } = renderWith(<OverviewPage overview={b.data.overview} onOpen={() => undefined} />, b);
 
     const toggle = await screen.findByTestId('thinking-toggle-C-0105');
     expect(screen.queryByTestId('thinking-panel-C-0105')).toBeNull();
 
+    // 严格「上过程、下回复」：过程区 DOM 永远位于回复正文之前
+    const processSection = screen.getByTestId('process-section-C-0105');
+    const replySection = screen.getByTestId('conversation-reply-C-0105');
+    expect(processSection.compareDocumentPosition(replySection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
     await userEvent.click(toggle);
     const panel = screen.getByTestId('thinking-panel-C-0105');
-    expect(panel).toHaveTextContent('闹钟唤醒');
-    expect(panel).toHaveTextContent('列出下载目录');
+    expect(panel).toHaveTextContent('申请删除');
+    // 点开合并的工具组 -> 再点单条工具才看完整参数与卡片号
+    const groupToggle = within(panel).getByRole('button', { name: /列出|申请删除/ });
+    await userEvent.click(groupToggle);
+    const toolList = panel.querySelector('ul');
+    expect(toolList).not.toBeNull();
+    const deleteRow = within(toolList!).getByRole('button', { name: /申请删除/ });
+    await userEvent.click(deleteRow);
     expect(panel).toHaveTextContent('D-4W8T');
     expect(container.querySelector('script')).toBeNull();
 
@@ -433,7 +448,7 @@ describe('总览页顶部「对话与回复」区', () => {
     expect(reply).toHaveTextContent('<b>字面HTML</b>');
   });
 
-  it('running 周期实时默认展开步骤与工具调用进度，完成后保持展开不跳动并支持手动收起', async () => {
+  it('P2：running 周期实时默认展开过程区（上过程、下回复），完成后自动折叠为顶部一行摘要且支持按需展开', async () => {
     const b = mock();
     b.data.overview.next_alarm = null;
     b.data.cycles = [
@@ -448,8 +463,12 @@ describe('总览页顶部「对话与回复」区', () => {
         tool_calls: 1,
         alarm_set: null,
         steps: [
-          { at: '2026-12-06T03:10:01Z', phase: 'snapshot', summary: 'command_id=CMD-LIVE-1' },
-          { at: '2026-12-06T03:10:02Z', phase: 'decide', summary: '先列目录看看占用。' },
+          { at: '2026-12-06T03:10:01Z', phase: 'wake', summary: 'source=Boot mode=FullAutonomous' },
+          { at: '2026-12-06T03:10:01Z', phase: 'snapshot', summary: 'game=False; pending_alarms=1; command_id=CMD-LIVE-1' },
+          { at: '2026-12-06T03:10:01Z', phase: 'recall', summary: 'recalled=5 active_projects=1' },
+          { at: '2026-12-06T03:10:01Z', phase: 'decide', summary: 'mode=llm' },
+          { at: '2026-12-06T03:10:01Z', phase: 'act', summary: 'llm_tool_loop' },
+          { at: '2026-12-06T03:10:02Z', phase: 'decide', step_kind: 'thought', summary: '先列目录看看占用。' },
           {
             at: '2026-12-06T03:10:03Z',
             phase: 'act',
@@ -475,22 +494,31 @@ describe('总览页顶部「对话与回复」区', () => {
       b,
     );
 
-    // 运行中直接原地展开步骤面板，不缩成单一等待占位
+    // 运行中直接原地展开 P2 过程面板，且隐藏所有内部机器调试行
     const panel = await screen.findByTestId('thinking-panel-CYC-LIVE-1');
     expect(panel).toHaveTextContent('先列目录看看占用。');
-    expect(panel).toHaveTextContent('path="D:/temp"');
-    expect(panel).toHaveTextContent('12 items');
+    expect(panel).toHaveTextContent('列出 temp');
+    expect(panel).not.toHaveTextContent('source=Boot');
+    expect(panel).not.toHaveTextContent('mode=llm');
+    expect(panel).not.toHaveTextContent('llm_tool_loop');
+    expect(panel).not.toHaveTextContent('recalled=5');
+    expect(panel).not.toHaveTextContent('pending_alarms=1');
     expect(screen.getByTestId('conversation-pending-status')).toBeInTheDocument();
     expect(screen.queryByTestId('conversation-pending')).toBeNull();
 
-    // 增量追加第二步工具调用并刷新
+    // 严格「上过程、下回复」
+    const processSection = screen.getByTestId('process-section-CYC-LIVE-1');
+    const replySection = screen.getByTestId('conversation-reply-CYC-LIVE-1');
+    expect(processSection.compareDocumentPosition(replySection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // 增量追加第二步工具调用并刷新 -> 连续工具自动合并为极简人话摘要
     b.data.cycles[0]!.tool_calls = 2;
     b.data.cycles[0]!.steps.push({
       at: '2026-12-06T03:10:05Z',
       phase: 'act',
-      summary: 'read_file ok',
+      summary: 'read_text ok',
       tool_call: {
-        tool: 'read_file',
+        tool: 'read_text',
         ok: true,
         result_code: 'Ok',
         args_summary: 'path="D:/temp/report.txt"',
@@ -502,10 +530,10 @@ describe('总览页顶部「对话与回复」区', () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId('thinking-panel-CYC-LIVE-1')).toHaveTextContent('path="D:/temp/report.txt"');
+      expect(screen.getByTestId('thinking-panel-CYC-LIVE-1')).toHaveTextContent('读取 report.txt，列出 1 个目录');
     });
 
-    // 周期完成后平滑保持步骤面板展开（不会骤然收起导致页面跳动），且仍可手动点击收起
+    // 周期完成后顶部自动折叠为清爽一行摘要，点击后可手动展开查看详情
     b.data.cycles[0]!.status = 'completed';
     b.data.cycles[0]!.ended_at = '2026-12-06T03:10:08Z';
     b.data.cycles[0]!.steps.push({
@@ -518,10 +546,57 @@ describe('总览页顶部「对话与回复」区', () => {
     });
 
     expect(await screen.findByTestId('conversation-reply-CYC-LIVE-1')).toHaveTextContent('已经查完，最大的是 report.txt。');
-    expect(screen.getByTestId('thinking-panel-CYC-LIVE-1')).toBeInTheDocument();
+    expect(screen.queryByTestId('thinking-panel-CYC-LIVE-1')).toBeNull();
+    expect(screen.getByTestId('thinking-toggle-CYC-LIVE-1')).toHaveTextContent('已用时 8 秒 · 思考 1 次 · 调用 2 次工具');
 
     await userEvent.click(screen.getByTestId('thinking-toggle-CYC-LIVE-1'));
-    expect(screen.queryByTestId('thinking-panel-CYC-LIVE-1')).toBeNull();
+    expect(screen.getByTestId('thinking-panel-CYC-LIVE-1')).toBeInTheDocument();
+  });
+
+  it('P2 实时流式推送（cycle.stream）：穿插展示思考链、阶段短语、合并工具与最下方逐字 SafeMarkdown 回复', async () => {
+    const b = mock();
+    b.data.overview.next_alarm = null;
+    b.data.cycles = [
+      {
+        cycle_id: 'CYC-STREAM-P2',
+        wake_source: 'user_command',
+        wake_detail: '读一下运维手册并总结',
+        started_at: '2026-12-06T04:00:00Z',
+        ended_at: null,
+        status: 'running',
+        cost_cny: 0.002,
+        tool_calls: 0,
+        alarm_set: null,
+        steps: [],
+      },
+    ];
+
+    renderWith(<OverviewPage overview={b.data.overview} onOpen={() => undefined} />, b);
+    await screen.findByTestId('conversation-turn-CYC-STREAM-P2');
+
+    act(() => {
+      emitCycleStream(b, { cycle_id: 'CYC-STREAM-P2', seq: 1, kind: 'reasoning', delta: '先规划读取手册和检查状态。', turn: 0 });
+      emitCycleStream(b, { cycle_id: 'CYC-STREAM-P2', seq: 2, kind: 'text', delta: '我先去翻一下手册。', turn: 0 });
+      emitCycleStream(b, { cycle_id: 'CYC-STREAM-P2', seq: 3, kind: 'tool_start', tool: 'read_text', delta: '读取 闲思运维手册.md', args_summary: 'path=D:\\Xiansi\\playground\\闲思运维手册.md', turn: 0 });
+      emitCycleStream(b, { cycle_id: 'CYC-STREAM-P2', seq: 4, kind: 'tool_end', tool: 'read_text', delta: '读取 闲思运维手册.md', ok: true, result_code: 'ok', result_summary: '{"ok":true}', turn: 0 });
+      emitCycleStream(b, { cycle_id: 'CYC-STREAM-P2', seq: 5, kind: 'tool_start', tool: 'list_dir', delta: '列出 playground', args_summary: 'path=D:\\Xiansi\\playground', turn: 0 });
+      emitCycleStream(b, { cycle_id: 'CYC-STREAM-P2', seq: 6, kind: 'tool_end', tool: 'list_dir', delta: '列出 playground', ok: true, result_code: 'ok', turn: 0 });
+      emitCycleStream(b, { cycle_id: 'CYC-STREAM-P2', seq: 7, kind: 'tool_start', tool: 'guard_status', delta: '检查安全状态', turn: 0 });
+      emitCycleStream(b, { cycle_id: 'CYC-STREAM-P2', seq: 8, kind: 'tool_end', tool: 'guard_status', delta: '检查安全状态', ok: true, result_code: 'ok', turn: 0 });
+      emitCycleStream(b, { cycle_id: 'CYC-STREAM-P2', seq: 9, kind: 'text', delta: '## 总结\n\n- 手册已读完', turn: 1 });
+    });
+
+    const panel = await screen.findByTestId('thinking-panel-CYC-STREAM-P2');
+    expect(panel).toHaveTextContent('我先去翻一下手册。');
+    expect(panel).toHaveTextContent('读取 闲思运维手册.md，列出 1 个目录，检查安全状态');
+
+    const reply = screen.getByTestId('conversation-reply-CYC-STREAM-P2');
+    expect(reply.querySelector('h2')).toHaveTextContent('总结');
+    expect(reply).toHaveTextContent('手册已读完');
+
+    // 上过程、下回复严格有序
+    const processSection = screen.getByTestId('process-section-CYC-STREAM-P2');
+    expect(processSection.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('闹钟左侧显示真实设定时间而非未来唤醒时间，且后续回复排在上一轮闹钟之后', async () => {

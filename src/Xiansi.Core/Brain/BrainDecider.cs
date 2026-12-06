@@ -147,6 +147,9 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
 
     public bool LastCycleTainted { get; private set; }
 
+    /// <summary>实时流式事件（reasoning / text / tool_start / tool_end / done），供 CoreHost 节流推送给前端。</summary>
+    public event Action<CycleStreamPacket>? StreamEmitted;
+
     /// <summary>
     /// 标准 <see cref="IDecider"/> 入口（兼容不走交互循环的调用方）：给出规则引擎决策。
     /// 真实认知周期经 <see cref="CycleRunner"/> 自动走 <see cref="ExecuteCycleAsync"/> 完整多轮工具循环。
@@ -182,10 +185,12 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         // ---------------- SNAPSHOT：读取 Guard 状态（同步审查费用到账本）+ 复查历史待确认卡片
         if (!ctx.Request.LightOnly)
         {
+            EmitToolStart(ctx.CycleId, "guard_status", null, 0, clock);
             var statusRes = await SafeInvokeAsync(toolInvoker, "guard_status", null, ct).ConfigureAwait(false);
             toolCalls++;
             setToolCalls(toolCalls);
             logEvent("TOOL", $"#{toolCalls} guard_status ok={statusRes.Ok} {Trim(statusRes.Summary)}");
+            EmitToolEnd(ctx.CycleId, "guard_status", null, statusRes.Ok, statusRes.Summary, 0, clock);
             transcript.Add(TranscriptEntry("snapshot_tool", "guard_status", statusRes.Ok, statusRes.Summary));
             if (statusRes.Ok)
             {
@@ -202,10 +207,12 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                 }
 
                 var cardArgs = new JsonObject { ["card_id"] = pending.CardId };
+                EmitToolStart(ctx.CycleId, "card_status", cardArgs, 0, clock);
                 var cardRes = await SafeInvokeAsync(toolInvoker, "card_status", cardArgs, ct).ConfigureAwait(false);
                 toolCalls++;
                 setToolCalls(toolCalls);
                 logEvent("TOOL", FormatToolEvent(toolCalls, "card_status", cardRes.Ok, cardArgs, cardRes.Summary));
+                EmitToolEnd(ctx.CycleId, "card_status", cardArgs, cardRes.Ok, cardRes.Summary, 0, clock);
                 if (cardRes.Ok)
                 {
                     taint.ObserveToolResult("card_status", cardRes.Summary);
@@ -253,12 +260,17 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
             // 打游戏时的用户指令：只做轻量回复，不调用任何工具，回复简短
             logStep(CycleState.Act, "light_only: tools disabled");
             var lightMsgs = BuildInitialMessages(ctx, guardMode, guardStatusSummary, activeProjects, recalled, activeSkills, clock, lightOnly: true);
-            var call = await _llm.CompleteAsync(
+            var call = await _llm.CompleteStreamingAsync(
                 ModelTier.Triage,
                 lightMsgs,
                 new ChatOptions { MaxOutputTokens = 256, Tools = [] },
+                onChunk: chunk => EmitStreamChunk(ctx.CycleId, chunk, 0, clock),
                 cycleId: ctx.CycleId,
                 ct: ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(call.ReasoningText))
+            {
+                logEvent("REASONING", TrimReasoning(call.ReasoningText));
+            }
             if (call.Succeeded && call.Response != null)
             {
                 finalReply = TrimReply(call.Response.Text, _options.MaxLightReplyChars);
@@ -284,7 +296,14 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
             {
                 ct.ThrowIfCancellationRequested();
 
-                var call = await _llm.CompleteAsync(ModelTier.Main, messages, chatOptions, cycleId: ctx.CycleId, ct: ct).ConfigureAwait(false);
+                var currentTurn = turn;
+                var call = await _llm.CompleteStreamingAsync(
+                    ModelTier.Main,
+                    messages,
+                    chatOptions,
+                    onChunk: chunk => EmitStreamChunk(ctx.CycleId, chunk, currentTurn, clock),
+                    cycleId: ctx.CycleId,
+                    ct: ct).ConfigureAwait(false);
                 if (!call.Succeeded || call.Response == null)
                 {
                     usedFallback = true;
@@ -292,6 +311,12 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                     logEvent("LLM_FALLBACK", $"{fallbackReason}: {call.ErrorMessage}");
                     replySb.AppendLine(BuildRuleEngineReply(ctx, guardMode, activeProjects.Count, recalled.Count));
                     break;
+                }
+
+                if (!string.IsNullOrWhiteSpace(call.ReasoningText))
+                {
+                    logEvent("REASONING", TrimReasoning(call.ReasoningText));
+                    transcript.Add(new JsonObject { ["kind"] = "reasoning", ["turn"] = turn, ["text"] = TrimReasoning(call.ReasoningText) });
                 }
 
                 // 将助手回复追加进对话历史
@@ -383,6 +408,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
 
                     // 5) 执行 Core 内置技能/成果工具，或 Guard MCP 工具
                     var argsObj = ConvertArgs(fc.Arguments);
+                    EmitToolStart(ctx.CycleId, fc.Name, argsObj, turn, clock);
                     ToolResult rawRes;
                     if (IsCoreLocalTool(fc.Name))
                     {
@@ -395,6 +421,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                     toolCalls++;
                     setToolCalls(toolCalls);
                     logEvent("TOOL", FormatToolEvent(toolCalls, fc.Name, rawRes.Ok, argsObj, rawRes.Summary));
+                    EmitToolEnd(ctx.CycleId, fc.Name, argsObj, rawRes.Ok, rawRes.Summary, turn, clock);
 
                     // 6) 对 B 站只读工具强制打标 tainted=true，先记污点与非阻塞卡片，再经隐私过滤器脱敏后才回喂给云端模型
                     var effectiveSummary = BiliChannelHelper.EnsureBiliReadResultTainted(fc.Name, rawRes.Summary);
@@ -488,6 +515,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         LastReply = finalReply;
         LastCycleUsedFallback = usedFallback;
         LastCycleTainted = taint.IsTainted;
+        EmitStreamDone(ctx.CycleId, clock);
 
         return new BrainCycleExecutionResult(
             toolCalls,
@@ -1139,4 +1167,77 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
     }
 
     private static string Trim(string s) => s.Length <= 200 ? s : s[..200] + "…";
+
+    private static string TrimReasoning(string s)
+    {
+        var t = s.Trim();
+        return t.Length <= 4000 ? t : t[..4000] + "…";
+    }
+
+    private void EmitStreamChunk(string cycleId, LlmStreamChunk chunk, int turn, TimeProvider clock)
+    {
+        if (StreamEmitted == null || string.IsNullOrEmpty(chunk.Delta))
+        {
+            return;
+        }
+
+        var kind = chunk.Kind == LlmStreamChunkKind.Reasoning ? "reasoning" : "text";
+        StreamEmitted.Invoke(new CycleStreamPacket(
+            cycleId,
+            Seq: 0,
+            Kind: kind,
+            Delta: chunk.Delta,
+            Turn: turn,
+            At: clock.GetUtcNow().ToString("O")));
+    }
+
+    private void EmitToolStart(string cycleId, string toolName, JsonObject? argsObj, int turn, TimeProvider clock)
+    {
+        if (StreamEmitted == null)
+        {
+            return;
+        }
+
+        StreamEmitted.Invoke(new CycleStreamPacket(
+            cycleId,
+            Seq: 0,
+            Kind: "tool_start",
+            Delta: ToolHumanizer.DescribeToolStart(toolName, argsObj),
+            Tool: toolName,
+            ArgsSummary: SummarizeToolArgs(argsObj),
+            Turn: turn,
+            At: clock.GetUtcNow().ToString("O")));
+    }
+
+    private void EmitToolEnd(string cycleId, string toolName, JsonObject? argsObj, bool ok, string rawSummary, int turn, TimeProvider clock)
+    {
+        if (StreamEmitted == null)
+        {
+            return;
+        }
+
+        var (code, cardId, shortSummary) = ToolHumanizer.SummarizeToolResult(ok, rawSummary);
+        StreamEmitted.Invoke(new CycleStreamPacket(
+            cycleId,
+            Seq: 0,
+            Kind: "tool_end",
+            Delta: ToolHumanizer.DescribeToolStart(toolName, argsObj),
+            Tool: toolName,
+            ArgsSummary: SummarizeToolArgs(argsObj),
+            Ok: ok,
+            ResultCode: code,
+            ResultSummary: shortSummary,
+            CardId: cardId,
+            Turn: turn,
+            At: clock.GetUtcNow().ToString("O")));
+    }
+
+    private void EmitStreamDone(string cycleId, TimeProvider clock)
+    {
+        StreamEmitted?.Invoke(new CycleStreamPacket(
+            cycleId,
+            Seq: 0,
+            Kind: "done",
+            At: clock.GetUtcNow().ToString("O")));
+    }
 }

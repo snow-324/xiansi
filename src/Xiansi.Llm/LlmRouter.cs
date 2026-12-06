@@ -1,5 +1,7 @@
 using System.ClientModel;
 using System.ClientModel.Primitives;
+using System.Globalization;
+using System.Text.Json;
 using Anthropic;
 using Microsoft.Extensions.AI;
 using OpenAI;
@@ -13,7 +15,29 @@ public sealed record LlmCallResult(
     string? ErrorMessage,
     decimal CostCny,
     long InputTokens,
-    long OutputTokens);
+    long OutputTokens,
+    bool UsedGatewayCost = false,
+    string? ReasoningText = null);
+
+/// <summary>单次 LLM HTTP 调用中从网关响应体（<c>usage.cost</c> 等）或响应头捕获的实计费用。</summary>
+public sealed class GatewayBillingCapture
+{
+    private const decimal MaxReasonableSingleCallCostCny = 10_000m;
+
+    public decimal? ActualCostCny { get; private set; }
+    public string? Source { get; private set; }
+
+    public void TryRecord(decimal costCny, string source)
+    {
+        if (costCny < 0m || costCny > MaxReasonableSingleCallCostCny)
+        {
+            return;
+        }
+
+        ActualCostCny = Math.Round(costCny, 6, MidpointRounding.AwayFromZero);
+        Source = source;
+    }
+}
 
 /// <summary>
 /// 底层模型客户端工厂：基于 <c>Microsoft.Extensions.AI</c> 11.0.1 统一 OpenAI 兼容协议（OpenAI 2.15.0）与 Anthropic 协议（Anthropic 13.14.0）。
@@ -24,7 +48,8 @@ public static class LlmClientFactory
     public static IChatClient CreateRawClient(
         ModelEndpointConfig endpoint,
         string explicitApiKey,
-        Func<ModelEndpointConfig, HttpMessageHandler>? handlerFactory = null)
+        Func<ModelEndpointConfig, HttpMessageHandler>? handlerFactory = null,
+        GatewayBillingCapture? billingCapture = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         if (string.IsNullOrWhiteSpace(explicitApiKey))
@@ -42,18 +67,7 @@ public static class LlmClientFactory
             throw new InvalidOperationException("Endpoint ModelName is required.");
         }
 
-        var innerHandler = handlerFactory?.Invoke(endpoint) ?? new SocketsHttpHandler
-        {
-            UseProxy = endpoint.UseSystemProxy,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-        };
-        HttpMessageHandler handler = NeedsVertexExpressKeyHeader(endpoint.BaseUrl, explicitApiKey)
-            ? new VertexExpressKeyHandler(explicitApiKey, innerHandler)
-            : innerHandler;
-        var httpClient = new HttpClient(handler, disposeHandler: true)
-        {
-            Timeout = TimeSpan.FromSeconds(Math.Clamp(endpoint.TimeoutSeconds, 1, 600)),
-        };
+        var httpClient = CreateHttpClient(endpoint, explicitApiKey, handlerFactory, billingCapture);
 
         return endpoint.Protocol switch
         {
@@ -78,6 +92,37 @@ public static class LlmClientFactory
             }.AsIChatClient(endpoint.ModelName, Math.Max(64, endpoint.MaxOutputTokens)),
 
             _ => throw new NotSupportedException($"Unsupported LLM protocol: {endpoint.Protocol}"),
+        };
+    }
+
+    public static HttpClient CreateHttpClient(
+        ModelEndpointConfig endpoint,
+        string explicitApiKey,
+        Func<ModelEndpointConfig, HttpMessageHandler>? handlerFactory = null,
+        GatewayBillingCapture? billingCapture = null)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        if (string.IsNullOrWhiteSpace(explicitApiKey))
+        {
+            throw new InvalidOperationException("Explicit API key is required; implicit environment fallback is forbidden.");
+        }
+
+        var innerHandler = handlerFactory?.Invoke(endpoint) ?? new SocketsHttpHandler
+        {
+            UseProxy = endpoint.UseSystemProxy,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        };
+        HttpMessageHandler handler = NeedsVertexExpressKeyHeader(endpoint.BaseUrl, explicitApiKey)
+            ? new VertexExpressKeyHandler(explicitApiKey, innerHandler)
+            : innerHandler;
+        if (billingCapture != null)
+        {
+            handler = new BillingMetadataCaptureHandler(billingCapture, handler);
+        }
+
+        return new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = TimeSpan.FromSeconds(Math.Clamp(endpoint.TimeoutSeconds, 1, 600)),
         };
     }
 
@@ -107,6 +152,180 @@ public static class LlmClientFactory
             return base.SendAsync(request, cancellationToken);
         }
     }
+
+    private sealed class BillingMetadataCaptureHandler(GatewayBillingCapture capture, HttpMessageHandler innerHandler) : DelegatingHandler(innerHandler)
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                return response;
+            }
+
+            try
+            {
+                // 1) 先检查响应头中的实计费用
+                if (TryExtractCostFromHeaders(response, out var headerCostCny))
+                {
+                    capture.TryRecord(headerCostCny, "header");
+                }
+
+                // 2) 再检查 JSON 响应体 usage.cost / usage.cost_cny（优先于响应头）
+                var mediaType = response.Content.Headers.ContentType?.MediaType;
+                if (mediaType != null && mediaType.Contains("json", StringComparison.OrdinalIgnoreCase))
+                {
+                    await response.Content.LoadIntoBufferAsync(cancellationToken).ConfigureAwait(false);
+                    var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                    if (TryExtractCostFromJsonBody(body, out var bodyCostCny))
+                    {
+                        capture.TryRecord(bodyCostCny, "usage");
+                    }
+                }
+            }
+            catch
+            {
+                // 费用元数据解析失败绝不影响主对话响应
+            }
+
+            return response;
+        }
+
+        private static bool TryExtractCostFromHeaders(HttpResponseMessage response, out decimal costCny)
+        {
+            costCny = 0m;
+            if (TryReadHeaderDecimal(response, "x-cost-cny", out var cny)
+                || TryReadHeaderDecimal(response, "x-usage-cost-cny", out cny)
+                || TryReadHeaderDecimal(response, "x-xiansi-cost-cny", out cny))
+            {
+                costCny = cny;
+                return true;
+            }
+
+            if (TryReadHeaderDecimal(response, "x-openrouter-cost", out var usd)
+                || TryReadHeaderDecimal(response, "x-cost-usd", out usd))
+            {
+                costCny = usd * ModelPricingCatalog.DefaultUsdToCnyRate;
+                return true;
+            }
+
+            if (TryReadHeaderDecimal(response, "x-usage-cost", out var generic)
+                || TryReadHeaderDecimal(response, "x-billing-cost", out generic))
+            {
+                var curr = ReadHeaderString(response, "x-billing-currency") ?? ReadHeaderString(response, "x-cost-currency");
+                var rate = string.Equals(curr, "CNY", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(curr, "RMB", StringComparison.OrdinalIgnoreCase)
+                    ? 1m
+                    : ModelPricingCatalog.DefaultUsdToCnyRate;
+                costCny = generic * rate;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryExtractCostFromJsonBody(string body, out decimal costCny)
+        {
+            costCny = 0m;
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                return false;
+            }
+
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("usage", out var usage)
+                || usage.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (TryReadJsonNonNegativeDecimal(usage, "cost_cny", out var directCny)
+                || TryReadJsonNonNegativeDecimal(usage, "actual_cost_cny", out directCny))
+            {
+                costCny = directCny;
+                return true;
+            }
+
+            if (TryReadJsonNonNegativeDecimal(usage, "cost", out var rawCost)
+                || TryReadJsonNonNegativeDecimal(usage, "total_cost", out rawCost))
+            {
+                var curr = ReadJsonString(usage, "cost_currency") ?? ReadJsonString(usage, "currency");
+                var rate = string.Equals(curr, "CNY", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(curr, "RMB", StringComparison.OrdinalIgnoreCase)
+                    ? 1m
+                    : ModelPricingCatalog.DefaultUsdToCnyRate;
+                costCny = rawCost * rate;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryReadHeaderDecimal(HttpResponseMessage response, string headerName, out decimal value)
+        {
+            value = 0m;
+            var raw = ReadHeaderString(response, headerName);
+            return !string.IsNullOrWhiteSpace(raw)
+                && decimal.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+                && value >= 0m;
+        }
+
+        private static string? ReadHeaderString(HttpResponseMessage response, string headerName)
+        {
+            if (response.Headers.TryGetValues(headerName, out var vals))
+            {
+                return vals.FirstOrDefault();
+            }
+
+            if (response.Content.Headers.TryGetValues(headerName, out var cVals))
+            {
+                return cVals.FirstOrDefault();
+            }
+
+            return null;
+        }
+
+        private static bool TryReadJsonNonNegativeDecimal(JsonElement obj, string propName, out decimal value)
+        {
+            value = 0m;
+            if (!obj.TryGetProperty(propName, out var el))
+            {
+                return false;
+            }
+
+            if (el.ValueKind == JsonValueKind.Number)
+            {
+                if (el.TryGetDecimal(out var dec) && dec >= 0m)
+                {
+                    value = dec;
+                    return true;
+                }
+
+                if (el.TryGetDouble(out var dbl) && double.IsFinite(dbl) && dbl >= 0d && dbl <= (double)decimal.MaxValue)
+                {
+                    value = (decimal)dbl;
+                    return true;
+                }
+            }
+            else if (el.ValueKind == JsonValueKind.String
+                && decimal.TryParse(el.GetString()?.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+                && parsed >= 0m)
+            {
+                value = parsed;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static string? ReadJsonString(JsonElement obj, string propName)
+        {
+            return obj.TryGetProperty(propName, out var el) && el.ValueKind == JsonValueKind.String
+                ? el.GetString()?.Trim()
+                : null;
+        }
+    }
 }
 
 /// <summary>
@@ -122,6 +341,7 @@ public sealed class LlmRouter
     private readonly BudgetController _budget;
     private readonly PrivacyFilter _privacy;
     private readonly Func<ModelEndpointConfig, HttpMessageHandler>? _handlerFactory;
+    private readonly TimeProvider _clock;
     private readonly object _sync = new();
     private LlmRouterConfig _config;
 
@@ -129,13 +349,15 @@ public sealed class LlmRouter
         LlmConfigStore configStore,
         BudgetController budget,
         PrivacyFilter? privacy = null,
-        Func<ModelEndpointConfig, HttpMessageHandler>? handlerFactory = null)
+        Func<ModelEndpointConfig, HttpMessageHandler>? handlerFactory = null,
+        TimeProvider? clock = null)
     {
         _configStore = configStore;
         _budget = budget;
         _config = configStore.Load();
         _privacy = privacy ?? new PrivacyFilter(_config.Privacy);
         _handlerFactory = handlerFactory;
+        _clock = clock ?? TimeProvider.System;
         _budget.UpdateConfig(_config.Budget);
     }
 
@@ -219,12 +441,14 @@ public sealed class LlmRouter
 
         long inTok = 0, outTok = 0;
         decimal cost = 0m;
+        var usedGatewayCost = false;
+        var billingCapture = new GatewayBillingCapture();
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(ep.TimeoutSeconds, 1, 600)));
 
         try
         {
-            using var raw = LlmClientFactory.CreateRawClient(ep, apiKey, _handlerFactory);
+            using var raw = LlmClientFactory.CreateRawClient(ep, apiKey, _handlerFactory, billingCapture);
             using var pipeline = new ChatClientBuilder(raw)
                 .Use(getResponseFunc: async (msgs, opts, innerClient, token) =>
                 {
@@ -235,8 +459,23 @@ public sealed class LlmRouter
                         outTok = u.OutputTokenCount ?? 0;
                         var cachedTok = ReadAdditionalCount(u, "CachedInputTokenCount", "InputTokenDetails.CachedTokenCount", "cached_tokens", "cache_read_input_tokens");
                         var reasonTok = ReadAdditionalCount(u, "ReasoningTokenCount", "OutputTokenDetails.ReasoningTokenCount", "reasoning_tokens", "thoughts_token_count");
-                        cost = ep.CalculateCostCny(inTok, outTok, cachedTok, reasonTok);
+                        if (billingCapture.ActualCostCny is { } gatewayCost)
+                        {
+                            cost = gatewayCost;
+                            usedGatewayCost = true;
+                        }
+                        else
+                        {
+                            cost = ep.CalculateCostCny(inTok, outTok, cachedTok, reasonTok, _clock.GetUtcNow());
+                        }
+
                         _budget.RecordUsage(costSource, tier, ep.ModelName, inTok, outTok, cost, cycleId);
+                    }
+                    else if (billingCapture.ActualCostCny is { } gatewayOnlyCost)
+                    {
+                        cost = gatewayOnlyCost;
+                        usedGatewayCost = true;
+                        _budget.RecordUsage(costSource, tier, ep.ModelName, 0, 0, cost, cycleId);
                     }
 
                     return resp;
@@ -249,7 +488,120 @@ public sealed class LlmRouter
             ApplyThinkingEffort(effectiveOpts, ep);
 
             var response = await pipeline.GetResponseAsync(sanitized, effectiveOpts, timeoutCts.Token).ConfigureAwait(false);
-            return new LlmCallResult(true, response, null, null, cost, inTok, outTok);
+            return new LlmCallResult(true, response, null, null, cost, inTok, outTok, usedGatewayCost);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new LlmCallResult(false, null, "timeout", $"llm call timed out after {ep.TimeoutSeconds}s", cost, inTok, outTok, usedGatewayCost);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new LlmCallResult(false, null, "llm_error:" + ex.GetType().Name, ex.Message, cost, inTok, outTok, usedGatewayCost);
+        }
+    }
+
+    /// <summary>
+    /// 流式（SSE）模型对话入口：实时透出思考链增量（Reasoning）与正文增量（Text），
+    /// 兼容 DeepSeek <c>reasoning_content</c>、OpenAI 兼容 <c>reasoning</c> 以及 Gemini 思考链与 Anthropic 思考流。
+    /// 若服务端返回非流式 JSON（如测试替身），自动平滑兼容。
+    /// </summary>
+    public async Task<LlmCallResult> CompleteStreamingAsync(
+        ModelTier tier,
+        IReadOnlyList<ChatMessage> messages,
+        ChatOptions? options = null,
+        Action<LlmStreamChunk>? onChunk = null,
+        string? cycleId = null,
+        string costSource = BudgetController.SourceCore,
+        CancellationToken ct = default)
+    {
+        var cfg = CurrentConfig;
+        var ep = cfg.ResolveTier(tier);
+        if (ep == null)
+        {
+            return new LlmCallResult(false, null, "not_configured", "no model endpoint configured", 0m, 0, 0);
+        }
+
+        var apiKey = _configStore.ResolveApiKey(ep);
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            return new LlmCallResult(false, null, "missing_api_key", $"endpoint '{ep.Id}' has no explicit key", 0m, 0, 0);
+        }
+
+        var sanitized = SanitizeMessages(messages);
+        var effectiveOpts = options?.Clone() ?? new ChatOptions();
+        effectiveOpts.ModelId ??= ep.ModelName;
+        effectiveOpts.MaxOutputTokens ??= ep.MaxOutputTokens;
+        ApplyThinkingEffort(effectiveOpts, ep);
+
+        long inTok = 0, outTok = 0;
+        decimal cost = 0m;
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(ep.TimeoutSeconds, 1, 600)));
+
+        try
+        {
+            if (ep.Protocol == LlmProtocol.OpenAiCompatible)
+            {
+                using var httpClient = LlmClientFactory.CreateHttpClient(ep, apiKey, _handlerFactory);
+                var (response, reasoningText, usage) = await OpenAiCompatibleStreamClient.SendStreamingAsync(
+                    httpClient,
+                    ep,
+                    apiKey,
+                    sanitized,
+                    effectiveOpts,
+                    onChunk,
+                    timeoutCts.Token).ConfigureAwait(false);
+
+                if (usage != null)
+                {
+                    inTok = usage.InputTokens;
+                    outTok = usage.OutputTokens;
+                    cost = ep.CalculateCostCny(inTok, outTok, usage.CachedInputTokens, usage.ReasoningTokens, _clock.GetUtcNow());
+                    _budget.RecordUsage(costSource, tier, ep.ModelName, inTok, outTok, cost, cycleId);
+                }
+
+                return new LlmCallResult(true, response, null, null, cost, inTok, outTok, UsedGatewayCost: false, ReasoningText: reasoningText);
+            }
+
+            // Anthropic 协议：经 M.E.AI 流式 API 实时消费 TextReasoningContent 与 TextContent
+            using var raw = LlmClientFactory.CreateRawClient(ep, apiKey, _handlerFactory);
+            var updates = new List<ChatResponseUpdate>();
+            var reasoningSb = new System.Text.StringBuilder();
+            await foreach (var update in raw.GetStreamingResponseAsync(sanitized, effectiveOpts, timeoutCts.Token).ConfigureAwait(false))
+            {
+                updates.Add(update);
+                foreach (var content in update.Contents)
+                {
+                    switch (content)
+                    {
+                        case TextReasoningContent rc when !string.IsNullOrEmpty(rc.Text):
+                            reasoningSb.Append(rc.Text);
+                            onChunk?.Invoke(new LlmStreamChunk(LlmStreamChunkKind.Reasoning, rc.Text));
+                            break;
+                        case TextContent tc when !string.IsNullOrEmpty(tc.Text):
+                            onChunk?.Invoke(new LlmStreamChunk(LlmStreamChunkKind.Text, tc.Text));
+                            break;
+                    }
+                }
+            }
+
+            var assembled = updates.ToChatResponse();
+            if (assembled.Usage is { } u)
+            {
+                inTok = u.InputTokenCount ?? 0;
+                outTok = u.OutputTokenCount ?? 0;
+                var cachedTok = ReadAdditionalCount(u, "CachedInputTokenCount", "InputTokenDetails.CachedTokenCount", "cached_tokens", "cache_read_input_tokens");
+                var reasonTok = ReadAdditionalCount(u, "ReasoningTokenCount", "OutputTokenDetails.ReasoningTokenCount", "reasoning_tokens", "thoughts_token_count");
+                cost = ep.CalculateCostCny(inTok, outTok, cachedTok, reasonTok, _clock.GetUtcNow());
+                _budget.RecordUsage(costSource, tier, ep.ModelName, inTok, outTok, cost, cycleId);
+            }
+
+            var reasoning = reasoningSb.Length > 0 ? reasoningSb.ToString() : null;
+            return new LlmCallResult(true, assembled, null, null, cost, inTok, outTok, UsedGatewayCost: false, ReasoningText: reasoning);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {

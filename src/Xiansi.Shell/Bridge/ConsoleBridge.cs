@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Xiansi.Common.Protocol;
 using Xiansi.Shell.Host;
 
 namespace Xiansi.Shell.Bridge;
@@ -16,6 +17,8 @@ public interface IBridgeBackend
     event Action<string>? Notice;
 
     event Action<string>? JournalAppended;
+
+    event Action<JsonObject>? CycleStream;
 
     Task<EmergencyResult> EmergencyStopAsync();
 
@@ -54,6 +57,12 @@ public sealed class ShellBridgeBackend : IBridgeBackend
     {
         add => _host.JournalAppended += value;
         remove => _host.JournalAppended -= value;
+    }
+
+    public event Action<JsonObject>? CycleStream
+    {
+        add => _host.CycleStream += value;
+        remove => _host.CycleStream -= value;
     }
 
     public Task<EmergencyResult> EmergencyStopAsync() => _host.EmergencyStopAsync();
@@ -157,6 +166,7 @@ public sealed class ConsoleBridge : IDisposable
         _backend.ViewChanged += OnViewChanged;
         _backend.Notice += OnNotice;
         _backend.JournalAppended += OnJournalAppended;
+        _backend.CycleStream += OnCycleStream;
     }
 
     /// <summary>向前端推送序列化后的 <c>BridgeEvent</c> JSON（供 WebView2 调用 <c>PostWebMessageAsJson</c>）。</summary>
@@ -291,6 +301,7 @@ public sealed class ConsoleBridge : IDisposable
             case "models.get":
             case "models.set":
             case "models.fetch":
+            case "models.balance":
             case "skills.list":
             case "skills.get":
             case "skills.approve":
@@ -907,6 +918,9 @@ public sealed class ConsoleBridge : IDisposable
     private void OnJournalAppended(string cycleId) =>
         EmitEvent("journal.appended", new JsonObject { ["cycle_id"] = cycleId });
 
+    private void OnCycleStream(JsonObject payload) =>
+        EmitEvent("cycle.stream", payload);
+
     private async Task EmitOverviewChangedSafeAsync(CancellationToken ct)
     {
         if (_disposed || EventEmitted == null)
@@ -938,7 +952,7 @@ public sealed class ConsoleBridge : IDisposable
             ["event"] = eventName,
             ["data"] = data.DeepClone(),
         };
-        EventEmitted?.Invoke(env.ToJsonString());
+        EventEmitted?.Invoke(env.ToJsonString(Wire.RelaxedJsonOptions));
     }
 
     private static string FormatOk(long id, JsonNode result) => new JsonObject
@@ -948,7 +962,7 @@ public sealed class ConsoleBridge : IDisposable
         ["id"] = id,
         ["ok"] = true,
         ["result"] = result,
-    }.ToJsonString();
+    }.ToJsonString(Wire.RelaxedJsonOptions);
 
     private static string FormatError(long id, string code, string? message)
     {
@@ -965,7 +979,7 @@ public sealed class ConsoleBridge : IDisposable
             ["id"] = id,
             ["ok"] = false,
             ["error"] = err,
-        }.ToJsonString();
+        }.ToJsonString(Wire.RelaxedJsonOptions);
     }
 
     public void Dispose()
@@ -979,6 +993,7 @@ public sealed class ConsoleBridge : IDisposable
         _backend.ViewChanged -= OnViewChanged;
         _backend.Notice -= OnNotice;
         _backend.JournalAppended -= OnJournalAppended;
+        _backend.CycleStream -= OnCycleStream;
         _pollTimer?.Dispose();
         _pollGate.Dispose();
     }

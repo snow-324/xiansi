@@ -55,25 +55,123 @@ public interface IBilibiliBrowserTransport
 /// </summary>
 public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
 {
+    public const string WorkerFileName = "bili-platform-worker.mjs";
+
     private readonly string? _preferredBrowserExe;
     private readonly string? _workerScriptPath;
     private readonly TimeSpan _timeout;
+    private readonly bool _allowLoopbackForTest;
     private readonly object _procLock = new();
     private Process? _activeProc;
     private JobObjectProcessHost? _activeJob;
+    private Process? _interactiveLoginProc;
+    private JobObjectProcessHost? _interactiveLoginJob;
+    private string? _interactiveLoginWsUrl;
 
     public ChromiumPlaywrightTransport(
         string? preferredBrowserExe = null,
         string? workerScriptPath = null,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        bool allowLoopbackForTest = false)
     {
         _preferredBrowserExe = preferredBrowserExe;
-        _workerScriptPath = workerScriptPath;
+        _workerScriptPath = workerScriptPath is null
+            ? ResolveWorkerScriptPath()
+            : ResolveWorkerScriptPath(workerScriptPath);
         _timeout = timeout ?? TimeSpan.FromSeconds(90);
+        _allowLoopbackForTest = allowLoopbackForTest;
+    }
+
+    public string? WorkerScriptPath => _workerScriptPath;
+
+    /// <summary>
+    /// 自动定位 B 站平台浏览器执行脚本：
+    /// 1) 显式传入路径时严格使用该路径（不存在则返回 null，便于测试未配置场景）；
+    /// 2) 未传入时依次探测发布目录 Bilibili/Workers/bili-platform-worker.mjs、同级目录与开发仓库源码目录。
+    /// </summary>
+    public static string? ResolveWorkerScriptPath(string? configuredPath = null, string? baseDir = null)
+    {
+        if (configuredPath is not null)
+        {
+            if (string.IsNullOrWhiteSpace(configuredPath))
+            {
+                return null;
+            }
+
+            var full = Path.GetFullPath(configuredPath);
+            return File.Exists(full) ? full : null;
+        }
+
+        var root = string.IsNullOrWhiteSpace(baseDir) ? AppContext.BaseDirectory : Path.GetFullPath(baseDir);
+        string[] directCandidates =
+        [
+            Path.Combine(root, "Bilibili", "Workers", WorkerFileName),
+            Path.Combine(root, WorkerFileName),
+        ];
+
+        foreach (var candidate in directCandidates)
+        {
+            if (File.Exists(candidate))
+            {
+                return Path.GetFullPath(candidate);
+            }
+        }
+
+        var dir = new DirectoryInfo(root);
+        for (var i = 0; i < 6 && dir != null; i++, dir = dir.Parent)
+        {
+            var devCandidate = Path.Combine(dir.FullName, "src", "Xiansi.Guard", "Bilibili", "Workers", WorkerFileName);
+            if (File.Exists(devCandidate))
+            {
+                return Path.GetFullPath(devCandidate);
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>硬红线：严禁触碰用户真实浏览器配置目录（Chrome / Edge / Firefox / Brave User Data）。</summary>
+    public static bool IsRealBrowserProfileDirectory(string? profileDir)
+    {
+        if (string.IsNullOrWhiteSpace(profileDir))
+        {
+            return true;
+        }
+
+        var normalized = Path.GetFullPath(profileDir).Replace('/', '\\');
+        string[] forbidden =
+        [
+            @"\Google\Chrome\User Data",
+            @"\Microsoft\Edge\User Data",
+            @"\Mozilla\Firefox\Profiles",
+            @"\BraveSoftware\Brave-Browser\User Data",
+            @"\Chromium\User Data",
+        ];
+
+        foreach (var seg in forbidden)
+        {
+            if (normalized.Contains(seg, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public async Task<JsonDocument> ExecuteAsync(string profileDir, string action, string targetUrl, object payload, CancellationToken ct = default)
     {
+        if (IsRealBrowserProfileDirectory(profileDir))
+        {
+            return ErrorJson("real_browser_profile_forbidden", "禁止触碰用户真实浏览器配置目录，必须使用独立隔离 Profile");
+        }
+
+        var urlCheck = BilibiliPolicy.EvaluatePlatformUrl(targetUrl, _allowLoopbackForTest);
+        if (!urlCheck.Allowed)
+        {
+            return ErrorJson(urlCheck.Code, $"目标 URL 未通过 B 站白名单校验: {urlCheck.Code}");
+        }
+
         var browserExe = ChromiumLocator.FindInstalledBrowser(_preferredBrowserExe);
         if (browserExe == null)
         {
@@ -86,12 +184,35 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
         }
 
         Directory.CreateDirectory(profileDir);
+
+        string? activeLoginWs = null;
+        if (string.Equals(action, "login_start", StringComparison.Ordinal))
+        {
+            KillInteractiveLogin();
+        }
+        else
+        {
+            lock (_procLock)
+            {
+                if (_interactiveLoginProc is { HasExited: false } && !string.IsNullOrWhiteSpace(_interactiveLoginWsUrl))
+                {
+                    activeLoginWs = _interactiveLoginWsUrl;
+                }
+                else if (_interactiveLoginProc is { HasExited: true })
+                {
+                    CleanupInteractiveLoginLocked();
+                }
+            }
+        }
+
         var reqJson = JsonSerializer.Serialize(new
         {
             action,
-            target_url = targetUrl,
+            target_url = urlCheck.NormalizedUrl,
             profile_dir = profileDir,
             browser_executable = browserExe,
+            allow_loopback_for_test = _allowLoopbackForTest,
+            cdp_ws_url = activeLoginWs,
             payload,
         });
 
@@ -110,6 +231,7 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
 
         var job = JobObjectProcessHost.CreateKillOnClose();
         Process? proc = null;
+        var transferredToInteractive = false;
         try
         {
             proc = Process.Start(psi);
@@ -136,6 +258,53 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(_timeout);
 
+            if (string.Equals(action, "login_start", StringComparison.Ordinal))
+            {
+                var firstLine = await proc.StandardOutput.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(firstLine))
+                {
+                    var errText = await proc.StandardError.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
+                    return ErrorJson("playwright_worker_failed", string.IsNullOrWhiteSpace(errText) ? "empty login_start output" : errText.Trim());
+                }
+
+                var loginDoc = JsonDocument.Parse(firstLine);
+                var loginRoot = loginDoc.RootElement;
+                if (loginRoot.TryGetProperty("keep_alive", out var keepAlive)
+                    && keepAlive.ValueKind == JsonValueKind.True
+                    && !proc.HasExited)
+                {
+                    var wsUrl = loginRoot.TryGetProperty("cdp_ws_url", out var wsEl) && wsEl.ValueKind == JsonValueKind.String
+                        ? wsEl.GetString()
+                        : null;
+                    lock (_procLock)
+                    {
+                        _interactiveLoginProc = proc;
+                        _interactiveLoginJob = job;
+                        _interactiveLoginWsUrl = wsUrl;
+                        if (ReferenceEquals(_activeProc, proc))
+                        {
+                            _activeProc = null;
+                            _activeJob = null;
+                        }
+                    }
+
+                    transferredToInteractive = true;
+                    // 剥离内部 cdp_ws_url / keep_alive，仅向上层返回标准登录提示
+                    var sanitized = JsonDocument.Parse(JsonSerializer.Serialize(new
+                    {
+                        ok = loginRoot.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True,
+                        qr_url = loginRoot.TryGetProperty("qr_url", out var qrEl) && qrEl.ValueKind == JsonValueKind.String ? qrEl.GetString() : null,
+                        qr_screenshot_path = loginRoot.TryGetProperty("qr_screenshot_path", out var shotEl) && shotEl.ValueKind == JsonValueKind.String ? shotEl.GetString() : null,
+                        session_hint = loginRoot.TryGetProperty("session_hint", out var hintEl) && hintEl.ValueKind == JsonValueKind.String ? hintEl.GetString() : null,
+                    }));
+                    loginDoc.Dispose();
+                    return sanitized;
+                }
+
+                await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                return loginDoc;
+            }
+
             var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
             var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
             await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
@@ -160,18 +329,21 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
         }
         finally
         {
-            lock (_procLock)
+            if (!transferredToInteractive)
             {
-                if (ReferenceEquals(_activeProc, proc))
+                lock (_procLock)
                 {
-                    _activeProc = null;
-                    _activeJob = null;
+                    if (ReferenceEquals(_activeProc, proc))
+                    {
+                        _activeProc = null;
+                        _activeJob = null;
+                    }
                 }
-            }
 
-            job.KillTree();
-            try { if (proc is { HasExited: false }) proc.Kill(entireProcessTree: true); } catch { }
-            try { proc?.Dispose(); } catch { }
+                job.KillTree();
+                try { if (proc is { HasExited: false }) proc.Kill(entireProcessTree: true); } catch { }
+                try { proc?.Dispose(); } catch { }
+            }
         }
     }
 
@@ -181,7 +353,26 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
         {
             try { _activeJob?.KillTree(); } catch { }
             try { if (_activeProc is { HasExited: false }) _activeProc.Kill(entireProcessTree: true); } catch { }
+            CleanupInteractiveLoginLocked();
         }
+    }
+
+    private void KillInteractiveLogin()
+    {
+        lock (_procLock)
+        {
+            CleanupInteractiveLoginLocked();
+        }
+    }
+
+    private void CleanupInteractiveLoginLocked()
+    {
+        try { _interactiveLoginJob?.KillTree(); } catch { }
+        try { if (_interactiveLoginProc is { HasExited: false }) _interactiveLoginProc.Kill(entireProcessTree: true); } catch { }
+        try { _interactiveLoginProc?.Dispose(); } catch { }
+        _interactiveLoginProc = null;
+        _interactiveLoginJob = null;
+        _interactiveLoginWsUrl = null;
     }
 
     private static JsonDocument ErrorJson(string code, string message) =>
@@ -196,6 +387,7 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
 public sealed class ChromiumBilibiliPlatformBrowser : IBilibiliPlatformBrowser
 {
     public const string HomeUrl = "https://www.bilibili.com/";
+    public const string LoginUrl = "https://passport.bilibili.com/login";
     public const string FeedUrl = "https://t.bilibili.com/";
     public const string MemberUploadUrl = "https://member.bilibili.com/platform/upload/video/frame";
     public const string MemberManageUrl = "https://member.bilibili.com/platform/upload-manager/article";
@@ -213,7 +405,7 @@ public sealed class ChromiumBilibiliPlatformBrowser : IBilibiliPlatformBrowser
     {
         _profileDir = profileDir ?? throw new ArgumentNullException(nameof(profileDir));
         _breaker = breaker ?? throw new ArgumentNullException(nameof(breaker));
-        _transport = transport ?? new ChromiumPlaywrightTransport();
+        _transport = transport ?? new ChromiumPlaywrightTransport(allowLoopbackForTest: allowLoopbackForTest);
         _allowLoopbackForTest = allowLoopbackForTest;
     }
 
@@ -255,7 +447,7 @@ public sealed class ChromiumBilibiliPlatformBrowser : IBilibiliPlatformBrowser
             return new BilibiliLoginStartResult(false, null, null, null, cooldown.Code, "risk control cooldown active");
         }
 
-        var urlCheck = ValidateUrl(HomeUrl);
+        var urlCheck = ValidateUrl(LoginUrl);
         if (!urlCheck.Allowed)
         {
             return new BilibiliLoginStartResult(false, null, null, null, urlCheck.Code, "URL blocked by whitelist");

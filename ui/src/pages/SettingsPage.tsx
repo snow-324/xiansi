@@ -17,7 +17,9 @@ import { useEffect, useState } from 'react';
 import type {
   ModelKeyUpdate,
   ModelPrice,
+  ModelPricingSuggestion,
   ModelProtocol,
+  ModelsBalanceResult,
   ModelSettings,
   ModelTierConfig,
   ModelTierName,
@@ -25,6 +27,7 @@ import type {
   SpendLimits,
   SpendThresholdName,
   ThinkingEffort,
+  TimeOfDayDiscountConfig,
 } from '../bridge/contract';
 import { rawError, type RawError } from '../bridge/client';
 import { useAction, useBridge } from '../bridge/react';
@@ -107,6 +110,17 @@ const useStyles = makeStyles({
   },
   priceInput: { width: '100%', fontVariantNumeric: 'tabular-nums' },
   effortSelect: { minWidth: '220px' },
+  priceSourceBadge: {
+    fontSize: '12px',
+    color: tokens.colorBrandForeground1,
+    fontWeight: tokens.fontWeightSemibold,
+  },
+  todGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+    gap: tokens.spacingHorizontalM,
+    alignItems: 'start',
+  },
 });
 
 export function SettingsPage({ overview }: { overview: Overview | null }) {
@@ -380,9 +394,15 @@ interface TierDraft {
   priceReasoningOut: string;
   thinkingEffort: ThinkingEffort;
   proxy: boolean;
+  todEnabled: boolean;
+  todStartBjt: string;
+  todEndBjt: string;
+  todOffPeakMult: string;
+  todPeakMult: string;
 }
 
 function draftFrom(c: ModelTierConfig | null): TierDraft {
+  const tod = c?.time_of_day_discount;
   return {
     protocol: c?.protocol ?? 'openai_compatible',
     base_url: c?.base_url ?? '',
@@ -396,7 +416,25 @@ function draftFrom(c: ModelTierConfig | null): TierDraft {
     priceReasoningOut: c?.price.reasoning_output_per_mtok_cny != null ? String(c.price.reasoning_output_per_mtok_cny) : '',
     thinkingEffort: c?.thinking_effort ?? 'default',
     proxy: c?.use_system_proxy ?? false,
+    todEnabled: tod?.enabled ?? false,
+    todStartBjt: tod?.off_peak_start_bjt ?? '00:30',
+    todEndBjt: tod?.off_peak_end_bjt ?? '08:30',
+    todOffPeakMult: String(tod?.off_peak_multiplier ?? 0.5),
+    todPeakMult: String(tod?.peak_multiplier ?? 1),
   };
+}
+
+const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function formatGatewayBalance(res: ModelsBalanceResult): string {
+  const curr = (res.currency ?? 'CNY').toUpperCase();
+  if (curr === 'CNY' || curr === 'RMB') {
+    const val = res.balance ?? res.balance_cny ?? 0;
+    return yuan(val);
+  }
+  const orig = res.balance != null ? `${curr} ${res.balance.toFixed(2)}` : '';
+  const approx = res.balance_cny != null ? `（约 ${yuan(res.balance_cny)}）` : '';
+  return `${orig}${approx}`.trim();
 }
 
 function parseOptionalPrice(raw: string): { ok: true; value: number | null } | { ok: false } {
@@ -421,15 +459,24 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
   const [d, setD] = useState<TierDraft>(() => draftFrom(config));
   const [saved, setSaved] = useState(false);
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [fetchedPricing, setFetchedPricing] = useState<Record<string, ModelPricingSuggestion>>({});
+  const [priceSource, setPriceSource] = useState<'gateway' | 'builtin' | 'manual' | null>(null);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [fetchStatus, setFetchStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [checkingBalance, setCheckingBalance] = useState(false);
+  const [balanceResult, setBalanceResult] = useState<ModelsBalanceResult | null>(null);
 
   const set = <K extends keyof TierDraft>(k: K, v: TierDraft[K]) => {
     // 换成别的 Key 处理方式时，已经敲进去的 Key 立即丢掉（不藏在看不见的状态里）
     setD((x) => ({ ...x, [k]: v, ...(k === 'keyAction' && v !== 'set' ? { keyValue: '' } : {}) }));
     if (k === 'protocol' || k === 'base_url') {
       setFetchedModels([]);
+      setFetchedPricing({});
       setFetchStatus(null);
+      setBalanceResult(null);
+    }
+    if (k === 'priceIn' || k === 'priceOut' || k === 'priceCachedIn' || k === 'priceReasoningOut') {
+      setPriceSource((cur) => (cur ? 'manual' : null));
     }
     setSaved(false);
   };
@@ -441,10 +488,18 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
   const cachedIn = parseOptionalPrice(d.priceCachedIn);
   const reasoningOut = parseOptionalPrice(d.priceReasoningOut);
 
+  const todStartOk = !d.todEnabled || HHMM_RE.test(d.todStartBjt.trim());
+  const todEndOk = !d.todEnabled || HHMM_RE.test(d.todEndBjt.trim());
+  const todOffPeakNum = Number(d.todOffPeakMult);
+  const todPeakNum = Number(d.todPeakMult);
+  const todOffPeakOk = !d.todEnabled || (d.todOffPeakMult.trim().length > 0 && Number.isFinite(todOffPeakNum) && todOffPeakNum >= 0.01 && todOffPeakNum <= 2);
+  const todPeakOk = !d.todEnabled || (d.todPeakMult.trim().length > 0 && Number.isFinite(todPeakNum) && todPeakNum >= 0.01 && todPeakNum <= 2);
+  const todOk = todStartOk && todEndOk && todOffPeakOk && todPeakOk;
+
   // 第 3 条：只允许 https，http 只允许本机回环（控制台这一处自己查，Shell 和 Core 另外各查一遍）
   const url = checkBaseUrl(d.base_url);
   const keyOk = d.keyAction === 'set' ? d.keyValue.length > 0 : d.keyAction === 'env' ? /^[A-Za-z_][A-Za-z0-9_]*$/.test(d.keyEnv) : true;
-  const valid = url.ok && d.model.trim().length > 0 && priceInOk && priceOutOk && cachedIn.ok && reasoningOut.ok && keyOk;
+  const valid = url.ok && d.model.trim().length > 0 && priceInOk && priceOutOk && cachedIn.ok && reasoningOut.ok && todOk && keyOk;
 
   const run = async <T,>(fn: () => Promise<T>): Promise<T | undefined> => {
     setBusy(true);
@@ -473,6 +528,7 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
       });
       if (!res.ok) {
         setFetchedModels([]);
+        setFetchedPricing({});
         setFetchStatus({
           ok: false,
           text: res.error?.trim() || '获取模型列表失败，请检查接口地址、协议和 Key，或直接在上方手填模型名。',
@@ -480,17 +536,63 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
         return;
       }
       const unique = Array.from(new Set(res.models.map((m) => m.trim()).filter((m) => m.length > 0)));
+      const pricingMap = res.pricing ?? {};
       setFetchedModels(unique);
+      setFetchedPricing(pricingMap);
+      const pricedCount = Object.keys(pricingMap).length;
       if (unique.length === 0) {
         setFetchStatus({ ok: false, text: '接口返回了空列表，请直接在上方手填模型名。' });
+      } else if (pricedCount > 0) {
+        setFetchStatus({ ok: true, text: `已获取 ${unique.length} 个模型（其中 ${pricedCount} 个含参考/网关单价），下拉选择即可自动回填单价。` });
       } else {
         setFetchStatus({ ok: true, text: `已获取 ${unique.length} 个模型，可下拉选择，也可以继续手填。` });
       }
     } catch (e) {
       setFetchedModels([]);
+      setFetchedPricing({});
       setFetchStatus({ ok: false, text: rawError(e).message });
     } finally {
       setFetchingModels(false);
+    }
+  };
+
+  const applySelectedModel = (modelId: string) => {
+    const suggestion = fetchedPricing[modelId];
+    setD((x) => ({
+      ...x,
+      model: modelId,
+      ...(suggestion
+        ? {
+            priceIn: String(suggestion.input_per_mtok_cny),
+            priceOut: String(suggestion.output_per_mtok_cny),
+            priceCachedIn: suggestion.cached_input_per_mtok_cny != null ? String(suggestion.cached_input_per_mtok_cny) : '',
+            priceReasoningOut: suggestion.reasoning_output_per_mtok_cny != null ? String(suggestion.reasoning_output_per_mtok_cny) : '',
+          }
+        : {}),
+    }));
+    if (suggestion) {
+      setPriceSource(suggestion.source);
+    }
+    setSaved(false);
+  };
+
+  const checkBalance = async () => {
+    if (!url.ok || checkingBalance) return;
+    setCheckingBalance(true);
+    setBalanceResult(null);
+    try {
+      const res = await bridge.call('models.balance', {
+        protocol: d.protocol,
+        base_url: url.value,
+        ...(d.keyAction === 'set' && d.keyValue.length > 0 ? { api_key: d.keyValue } : {}),
+        tier,
+        use_system_proxy: d.proxy,
+      });
+      setBalanceResult(res);
+    } catch {
+      setBalanceResult({ ok: false, supported: false, message: '该网关未提供余额接口' });
+    } finally {
+      setCheckingBalance(false);
     }
   };
 
@@ -499,13 +601,24 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
       d.keyAction === 'set' ? { action: 'set', value: d.keyValue } : d.keyAction === 'env' ? { action: 'env', env_var: d.keyEnv } : { action: d.keyAction };
     // 无论成功与否，Key 都立即从表单里清掉（不留在界面状态里）
     setD((x) => ({ ...x, keyValue: '' }));
-    if (!valid || !url.ok || !cachedIn.ok || !reasoningOut.ok) return; // 前端再拦一次
+    if (!valid || !url.ok || !cachedIn.ok || !reasoningOut.ok || !todOk) return; // 前端再拦一次
     const price: ModelPrice = {
       input_per_mtok_cny: priceIn,
       output_per_mtok_cny: priceOut,
       cached_input_per_mtok_cny: cachedIn.value,
       reasoning_output_per_mtok_cny: reasoningOut.value,
     };
+    const todPayload: TimeOfDayDiscountConfig | null | undefined = d.todEnabled
+      ? {
+          enabled: true,
+          off_peak_start_bjt: d.todStartBjt.trim(),
+          off_peak_end_bjt: d.todEndBjt.trim(),
+          off_peak_multiplier: todOffPeakNum,
+          peak_multiplier: todPeakNum,
+        }
+      : config?.time_of_day_discount != null
+        ? null
+        : undefined;
     const r = await run(() =>
       bridge.call('models.set', {
         tier,
@@ -517,6 +630,7 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
           price,
           thinking_effort: d.thinkingEffort,
           use_system_proxy: d.proxy,
+          ...(todPayload !== undefined ? { time_of_day_discount: todPayload } : {}),
         },
       }),
     );
@@ -533,7 +647,10 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
       onSaved(r);
       setD(draftFrom(null));
       setFetchedModels([]);
+      setFetchedPricing({});
+      setPriceSource(null);
       setFetchStatus(null);
+      setBalanceResult(null);
     }
   };
 
@@ -576,26 +693,38 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
               >
                 {fetchingModels ? '获取中…' : '获取模型列表'}
               </Button>
+              <Button
+                disabled={!url.ok || checkingBalance || busy}
+                onClick={() => void checkBalance()}
+                data-testid="check-balance-btn"
+              >
+                {checkingBalance ? '查询中…' : '查询网关余额'}
+              </Button>
             </div>
           </Field>
         </div>
 
         {fetchedModels.length > 0 && (
-          <Field label="已获取的模型列表（选择后自动填入模型名，仍可手填覆盖）">
+          <Field label="已获取的模型列表（选择后自动填入模型名与可用单价，仍可手填覆盖）">
             <Select
               aria-label="已获取的模型列表"
               data-testid="fetched-models-select"
               value={fetchedModels.includes(d.model) ? d.model : ''}
               onChange={(_, v) => {
-                if (v.value) set('model', v.value);
+                if (v.value) applySelectedModel(v.value);
               }}
             >
               <option value="">请选择一个模型（共 {fetchedModels.length} 个）</option>
-              {fetchedModels.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
+              {fetchedModels.map((m) => {
+                const sp = fetchedPricing[m];
+                const tag = sp ? (sp.source === 'gateway' ? ' · 网关返回单价' : ' · 内置参考价') : '';
+                return (
+                  <option key={m} value={m}>
+                    {m}
+                    {tag}
+                  </option>
+                );
+              })}
             </Select>
           </Field>
         )}
@@ -608,6 +737,22 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
           ) : (
             <Text size={200} className={s.err} role="alert" data-testid="fetch-models-error">
               <UntrustedText text={fetchStatus.text} />
+            </Text>
+          )
+        )}
+
+        {balanceResult && (
+          balanceResult.ok ? (
+            <Text size={200} className={s.ok} role="status" data-testid="gateway-balance-value">
+              网关实测余额：{formatGatewayBalance(balanceResult)}
+            </Text>
+          ) : !balanceResult.supported ? (
+            <Text size={200} className={s.hint} role="status" data-testid="gateway-balance-unsupported">
+              <UntrustedText text={balanceResult.message || '该网关未提供余额接口'} />
+            </Text>
+          ) : (
+            <Text size={200} className={s.hint} role="status" data-testid="gateway-balance-error">
+              <UntrustedText text={balanceResult.message || '余额查询未完成'} />
             </Text>
           )
         )}
@@ -644,6 +789,15 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
 
       <div className={s.subPanel}>
         <Text className={s.subTitle}>思考强度与计费单价</Text>
+        {priceSource && (
+          <Text size={200} className={s.priceSourceBadge} data-testid="price-source-badge">
+            {priceSource === 'gateway'
+              ? '单价来源：网关返回（可手动修改）'
+              : priceSource === 'builtin'
+                ? '单价来源：内置参考价（可手动修改）'
+                : '单价来源：手动修改'}
+          </Text>
+        )}
         <div className={s.row}>
           <Field label="思考强度" hint="控制推理模型的思考预算；非推理模型保持默认即可">
             <Select
@@ -714,6 +868,78 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
             />
           </Field>
         </div>
+        <Switch
+          checked={d.todEnabled}
+          onChange={(_, v) => set('todEnabled', v.checked)}
+          label="启用分时优惠计费（如 DeepSeek 官方北京时间 00:30–08:30 低谷半价）"
+          data-testid="tod-discount-switch"
+        />
+        {d.todEnabled && (
+          <div className={s.todGrid} data-testid="tod-discount-fields">
+            <Field
+              label="低谷起点（北京时间）"
+              validationState={!todStartOk ? 'error' : 'none'}
+              validationMessage={!todStartOk ? '格式 HH:mm' : undefined}
+            >
+              <Input
+                className={s.priceInput}
+                value={d.todStartBjt}
+                onChange={(_, v) => set('todStartBjt', v.value)}
+                placeholder="00:30"
+                aria-label="低谷起点"
+                data-testid="tod-start-bjt"
+              />
+            </Field>
+            <Field
+              label="低谷终点（北京时间）"
+              validationState={!todEndOk ? 'error' : 'none'}
+              validationMessage={!todEndOk ? '格式 HH:mm' : undefined}
+            >
+              <Input
+                className={s.priceInput}
+                value={d.todEndBjt}
+                onChange={(_, v) => set('todEndBjt', v.value)}
+                placeholder="08:30"
+                aria-label="低谷终点"
+                data-testid="tod-end-bjt"
+              />
+            </Field>
+            <Field
+              label="低谷系数（0.01–2）"
+              validationState={!todOffPeakOk ? 'error' : 'none'}
+              validationMessage={!todOffPeakOk ? '0.01–2.0' : undefined}
+            >
+              <Input
+                className={s.priceInput}
+                type="number"
+                min={0.01}
+                max={2}
+                step={0.05}
+                value={d.todOffPeakMult}
+                onChange={(_, v) => set('todOffPeakMult', v.value)}
+                aria-label="低谷系数"
+                data-testid="tod-offpeak-mult"
+              />
+            </Field>
+            <Field
+              label="高峰系数（0.01–2）"
+              validationState={!todPeakOk ? 'error' : 'none'}
+              validationMessage={!todPeakOk ? '0.01–2.0' : undefined}
+            >
+              <Input
+                className={s.priceInput}
+                type="number"
+                min={0.01}
+                max={2}
+                step={0.05}
+                value={d.todPeakMult}
+                onChange={(_, v) => set('todPeakMult', v.value)}
+                aria-label="高峰系数"
+                data-testid="tod-peak-mult"
+              />
+            </Field>
+          </div>
+        )}
       </div>
 
       <div className={s.row}>

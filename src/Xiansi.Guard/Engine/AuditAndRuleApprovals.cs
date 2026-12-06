@@ -221,7 +221,7 @@ public sealed partial class GuardEngine
         {
             var parsed = JsonNode.Parse(payloadJson);
             var safe = SanitizeAuditJsonNode(parsed);
-            text = safe?.ToJsonString() ?? string.Empty;
+            text = safe?.ToJsonString(RelaxedJsonOptions) ?? string.Empty;
         }
         catch (JsonException)
         {

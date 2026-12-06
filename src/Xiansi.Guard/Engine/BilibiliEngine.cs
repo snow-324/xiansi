@@ -40,8 +40,15 @@ public sealed partial class GuardEngine
         }
 
         var biliProfileDir = Path.Combine(Path.GetFullPath(_settings.DataDir), "browser_profiles", "bilibili_platform");
+        var defaultTransport = new ChromiumPlaywrightTransport(
+            workerScriptPath: _settings.BilibiliWorkerScriptPath,
+            allowLoopbackForTest: _settings.AllowLoopbackHttpForBrowserTest);
         _biliPlatformBrowser = _svc.BilibiliPlatformBrowser
-            ?? new ChromiumBilibiliPlatformBrowser(biliProfileDir, _biliBreaker, allowLoopbackForTest: _settings.AllowLoopbackHttpForBrowserTest);
+            ?? new ChromiumBilibiliPlatformBrowser(
+                biliProfileDir,
+                _biliBreaker,
+                transport: defaultTransport,
+                allowLoopbackForTest: _settings.AllowLoopbackHttpForBrowserTest);
 
         _biliQualityGate = _svc.VideoQualityGate
             ?? new DefaultVideoQualityGate(new ProcessMediaProbeRunner(), new UnconfiguredVideoFrameVlmChecker());
@@ -781,7 +788,7 @@ public sealed partial class GuardEngine
             {
                 State = next.State,
                 Action = next.Action,
-                Result = actionResult.Ok ? resultObj.ToJsonString() : null,
+                Result = actionResult.Ok ? resultObj.ToJsonString(RelaxedJsonOptions) : null,
                 LastError = actionResult.Ok ? null : (actionResult.ErrorCode ?? "bili_exec_failed"),
             };
 

@@ -449,6 +449,7 @@ public sealed class Orchestrator : IDisposable
                 break;
             case Wire.CoreResponse:
             case Wire.JournalAppended:
+            case Wire.CycleStream:
                 _shell?.WriteLine(raw);
                 break;
             default:

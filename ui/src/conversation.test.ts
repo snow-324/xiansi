@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import type { Cycle } from './bridge/contract';
 import {
+  applyCycleStreamEvent,
   buildActivityTimeline,
   buildConversationTurns,
+  buildCycleProcessItems,
   buildTimelineEntries,
   cleanReplyText,
   describeCycleProgress,
   extractCycleReply,
+  extractLiveStreamingReply,
   findMatchingTurnForPending,
+  formatProcessSummaryLine,
   type TimelineAlarmInfo,
 } from './conversation';
 import { toolLabel } from './format';
@@ -285,5 +289,58 @@ describe('conversation 纯函数逻辑', () => {
     const tailEntries = buildTimelineEntries(turns, legacyAlarm);
     expect(tailEntries.map((e) => (e.kind === 'turn' ? e.turn.cycleId : 'ALARM'))).toEqual(['C-20', 'C-21', 'ALARM']);
     expect(tailEntries[2]!.kind === 'alarm' && tailEntries[2]!.stampSource).toBeNull();
+  });
+
+  it('P2：buildCycleProcessItems 过滤机器调试行并合并连续工具调用为人话摘要', () => {
+    const items = buildCycleProcessItems(
+      [
+        { at: '2026-12-06T04:00:00Z', phase: 'wake', summary: 'source=Boot mode=FullAutonomous' },
+        { at: '2026-12-06T04:00:01Z', phase: 'recall', summary: 'recalled=5 active_projects=1' },
+        { at: '2026-12-06T04:00:01Z', phase: 'decide', summary: 'mode=llm' },
+        { at: '2026-12-06T04:00:01Z', phase: 'act', summary: 'llm_tool_loop' },
+        { at: '2026-12-06T04:00:02Z', phase: 'decide', step_kind: 'reasoning', summary: '先检查安全状态再读手册' },
+        { at: '2026-12-06T04:00:03Z', phase: 'act', summary: 'read_text', tool_call: { tool: 'read_text', args_summary: 'path=D:\\Xiansi\\playground\\闲思运维手册.md', ok: true, result_code: 'ok' } },
+        { at: '2026-12-06T04:00:04Z', phase: 'act', summary: 'list_dir', tool_call: { tool: 'list_dir', args_summary: 'path=D:\\Xiansi\\playground', ok: true, result_code: 'ok' } },
+        { at: '2026-12-06T04:00:05Z', phase: 'act', summary: 'guard_status', tool_call: { tool: 'guard_status', args_summary: '', ok: true, result_code: 'ok' } },
+        { at: '2026-12-06T04:00:06Z', phase: 'commit', summary: 'episode_saved tainted=False no_dream' },
+      ],
+      null,
+      toolLabel,
+    );
+
+    expect(items).toHaveLength(2);
+    expect(items[0]?.kind).toBe('reasoning');
+    expect(items[1]?.kind).toBe('tool_group');
+    if (items[1]?.kind === 'tool_group') {
+      expect(items[1].tools).toHaveLength(3);
+      expect(items[1].summary).toBe('读取 闲思运维手册.md，列出 1 个目录，检查安全状态');
+    }
+
+    const summary = formatProcessSummaryLine(
+      {
+        startedAt: '2026-12-06T04:00:00Z',
+        endedAt: '2026-12-06T04:00:42Z',
+        status: 'completed',
+        toolCalls: 3,
+      },
+      items,
+    );
+    expect(summary).toBe('已用时 42 秒 · 思考 1 次 · 调用 3 次工具');
+  });
+
+  it('P2：applyCycleStreamEvent 正确归并思考增量、工具前短语与最终流式正文', () => {
+    let state = applyCycleStreamEvent(undefined, { cycle_id: 'C-S1', seq: 1, kind: 'reasoning', delta: '第一步', turn: 0 }, toolLabel);
+    state = applyCycleStreamEvent(state, { cycle_id: 'C-S1', seq: 2, kind: 'reasoning', delta: '查文件', turn: 0 }, toolLabel);
+    state = applyCycleStreamEvent(state, { cycle_id: 'C-S1', seq: 3, kind: 'text', delta: '我先看看。', turn: 0 }, toolLabel);
+    state = applyCycleStreamEvent(state, { cycle_id: 'C-S1', seq: 4, kind: 'tool_start', tool: 'guard_status', delta: '检查安全状态', turn: 0 }, toolLabel);
+    state = applyCycleStreamEvent(state, { cycle_id: 'C-S1', seq: 5, kind: 'tool_end', tool: 'guard_status', delta: '检查安全状态', ok: true, result_code: 'ok', turn: 0 }, toolLabel);
+    state = applyCycleStreamEvent(state, { cycle_id: 'C-S1', seq: 6, kind: 'text', delta: '最终', turn: 1 }, toolLabel);
+    state = applyCycleStreamEvent(state, { cycle_id: 'C-S1', seq: 7, kind: 'text', delta: '回复', turn: 1 }, toolLabel);
+
+    expect(extractLiveStreamingReply(state)).toBe('最终回复');
+    const items = buildCycleProcessItems([], state, toolLabel);
+    expect(items.map((x) => x.kind)).toEqual(['reasoning', 'thought', 'tool_group']);
+    if (items[0]?.kind === 'reasoning') expect(items[0].text).toBe('第一步查文件');
+    if (items[1]?.kind === 'thought') expect(items[1].text).toBe('我先看看。');
   });
 });

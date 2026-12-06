@@ -21,6 +21,7 @@ import {
   Home20Regular,
   Search16Regular,
   Settings20Regular,
+  Tv20Regular,
   WeatherMoon16Regular,
   WeatherSunny16Regular,
 } from '@fluentui/react-icons';
@@ -58,7 +59,7 @@ export type PageName =
   | 'journal'
   | 'settings';
 
-type DomainId = 'overview' | 'inbox' | 'activity' | 'archive' | 'settings';
+type DomainId = 'overview' | 'inbox' | 'activity' | 'channels' | 'archive' | 'settings';
 
 interface DomainConfig {
   id: DomainId;
@@ -81,7 +82,9 @@ const OVERVIEW_DOMAIN: DomainConfig = {
 const DOMAINS: DomainConfig[] = [
   OVERVIEW_DOMAIN,
   { id: 'inbox', label: '事项', fullTitle: '待决事项', icon: <CheckmarkSquare20Regular />, defaultPage: 'cards', pages: ['cards', 'deliverables'] },
-  { id: 'activity', label: '活动', fullTitle: '运行活动', icon: <Board20Regular />, defaultPage: 'workspace', pages: ['workspace', 'virtual_desktop', 'bilibili', 'journal'] },
+  { id: 'activity', label: '活动', fullTitle: '运行活动', icon: <Board20Regular />, defaultPage: 'workspace', pages: ['workspace', 'virtual_desktop', 'journal'] },
+  // 独立渠道一级入口（当前一键直达 B 站，预留后续 QQ 等渠道并列扩展为页内子标签）
+  { id: 'channels', label: 'B 站', fullTitle: 'B 站渠道', icon: <Tv20Regular />, defaultPage: 'bilibili', pages: ['bilibili'] },
   { id: 'archive', label: '档案', fullTitle: '记忆与审计', icon: <Archive20Regular />, defaultPage: 'memory', pages: ['memory', 'skills', 'audit'] },
   { id: 'settings', label: '设置', fullTitle: '设置与护栏', icon: <Settings20Regular />, defaultPage: 'settings', pages: ['settings'] },
 ];
@@ -500,6 +503,7 @@ function Shell({
     overview: 'overview',
     inbox: 'cards',
     activity: 'workspace',
+    channels: 'bilibili',
     archive: 'memory',
     settings: 'settings',
   });
@@ -546,8 +550,12 @@ function Shell({
     setDraftRequest({ text, seq: Date.now() });
   };
 
-  // 当前在导轨或页内分组栏里已渲染为可见 role="tab" 的页面集合
-  const visibleTabPages = new Set<PageName>(['overview', 'settings', ...(activeDomain.pages.length > 1 ? activeDomain.pages : [])]);
+  // 当前在导轨或页内分组栏里已渲染为可见 role="tab" 的页面集合（动态收集所有单页一级导轨域）
+  const directRailPages = DOMAINS.filter((d) => d.pages.length === 1).map((d) => d.defaultPage);
+  const visibleTabPages = new Set<PageName>([
+    ...directRailPages,
+    ...(activeDomain.pages.length > 1 ? activeDomain.pages : []),
+  ]);
   const hiddenIndexPages = ALL_PAGES.filter((p) => !visibleTabPages.has(p));
 
   return (

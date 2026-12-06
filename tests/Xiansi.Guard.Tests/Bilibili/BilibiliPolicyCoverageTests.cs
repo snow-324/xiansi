@@ -145,7 +145,7 @@ public sealed class BilibiliPolicyCoverageTests
         Assert.Equal("bili_host_not_allowed", evil.Code);
 
         // 白名单域名放行
-        foreach (var host in new[] { "bilibili.com", "www.bilibili.com", "member.bilibili.com", "t.bilibili.com", "space.bilibili.com" })
+        foreach (var host in new[] { "bilibili.com", "www.bilibili.com", "member.bilibili.com", "t.bilibili.com", "space.bilibili.com", "passport.bilibili.com" })
         {
             var ok = BilibiliPolicy.EvaluatePlatformUrl($"https://{host}/test");
             Assert.True(ok.Allowed, host);

@@ -114,6 +114,9 @@ public sealed class ShellHost
     /// <summary>Core 写入思考日志（新周期或新步骤）时推送周期号。</summary>
     public event Action<string>? JournalAppended;
 
+    /// <summary>Core 推送的实时流式增量事件（reasoning / text / tool_start / tool_end / done）。</summary>
+    public event Action<JsonObject>? CycleStream;
+
     public ShellView View
     {
         get
@@ -237,6 +240,13 @@ public sealed class ShellHost
                 if (msg["cycle_id"] is JsonValue cidVal && cidVal.TryGetValue<string>(out var cycleId))
                 {
                     JournalAppended?.Invoke(cycleId);
+                }
+
+                break;
+            case Wire.CycleStream:
+                if (msg["payload"] is JsonObject streamPayload)
+                {
+                    CycleStream?.Invoke(streamPayload.DeepClone().AsObject());
                 }
 
                 break;

@@ -639,6 +639,7 @@ export class MockBridge implements Bridge {
           price: clone(cfg.price),
           use_system_proxy: cfg.use_system_proxy,
           thinking_effort: thinkingEffort,
+          time_of_day_discount: cfg.time_of_day_discount ? clone(cfg.time_of_day_discount) : null,
         };
         return this.data.models;
       }
@@ -653,21 +654,83 @@ export class MockBridge implements Bridge {
           return {
             ok: false,
             models: [],
+            pricing: {},
             error: 'base_url: only https, or http on loopback (127.0.0.1, ::1, localhost)',
           };
         }
         const lower = baseUrl.toLowerCase();
         let models: string[];
+        const pricing: Record<string, {
+          input_per_mtok_cny: number;
+          output_per_mtok_cny: number;
+          cached_input_per_mtok_cny?: number | null;
+          reasoning_output_per_mtok_cny?: number | null;
+          source: 'gateway' | 'builtin';
+        }> = {};
         if (protocol === 'anthropic') {
           models = ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-3-5'];
+          pricing['claude-sonnet-4-5'] = { input_per_mtok_cny: 21.75, output_per_mtok_cny: 108.75, cached_input_per_mtok_cny: 2.18, reasoning_output_per_mtok_cny: 108.75, source: 'builtin' };
         } else if (lower.includes('deepseek')) {
           models = ['deepseek-chat', 'deepseek-reasoner'];
+          pricing['deepseek-chat'] = { input_per_mtok_cny: 2, output_per_mtok_cny: 3, cached_input_per_mtok_cny: 0.2, reasoning_output_per_mtok_cny: null, source: 'builtin' };
+          pricing['deepseek-reasoner'] = { input_per_mtok_cny: 2, output_per_mtok_cny: 3, cached_input_per_mtok_cny: 0.2, reasoning_output_per_mtok_cny: 3, source: 'builtin' };
+        } else if (lower.includes('openrouter')) {
+          models = ['deepseek/deepseek-chat', 'google/gemini-2.5-pro'];
+          pricing['deepseek/deepseek-chat'] = { input_per_mtok_cny: 2.03, output_per_mtok_cny: 8.12, cached_input_per_mtok_cny: 0.51, reasoning_output_per_mtok_cny: null, source: 'gateway' };
+          pricing['google/gemini-2.5-pro'] = { input_per_mtok_cny: 9.06, output_per_mtok_cny: 72.5, cached_input_per_mtok_cny: 2.27, reasoning_output_per_mtok_cny: 72.5, source: 'gateway' };
         } else if (lower.includes('127.0.0.1') || lower.includes('localhost') || lower.includes('[::1]')) {
           models = ['qwen2.5:14b', 'deepseek-r1:14b', 'llama3.3:70b'];
         } else {
           models = ['gpt-4.1', 'gpt-4.1-mini', 'o4-mini', 'deepseek-chat', 'deepseek-reasoner'];
+          pricing['gpt-4.1'] = { input_per_mtok_cny: 14.5, output_per_mtok_cny: 58, cached_input_per_mtok_cny: 3.63, reasoning_output_per_mtok_cny: null, source: 'builtin' };
+          pricing['deepseek-chat'] = { input_per_mtok_cny: 2, output_per_mtok_cny: 3, cached_input_per_mtok_cny: 0.2, reasoning_output_per_mtok_cny: null, source: 'builtin' };
         }
-        return { ok: true, models };
+        return { ok: true, models, pricing };
+      }
+      case 'models.balance': {
+        this.coreReady();
+        const rawUrl = p.base_url;
+        const tier = p.tier;
+        const targetTier = tier ? this.data.models.tiers[tier] : null;
+        const effectiveUrl = typeof rawUrl === 'string' && rawUrl.length > 0 ? rawUrl : targetTier?.base_url ?? '';
+        if (rawUrl !== undefined && (typeof rawUrl !== 'string' || !mockBackendUrlOk(rawUrl, false))) {
+          this.fail('invalid_params', 'base_url: only https, or http on loopback (127.0.0.1, ::1, localhost)');
+        }
+        if (!effectiveUrl) {
+          return { ok: false, supported: false, message: '尚未配置模型接口，无法查询余额' };
+        }
+        const lower = effectiveUrl.toLowerCase();
+        if (lower.includes('deepseek')) {
+          return {
+            ok: true,
+            supported: true,
+            provider: 'deepseek',
+            currency: 'CNY',
+            balance: 42.68,
+            balance_cny: 42.68,
+            granted_balance: 0,
+            topped_up_balance: 42.68,
+            is_available: true,
+            checked_at: '2026-12-06T05:30:00Z',
+            message: null,
+          };
+        }
+        if (lower.includes('openrouter')) {
+          return {
+            ok: true,
+            supported: true,
+            provider: 'openrouter',
+            currency: 'USD',
+            balance: 10,
+            balance_cny: 72.5,
+            granted_balance: null,
+            topped_up_balance: null,
+            is_available: true,
+            checked_at: '2026-12-06T05:30:00Z',
+            message: null,
+          };
+        }
+        return { ok: false, supported: false, message: '该网关未提供余额接口' };
       }
       case 'reviewer.get':
         this.guardReady();

@@ -26,7 +26,7 @@ import {
   Money16Regular,
   Shield16Regular,
 } from '@fluentui/react-icons';
-import type { ActivityMode, Cycle, IntegrityVerifyResult, Overview, SpendThresholdName, VirtualDesktopFrame, VirtualDesktopStatus } from '../bridge/contract';
+import type { ActivityMode, Cycle, IntegrityVerifyResult, ModelsBalanceResult, Overview, SpendThresholdName, VirtualDesktopFrame, VirtualDesktopStatus } from '../bridge/contract';
 import { describeError } from '../bridge/client';
 import { useAction, useBridge, useBridgeEvent } from '../bridge/react';
 import type { PendingCommandState } from '../components/CommandBox';
@@ -34,21 +34,25 @@ import { LifeOrb } from '../components/LifeOrb';
 import { KeyValues } from '../components/Section';
 import { PermissionModePanel } from '../components/PermissionModePanel';
 import {
+  applyCycleStreamEvent,
   buildActivityTimeline,
+  buildCycleProcessItems,
   buildTimelineEntries,
-  cleanReplyText,
   describeCycleProgress,
+  extractLiveStreamingReply,
   findMatchingTurnForPending,
+  formatProcessSummaryLine,
+  type LiveCycleStreamState,
+  type ProcessItem,
+  type ProcessToolItem,
 } from '../conversation';
 import {
   ACTIVITY_HINTS,
   ACTIVITY_LABELS,
   BREAKER_LABELS,
-  CYCLE_STATUS_LABELS,
   formatTime,
   LIFE_LABELS,
   lockReasonLabel,
-  PHASE_LABELS,
   THRESHOLD_LABELS,
   toolLabel,
   WAKE_SOURCE_LABELS,
@@ -276,46 +280,112 @@ const useStyles = makeStyles({
     color: tokens.colorBrandForeground1,
   },
   thinkingPanel: {
-    marginTop: '4px',
+    marginTop: '2px',
     paddingLeft: '14px',
     borderLeft: `2px solid ${tokens.colorNeutralStroke2}`,
     display: 'flex',
     flexDirection: 'column',
     gap: '8px',
   },
-  thinkingStepList: {
-    margin: 0,
-    padding: 0,
-    listStyleType: 'none',
+  p2BlockWrap: {
     display: 'flex',
     flexDirection: 'column',
-    gap: '8px',
+    gap: '6px',
   },
-  thinkingStep: {
+  p2ReasoningBox: {
+    borderRadius: '8px',
+    backgroundColor: tokens.colorNeutralBackground2,
+    border: `1px solid ${tokens.colorNeutralStroke3}`,
+    padding: '6px 10px',
     display: 'flex',
     flexDirection: 'column',
     gap: '4px',
-    fontSize: '13px',
-    lineHeight: '1.6',
-    color: tokens.colorNeutralForeground2,
   },
-  thinkingStepHead: {
-    display: 'flex',
-    alignItems: 'baseline',
-    gap: '8px',
-    flexWrap: 'wrap',
-  },
-  thinkingStepTime: {
-    fontSize: '11px',
-    color: tokens.colorNeutralForeground3,
-    fontVariantNumeric: 'tabular-nums',
-    whiteSpace: 'nowrap',
-  },
-  thinkingPhase: {
+  p2ReasoningToggle: {
+    alignSelf: 'flex-start',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+    border: 'none',
+    backgroundColor: 'transparent',
+    padding: 0,
     fontSize: '12px',
-    fontWeight: tokens.fontWeightSemibold,
-    color: tokens.colorNeutralForeground1,
-    whiteSpace: 'nowrap',
+    lineHeight: '18px',
+    fontFamily: 'inherit',
+    fontWeight: tokens.fontWeightMedium,
+    color: tokens.colorNeutralForeground3,
+    cursor: 'pointer',
+    ':hover': {
+      color: tokens.colorNeutralForeground1,
+    },
+  },
+  p2ReasoningText: {
+    fontSize: '12px',
+    lineHeight: '1.65',
+    color: tokens.colorNeutralForeground3,
+    whiteSpace: 'pre-wrap',
+    overflowWrap: 'anywhere',
+  },
+  p2ThoughtProse: {
+    fontSize: '13px',
+    lineHeight: '1.65',
+    color: tokens.colorNeutralForeground2,
+    overflowWrap: 'anywhere',
+  },
+  p2ToolGroupWrap: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
+  },
+  p2ToolGroupToggle: {
+    alignSelf: 'flex-start',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+    border: 'none',
+    backgroundColor: 'transparent',
+    padding: '2px 0',
+    fontSize: '12px',
+    lineHeight: '18px',
+    fontFamily: 'inherit',
+    color: tokens.colorNeutralForeground2,
+    cursor: 'pointer',
+    textAlign: 'left',
+    ':hover': {
+      color: tokens.colorBrandForeground1,
+    },
+  },
+  p2ToolList: {
+    margin: '2px 0 0 0',
+    padding: '0 0 0 14px',
+    listStyleType: 'none',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
+    borderLeft: `1px solid ${tokens.colorNeutralStroke3}`,
+  },
+  p2ToolRow: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
+  },
+  p2ToolRowBtn: {
+    alignSelf: 'flex-start',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    border: 'none',
+    backgroundColor: 'transparent',
+    padding: '1px 0',
+    fontSize: '12px',
+    lineHeight: '18px',
+    fontFamily: 'inherit',
+    color: tokens.colorNeutralForeground2,
+    cursor: 'pointer',
+    textAlign: 'left',
+    ':hover': {
+      color: tokens.colorNeutralForeground1,
+    },
   },
   thinkingToolBox: {
     marginTop: '2px',
@@ -327,6 +397,9 @@ const useStyles = makeStyles({
     lineHeight: '1.55',
     color: tokens.colorNeutralForeground2,
     overflowWrap: 'anywhere',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
   },
   thinkingToolOk: {
     color: tokens.colorBrandForeground1,
@@ -337,7 +410,7 @@ const useStyles = makeStyles({
     fontWeight: tokens.fontWeightMedium,
   },
   thinkingFootnote: {
-    fontSize: '12px',
+    fontSize: '11px',
     lineHeight: '18px',
     color: tokens.colorNeutralForeground3,
     fontVariantNumeric: 'tabular-nums',
@@ -852,6 +925,7 @@ export function OverviewPage({
               <Text size={200} className={s.hint}>
                 本月其中 Guard 语义审查 {yuan(o.spend.guard_review_month_cny)}
               </Text>
+              <GatewayBalanceRow coreUp={o.connections.core} />
               {o.spend.override && (
                 <Text size={200}>
                   临时放行中：<UntrustedText text={o.spend.override.reason} />
@@ -1145,6 +1219,119 @@ function isNearScrollBottom(anchor: HTMLElement | null): boolean {
   return true;
 }
 
+function P2ReasoningBlock({
+  item,
+  defaultOpen,
+}: {
+  item: Extract<ProcessItem, { kind: 'reasoning' }>;
+  defaultOpen: boolean;
+}) {
+  const s = useStyles();
+  const [open, setOpen] = useState(defaultOpen);
+  useEffect(() => {
+    if (item.streaming) setOpen(true);
+  }, [item.streaming]);
+
+  return (
+    <div className={s.p2ReasoningBox} data-testid={`process-reasoning-${item.id}`}>
+      <button
+        type="button"
+        className={s.p2ReasoningToggle}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        {open ? <ChevronDown12Regular /> : <ChevronRight12Regular />}
+        <span>{item.streaming ? '正在思考…' : '思考'}</span>
+      </button>
+      {open && (
+        <div className={s.p2ReasoningText}>
+          <UntrustedText text={item.text} multiline />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function P2ToolItemRow({ tool }: { tool: ProcessToolItem }) {
+  const s = useStyles();
+  const [detailOpen, setDetailOpen] = useState(false);
+  const hasDetail = Boolean(tool.argsSummary || tool.resultSummary || tool.cardId);
+
+  return (
+    <li className={s.p2ToolRow} data-testid={`process-tool-item-${tool.id}`}>
+      <button
+        type="button"
+        className={s.p2ToolRowBtn}
+        aria-expanded={hasDetail ? detailOpen : undefined}
+        onClick={() => {
+          if (hasDetail) setDetailOpen((v) => !v);
+        }}
+      >
+        {hasDetail ? (detailOpen ? <ChevronDown12Regular /> : <ChevronRight12Regular />) : null}
+        <span>
+          <UntrustedText text={tool.label} />
+        </span>
+        {tool.running ? (
+          <Spinner size="extra-tiny" />
+        ) : (
+          <span className={tool.ok === false ? s.thinkingToolErr : s.thinkingToolOk}>
+            {tool.ok === false ? `失败 (${tool.resultCode})` : '完成'}
+          </span>
+        )}
+      </button>
+      {detailOpen && hasDetail && (
+        <div className={s.thinkingToolBox} data-testid={`process-tool-detail-${tool.id}`}>
+          <div>
+            <strong>{toolLabel(tool.tool)}</strong>（{tool.tool}）
+            {tool.cardId && <> · 卡片 {tool.cardId}</>}
+          </div>
+          {tool.argsSummary && (
+            <div>
+              参数：<UntrustedText text={tool.argsSummary} path />
+            </div>
+          )}
+          {tool.resultSummary && (
+            <div>
+              结果：<UntrustedText text={tool.resultSummary} multiline />
+            </div>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+function P2ToolGroupBlock({ group }: { group: Extract<ProcessItem, { kind: 'tool_group' }> }) {
+  const s = useStyles();
+  const [open, setOpen] = useState(false);
+  const anyRunning = group.tools.some((t) => t.running);
+
+  return (
+    <div className={s.p2ToolGroupWrap} data-testid={`process-tool-group-${group.id}`}>
+      <button
+        type="button"
+        className={s.p2ToolGroupToggle}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        data-testid={`process-tool-group-toggle-${group.id}`}
+      >
+        {open ? <ChevronDown12Regular /> : <ChevronRight12Regular />}
+        {anyRunning && <Spinner size="extra-tiny" />}
+        <span>
+          <UntrustedText text={group.summary} />
+        </span>
+      </button>
+      {open && (
+        <ul className={s.p2ToolList} data-testid={`process-tool-group-list-${group.id}`}>
+          {group.tools.map((t) => (
+            <P2ToolItemRow key={t.id} tool={t} />
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function ChronicleSection({
   overview,
   pendingCommand,
@@ -1161,7 +1348,7 @@ function ChronicleSection({
   const [cycles, setCycles] = useState<Cycle[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [expandedCycles, setExpandedCycles] = useState<Record<string, boolean>>({});
-  const seenRunningIdsRef = useRef<Set<string>>(new Set());
+  const [streamByCycle, setStreamByCycle] = useState<Record<string, LiveCycleStreamState>>({});
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const hasInitialScrolledRef = useRef(false);
   const lastFeedSignatureRef = useRef<string | null>(null);
@@ -1188,15 +1375,14 @@ function ChronicleSection({
     void load();
   });
 
-  const turns = useMemo(() => buildActivityTimeline(cycles ?? []), [cycles]);
+  useBridgeEvent('cycle.stream', (ev) => {
+    setStreamByCycle((prev) => ({
+      ...prev,
+      [ev.cycle_id]: applyCycleStreamEvent(prev[ev.cycle_id], ev, toolLabel),
+    }));
+  });
 
-  useEffect(() => {
-    for (const t of turns) {
-      if (t.status === 'running') {
-        seenRunningIdsRef.current.add(t.cycleId);
-      }
-    }
-  }, [turns]);
+  const turns = useMemo(() => buildActivityTimeline(cycles ?? []), [cycles]);
 
   const matchedPendingTurn = useMemo(
     () => findMatchingTurnForPending(turns, pendingCommand),
@@ -1246,6 +1432,7 @@ function ChronicleSection({
   const timelineItems = useMemo(() => buildTimelineEntries(visibleTurns, alarm), [visibleTurns, alarm]);
 
   const latestTurn = visibleTurns.length > 0 ? visibleTurns[visibleTurns.length - 1]! : null;
+  const latestLive = latestTurn ? streamByCycle[latestTurn.cycleId] : undefined;
   const feedSignature = cycles
     ? [
         visibleTurns.length,
@@ -1253,6 +1440,7 @@ function ChronicleSection({
         latestTurn?.status ?? '',
         latestTurn?.steps.length ?? 0,
         latestTurn?.replyText ?? '',
+        latestLive ? `${latestLive.lastSeq}:${latestLive.entries.length}` : '',
         showPendingEntry ? `${pendingCommand?.commandId ?? ''}:${pendingCommand?.phase ?? ''}:${pendingProgressText}` : '',
         alarm ? `${alarm.cycle_id ?? ''}:${alarm.set_at ?? ''}:${alarm.at}` : '',
       ].join('|')
@@ -1274,11 +1462,8 @@ function ChronicleSection({
     }
   }, [cycles, feedSignature, showPendingEntry]);
 
-  const toggleThinking = (cycleId: string) => {
-    setExpandedCycles((prev) => {
-      const current = prev[cycleId] ?? seenRunningIdsRef.current.has(cycleId);
-      return { ...prev, [cycleId]: !current };
-    });
+  const toggleThinking = (cycleId: string, currentlyOpen: boolean) => {
+    setExpandedCycles((prev) => ({ ...prev, [cycleId]: !currentlyOpen }));
   };
 
   return (
@@ -1334,16 +1519,18 @@ function ChronicleSection({
 
             const turn = item.turn;
             const stamp = (turn.replyAt ? formatTime(turn.replyAt) : formatTime(turn.startedAt)).slice(11);
-            const defaultOpen = turn.status === 'running' || seenRunningIdsRef.current.has(turn.cycleId);
-            const isOpen = expandedCycles[turn.cycleId] ?? defaultOpen;
+            const liveStream = turn.status === 'running' ? streamByCycle[turn.cycleId] : undefined;
+            const processItems = buildCycleProcessItems(turn.steps, liveStream, toolLabel);
+            const liveReplyText = turn.status === 'running' ? extractLiveStreamingReply(liveStream) : null;
+            const effectiveReplyText = turn.replyText ?? liveReplyText;
+            const hasProcess = processItems.length > 0;
+            // P2：运行中默认展开，完成后自动折叠为顶部清爽一行摘要（用户可随时手动展开/收起）
+            const isOpen = expandedCycles[turn.cycleId] ?? (turn.status === 'running');
+            const summaryLine = formatProcessSummaryLine(turn, processItems);
             const runningProgress =
               turn.status === 'running' ? describeCycleProgress(turn.steps, toolLabel) ?? '闲思正在处理中…' : null;
             const isMatchedPendingRunning =
               turn.status === 'running' && matchedPendingTurn?.cycleId === turn.cycleId;
-            const displayToolCalls = Math.max(
-              turn.toolCalls,
-              turn.steps.filter((st) => st.tool_call != null).length,
-            );
 
             return (
               <article key={turn.cycleId} className={s.timelineEntry} data-testid={`conversation-turn-${turn.cycleId}`}>
@@ -1364,9 +1551,63 @@ function ChronicleSection({
                     </div>
                   ) : null}
 
+                  {/* P2 严格「上过程、下回复」：过程区永远在最终回复上面 */}
+                  {hasProcess && (
+                    <div className={s.p2BlockWrap} data-testid={`process-section-${turn.cycleId}`}>
+                      <button
+                        type="button"
+                        className={mergeClasses(s.thinkingToggle, isOpen && s.thinkingToggleOpen)}
+                        aria-expanded={isOpen}
+                        onClick={() => toggleThinking(turn.cycleId, isOpen)}
+                        data-testid={`thinking-toggle-${turn.cycleId}`}
+                      >
+                        {isOpen ? <ChevronDown12Regular /> : <ChevronRight12Regular />}
+                        <span>{summaryLine}</span>
+                      </button>
+
+                      {isOpen && (
+                        <div className={s.thinkingPanel} data-testid={`thinking-panel-${turn.cycleId}`}>
+                          {processItems.map((pItem) => {
+                            if (pItem.kind === 'reasoning') {
+                              return (
+                                <P2ReasoningBlock
+                                  key={pItem.id}
+                                  item={pItem}
+                                  defaultOpen={Boolean(pItem.streaming)}
+                                />
+                              );
+                            }
+                            if (pItem.kind === 'thought') {
+                              return (
+                                <div
+                                  key={pItem.id}
+                                  className={s.p2ThoughtProse}
+                                  data-testid={`process-thought-${pItem.id}`}
+                                >
+                                  <UntrustedText text={pItem.text} multiline />
+                                </div>
+                              );
+                            }
+                            return <P2ToolGroupBlock key={pItem.id} group={pItem} />;
+                          })}
+                          <div className={s.thinkingFootnote}>
+                            周期 {turn.cycleId} · 花费 {yuan(turn.costCny)}
+                            {turn.alarmSet && (
+                              <>
+                                {' · 定闹钟 '}
+                                {formatTime(turn.alarmSet.at)}（<UntrustedText text={turn.alarmSet.reason} />）
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 最终回复永远在最下方，经 SafeMarkdown 实时逐字流式渲染 */}
                   <div className={s.replyProse} data-testid={`conversation-reply-${turn.cycleId}`}>
-                    {turn.replyText ? (
-                      <SafeMarkdown text={turn.replyText} />
+                    {effectiveReplyText ? (
+                      <SafeMarkdown text={effectiveReplyText} />
                     ) : turn.status === 'running' ? (
                       <span
                         className={s.thinkingRow}
@@ -1387,76 +1628,6 @@ function ChronicleSection({
                       <Text className={s.hint}>本次周期未产生文本回复。</Text>
                     )}
                   </div>
-
-                  {turn.steps.length > 0 && (
-                    <>
-                      <button
-                        type="button"
-                        className={mergeClasses(s.thinkingToggle, isOpen && s.thinkingToggleOpen)}
-                        aria-expanded={isOpen}
-                        onClick={() => toggleThinking(turn.cycleId)}
-                        data-testid={`thinking-toggle-${turn.cycleId}`}
-                      >
-                        {isOpen ? <ChevronDown12Regular /> : <ChevronRight12Regular />}
-                        <span>
-                          思考过程 · {turn.steps.length} 步
-                          {displayToolCalls > 0 ? ` · ${displayToolCalls} 次工具` : ''}
-                          {turn.status !== 'completed' ? ` · ${CYCLE_STATUS_LABELS[turn.status]}` : ''}
-                        </span>
-                      </button>
-
-                      {isOpen && (
-                        <div className={s.thinkingPanel} data-testid={`thinking-panel-${turn.cycleId}`}>
-                          <ol className={s.thinkingStepList}>
-                            {turn.steps.map((st, stepIdx) => {
-                              const cleaned = st.phase === 'reply' ? cleanReplyText(st.summary) || st.summary : st.summary;
-                              return (
-                                <li key={stepIdx} className={s.thinkingStep}>
-                                  <div className={s.thinkingStepHead}>
-                                    <span className={s.thinkingStepTime}>{formatTime(st.at).slice(11)}</span>
-                                    <span className={s.thinkingPhase}>{PHASE_LABELS[st.phase] ?? st.phase}</span>
-                                    <span>
-                                      <UntrustedText text={cleaned} multiline />
-                                    </span>
-                                  </div>
-                                  {st.tool_call && (
-                                    <div className={s.thinkingToolBox}>
-                                      <strong>{toolLabel(st.tool_call.tool)}</strong>（{st.tool_call.tool}）{' '}
-                                      {st.tool_call.args_summary && (
-                                        <>
-                                          <UntrustedText text={st.tool_call.args_summary} path />{' '}
-                                        </>
-                                      )}
-                                      →{' '}
-                                      <span className={st.tool_call.ok ? s.thinkingToolOk : s.thinkingToolErr}>
-                                        {st.tool_call.result_code}
-                                      </span>
-                                      {st.tool_call.result_summary && (
-                                        <>
-                                          {' · '}
-                                          <UntrustedText text={st.tool_call.result_summary} />
-                                        </>
-                                      )}
-                                      {st.tool_call.card_id && <> · 卡片 {st.tool_call.card_id}</>}
-                                    </div>
-                                  )}
-                                </li>
-                              );
-                            })}
-                          </ol>
-                          <div className={s.thinkingFootnote}>
-                            周期 {turn.cycleId} · {formatTime(turn.startedAt)} — {turn.endedAt ? formatTime(turn.endedAt) : '进行中'} · 花费 {yuan(turn.costCny)}
-                            {turn.alarmSet && (
-                              <>
-                                {' · 定闹钟 '}
-                                {formatTime(turn.alarmSet.at)}（<UntrustedText text={turn.alarmSet.reason} />）
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      )}
-                    </>
-                  )}
                 </div>
               </article>
             );
@@ -1524,6 +1695,64 @@ function ChronicleSection({
         </div>
       )}
     </section>
+  );
+}
+
+function GatewayBalanceRow({ coreUp }: { coreUp: boolean }) {
+  const s = useStyles();
+  const bridge = useBridge();
+  const [busy, setBusy] = useState(false);
+  const [res, setRes] = useState<ModelsBalanceResult | null>(null);
+
+  const query = async () => {
+    if (!coreUp || busy) return;
+    setBusy(true);
+    try {
+      const r = await bridge.call('models.balance', { tier: 'main' });
+      setRes(r);
+    } catch {
+      setRes({ ok: false, supported: false, message: '该网关未提供余额接口' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const formatBal = (r: ModelsBalanceResult) => {
+    const curr = (r.currency ?? 'CNY').toUpperCase();
+    if (curr === 'CNY' || curr === 'RMB') return yuan(r.balance ?? r.balance_cny ?? 0);
+    const orig = r.balance != null ? `${curr} ${r.balance.toFixed(2)}` : '';
+    const approx = r.balance_cny != null ? `（约 ${yuan(r.balance_cny)}）` : '';
+    return `${orig}${approx}`.trim();
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '4px' }} data-testid="overview-gateway-balance">
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+        <Text size={200} className={s.hint}>
+          网关实测余额
+        </Text>
+        <button
+          type="button"
+          className={s.popoverAction}
+          disabled={!coreUp || busy}
+          onClick={() => void query()}
+          data-testid="overview-check-balance-btn"
+        >
+          {busy ? '查询中…' : res ? '刷新余额' : '查询余额'}
+        </button>
+      </div>
+      {res && (
+        res.ok ? (
+          <Text size={200} data-testid="overview-gateway-balance-value">
+            {formatBal(res)}
+          </Text>
+        ) : (
+          <Text size={200} className={s.hint} data-testid="overview-gateway-balance-hint">
+            <UntrustedText text={res.message || '该网关未提供余额接口'} />
+          </Text>
+        )
+      )}
+    </div>
   );
 }
 

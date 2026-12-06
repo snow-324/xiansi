@@ -7,10 +7,10 @@ import { OverviewPage } from './pages/OverviewPage';
 import { VirtualDesktopPanel } from './pages/VirtualDesktopPanel';
 import { callsOf, mock, renderWith } from './test/helpers';
 
-describe('VD-2 桥接契约与 74 方法一致性', () => {
-  it('METHOD_NAMES 与 METHOD_COUNT 精确为 74，且包含全部 5 个 vd.* 方法', () => {
-    expect(METHOD_COUNT).toBe(74);
-    expect(METHOD_NAMES).toHaveLength(74);
+describe('VD-2 桥接契约与 75 方法一致性', () => {
+  it('METHOD_NAMES 与 METHOD_COUNT 精确为 75，且包含全部 5 个 vd.* 方法', () => {
+    expect(METHOD_COUNT).toBe(75);
+    expect(METHOD_NAMES).toHaveLength(75);
     for (const m of ['vd.status', 'vd.frame', 'vd.pause', 'vd.resume', 'vd.stop'] as const) {
       expect(METHOD_NAMES).toContain(m);
     }

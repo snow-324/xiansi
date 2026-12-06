@@ -114,7 +114,8 @@
 | `spend.revoke_override` | 新增。`BudgetController.RevokeTemporaryOverride()` |
 | `models.get` | 新增。读 `LlmRouterConfig`，三档按 `TriageEndpointId / MainEndpointId / DeepEndpointId` 展开成 `tiers`；`key_status` 由 `EncryptedApiKey`（`stored`）/`ApiKeyEnvVar`（`env`）推出。**绝不返回 `EncryptedApiKey`** |
 | `models.set` | 新增。`key.action = set` 时用 `DpapiSecretProtector` 加密后落盘，明文用完即丢、不写日志；`keep` 保留原值；`env` 只存变量名；`clear` 两者都清。`config: null` 清空这一档。**写入前按模型接口地址规则检查 `base_url`**（M4 收尾），不符合就拒绝，原有配置不变。支持可选 `thinking_effort` 与缓存命中输入/思考输出单价 |
-| `models.fetch` | 新增。按 `{protocol, base_url, api_key?, tier?, use_system_proxy?}` 拉取远端模型列表，返回 `{ok, models, error?}`；校验 `base_url` 且永不回显 Key |
+| `models.fetch` | 新增。按 `{protocol, base_url, api_key?, tier?, use_system_proxy?}` 拉取远端模型列表，返回 `{ok, models, pricing?, error?}`（含网关单价或内置参考价）；校验 `base_url` 且永不回显 Key |
+| `models.balance` | 新增。受控只读探测兼容网关账户余额（DeepSeek `/user/balance`、OpenRouter `/credits` 等），不支持的网关优雅返回 `supported: false`；严格校验 `base_url` 且永不回显 Key |
 | `skills.list` | M6-4 新增。按 `status` / `name` / `limit` 列出技能轻量索引（不含正文） |
 | `skills.get` | M6-4 新增。按 `skill_id` 或 `name` 按需读取技能完整正文与审计信息 |
 | `skills.approve` | M6-4 新增。批准 `pending_approval` 受污染技能转正为 `active`（旧版自动归档） |

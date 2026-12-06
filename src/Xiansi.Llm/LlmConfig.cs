@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -28,6 +29,76 @@ public enum StructuredOutputMode
 }
 
 /// <summary>
+/// 分时优惠计费规则（例如 DeepSeek 官方北京时间 00:30–08:30 低谷半价）。
+/// 时间一律按北京时间（UTC+8，无夏令时）左闭右开区间 <c>[OffPeakStartBjt, OffPeakEndBjt)</c> 判定，支持跨午夜区间（如 22:00–06:00）。
+/// </summary>
+public sealed record TimeOfDayDiscountConfig
+{
+    public static readonly TimeSpan BeijingOffset = TimeSpan.FromHours(8);
+
+    public bool Enabled { get; init; }
+    /// <summary>低谷时段起点（北京时间 UTC+8，HH:mm 格式，默认 00:30）。</summary>
+    public string OffPeakStartBjt { get; init; } = "00:30";
+    /// <summary>低谷时段终点（北京时间 UTC+8，HH:mm 格式，默认 08:30）。</summary>
+    public string OffPeakEndBjt { get; init; } = "08:30";
+    /// <summary>低谷时段费率系数（默认 0.5，即 5 折；范围 0.01–2.0）。</summary>
+    public decimal OffPeakMultiplier { get; init; } = 0.5m;
+    /// <summary>高峰时段费率系数（默认 1.0，即原价；范围 0.01–2.0）。</summary>
+    public decimal PeakMultiplier { get; init; } = 1.0m;
+
+    /// <summary>DeepSeek 官方默认分时规则（北京时间 00:30–08:30 低谷 0.5 倍，其余时段 1.0 倍）。</summary>
+    public static TimeOfDayDiscountConfig DeepSeekDefault { get; } = new()
+    {
+        Enabled = true,
+        OffPeakStartBjt = "00:30",
+        OffPeakEndBjt = "08:30",
+        OffPeakMultiplier = 0.5m,
+        PeakMultiplier = 1.0m,
+    };
+
+    public static bool TryParseHhMm(string? raw, out TimeOnly time)
+    {
+        time = default;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        return TimeOnly.TryParseExact(raw.Trim(), "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out time);
+    }
+
+    /// <summary>按北京时间（UTC+8）计算给定时刻应采用的费率系数。</summary>
+    public decimal GetMultiplier(DateTimeOffset atUtc)
+    {
+        if (!Enabled)
+        {
+            return 1.0m;
+        }
+
+        var safePeak = Math.Clamp(PeakMultiplier, 0.01m, 2.0m);
+        var safeOffPeak = Math.Clamp(OffPeakMultiplier, 0.01m, 2.0m);
+
+        if (!TryParseHhMm(OffPeakStartBjt, out var start) || !TryParseHhMm(OffPeakEndBjt, out var end))
+        {
+            return safePeak;
+        }
+
+        if (start == end)
+        {
+            return safePeak;
+        }
+
+        var bjt = atUtc.ToOffset(BeijingOffset);
+        var current = TimeOnly.FromTimeSpan(bjt.TimeOfDay);
+        var isOffPeak = start < end
+            ? (current >= start && current < end)
+            : (current >= start || current < end);
+
+        return isOffPeak ? safeOffPeak : safePeak;
+    }
+}
+
+/// <summary>
 /// 单个模型接口配置（总方案 13.1）。
 /// Key 二选一：DPAPI 加密保存的 <see cref="EncryptedApiKey"/>，或用户明确填写的环境变量名 <see cref="ApiKeyEnvVar"/>。
 /// 绝不自动探测或读取 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY 等未明确配置的环境变量。
@@ -50,6 +121,8 @@ public sealed record ModelEndpointConfig
     public decimal? CachedInputPricePerMillionCny { get; init; }
     /// <summary>可选：思考/推理输出 token 单价（人民币元 / 百万 token）；未填时按输出单价估算。</summary>
     public decimal? ReasoningPricePerMillionCny { get; init; }
+    /// <summary>可选：分时优惠计费规则（如 DeepSeek 北京时间低谷时段折扣）。</summary>
+    public TimeOfDayDiscountConfig? TimeOfDayDiscount { get; init; }
     /// <summary>思考强度（default / none / low / medium / high；default 表示不传额外参数）。</summary>
     public string ThinkingEffort { get; init; } = "default";
     /// <summary>是否走系统代理（总方案 13.1）。</summary>
@@ -59,7 +132,12 @@ public sealed record ModelEndpointConfig
     public int TimeoutSeconds { get; init; } = 60;
     public int MaxRetries { get; init; } = 0;
 
-    public decimal CalculateCostCny(long inputTokens, long outputTokens, long cachedInputTokens = 0, long reasoningTokens = 0)
+    public decimal CalculateCostCny(
+        long inputTokens,
+        long outputTokens,
+        long cachedInputTokens = 0,
+        long reasoningTokens = 0,
+        DateTimeOffset? atUtc = null)
     {
         var safeIn = Math.Max(0, inputTokens);
         var safeCached = Math.Clamp(cachedInputTokens, 0, safeIn);
@@ -80,7 +158,10 @@ public sealed record ModelEndpointConfig
         var cachedCost = safeCached / 1_000_000m * cachedPrice;
         var outCost = safeOut / 1_000_000m * outPrice;
         var reasonCost = safeReason / 1_000_000m * reasonPrice;
-        return Math.Round(inCost + cachedCost + outCost + reasonCost, 6, MidpointRounding.AwayFromZero);
+        var multiplier = atUtc is { } ts && TimeOfDayDiscount is { Enabled: true } tod
+            ? tod.GetMultiplier(ts)
+            : 1.0m;
+        return Math.Round((inCost + cachedCost + outCost + reasonCost) * multiplier, 6, MidpointRounding.AwayFromZero);
     }
 }
 

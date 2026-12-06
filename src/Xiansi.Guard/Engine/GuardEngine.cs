@@ -1,3 +1,4 @@
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
@@ -53,6 +54,8 @@ public sealed record GuardSettings
     public TimeSpan BilibiliMinHumanInterval { get; init; } = TimeSpan.FromSeconds(5);
     /// <summary>M9：B 站动作审批策略覆盖表（bili.coin 永久硬锁 always_card，忽略降级配置）。</summary>
     public IReadOnlyDictionary<string, Policy.Bilibili.BilibiliApprovalMode>? BilibiliApprovalOverrides { get; init; }
+    /// <summary>M9：可选 B 站平台浏览器执行脚本覆盖路径（未设时自动定位内置 Bilibili/Workers/bili-platform-worker.mjs）。</summary>
+    public string? BilibiliWorkerScriptPath { get; init; }
 }
 
 public sealed class GuardServices
@@ -108,6 +111,8 @@ public sealed record ToolOutcome(bool IsError, JsonObject Body)
     }
 
     public string Code => Body["code"]?.GetValue<string>() ?? (IsError ? "error" : "ok");
+
+    public string ToJsonString() => Body.ToJsonString(GuardEngine.RelaxedJsonOptions);
 }
 
 /// <summary>
@@ -116,6 +121,11 @@ public sealed record ToolOutcome(bool IsError, JsonObject Body)
 /// </summary>
 public sealed partial class GuardEngine : IDisposable
 {
+    public static readonly JsonSerializerOptions RelaxedJsonOptions = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
     public const string BreakerDeleteFlood = "delete_flood";
     public const string BreakerRepeatedError = "repeated_error";
     public const int MaxReviewBudgetSeconds = 20;

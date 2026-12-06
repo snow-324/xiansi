@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xiansi.Common.Games;
+using Xiansi.Common.Protocol;
 using Xiansi.Core.Alarms;
 using Xiansi.Core.Modes;
 using Xiansi.Core.Storage;
@@ -492,7 +493,7 @@ public sealed class CycleRunner
             ["next_tool"] = nextTool,
             ["tool_calls"] = toolCalls,
             ["elapsed_s"] = elapsed.TotalSeconds,
-        }.ToJsonString();
+        }.ToJsonString(Wire.RelaxedJsonOptions);
 
     private static string Trim(string s) => s.Length <= 200 ? s : s[..200] + "…";
 }

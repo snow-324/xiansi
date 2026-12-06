@@ -64,11 +64,12 @@ describe('WebView2 桥接客户端', () => {
 });
 
 describe('方法表（M4 收尾「对接契约」第 1 条）', () => {
-  it('一共 74 个方法；包含 M9 B 站与记忆升格方法；没有 models.set_reviewer；审查模型走 reviewer.get / reviewer.set', () => {
-    expect(METHOD_COUNT).toBe(74);
+  it('一共 75 个方法；包含 models.balance 与 M9 B 站/记忆升格方法；没有 models.set_reviewer；审查模型走 reviewer.get / reviewer.set', () => {
+    expect(METHOD_COUNT).toBe(75);
     expect(METHOD_NAMES).toHaveLength(METHOD_COUNT);
     expect(METHOD_TABLE_COMPLETE).toBe(true);
     expect(METHOD_NAMES).toContain('models.fetch');
+    expect(METHOD_NAMES).toContain('models.balance');
     for (const m of [
       'bili.status',
       'bili.login.start',

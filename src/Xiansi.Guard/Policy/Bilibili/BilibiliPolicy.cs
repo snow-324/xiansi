@@ -78,6 +78,7 @@ public static class BilibiliPolicy
         "member.bilibili.com",
         "t.bilibili.com",
         "space.bilibili.com",
+        "passport.bilibili.com",
     };
 
     private static readonly Dictionary<string, BilibiliActionSpec> ActionMap = new(StringComparer.Ordinal)

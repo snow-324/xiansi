@@ -17,7 +17,7 @@ public sealed class M9BiliConsoleBridgeTests
     [Fact]
     public void Whitelist_contains_all_8_m9_bili_methods_with_exact_counts()
     {
-        Assert.Equal(74, BridgeValidator.MethodNames.Count);
+        Assert.Equal(75, BridgeValidator.MethodNames.Count);
         Assert.Equal(41, BridgeValidator.GuardMethods.Count);
 
         foreach (var g in new[] { "bili.status", "bili.login.start", "bili.video.publish" })

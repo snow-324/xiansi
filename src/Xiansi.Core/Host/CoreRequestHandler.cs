@@ -44,6 +44,7 @@ public sealed partial class CoreRequestHandler
     private readonly Func<int>? _builtinGameCount;
     private readonly Func<string?>? _activeGameProvider;
     private readonly TimeProvider _clock;
+    private readonly Func<bool, HttpMessageHandler>? _httpHandlerFactory;
 
     public CoreRequestHandler(
         CycleStore cycles,
@@ -58,7 +59,8 @@ public sealed partial class CoreRequestHandler
         Func<int>? builtinGameCount = null,
         Func<string?>? activeGameProvider = null,
         TimeProvider? clock = null,
-        PublicPersonaStore? publicPersona = null)
+        PublicPersonaStore? publicPersona = null,
+        Func<bool, HttpMessageHandler>? httpHandlerFactory = null)
     {
         _cycles = cycles;
         _budget = budget;
@@ -72,6 +74,7 @@ public sealed partial class CoreRequestHandler
         _builtinGameCount = builtinGameCount;
         _activeGameProvider = activeGameProvider;
         _clock = clock ?? TimeProvider.System;
+        _httpHandlerFactory = httpHandlerFactory;
         _publicPersona = publicPersona ?? (_coreMemory != null
             ? new PublicPersonaStore(_coreMemory, userPromptPath: null, _clock, BrainDecider.DefaultUserPrompt)
             : null);
@@ -92,6 +95,7 @@ public sealed partial class CoreRequestHandler
                 "models.get" => CoreRequestOutcome.Success(BuildModelSettings()),
                 "models.set" => HandleModelsSet(p),
                 "models.fetch" => HandleModelsFetch(p),
+                "models.balance" => HandleModelsBalance(p),
                 "skills.list" => HandleSkillsList(p),
                 "skills.get" => HandleSkillsGet(p),
                 "skills.approve" => HandleSkillsApprove(p),
@@ -200,8 +204,17 @@ public sealed partial class CoreRequestHandler
                 ["phase"] = MapPhase(step),
                 ["summary"] = detail ?? step,
             };
-            if (string.Equals(step, "TOOL", StringComparison.OrdinalIgnoreCase) && detail != null)
+            if (string.Equals(step, "REASONING", StringComparison.OrdinalIgnoreCase))
             {
+                stepObj["step_kind"] = "reasoning";
+            }
+            else if (string.Equals(step, "THOUGHT", StringComparison.OrdinalIgnoreCase))
+            {
+                stepObj["step_kind"] = "thought";
+            }
+            else if (string.Equals(step, "TOOL", StringComparison.OrdinalIgnoreCase) && detail != null)
+            {
+                stepObj["step_kind"] = "tool";
                 if (TryParseToolCall(detail) is { } tc)
                 {
                     stepObj["tool_call"] = tc;
@@ -270,7 +283,7 @@ public sealed partial class CoreRequestHandler
 
         return normalized.ToUpperInvariant() switch
         {
-            "DECISION" or "THOUGHT" => "decide",
+            "DECISION" or "THOUGHT" or "REASONING" => "decide",
             "TOOL" or "LIMIT" or "YIELD" or "RESUME" or "SET_ALARM_TOOL" or "TOOL_DENIED" or "LLM_FALLBACK" => "act",
             "SET_ALARM" or "ALARM_FALLBACK" => "set_alarm",
             _ => "sleep",
@@ -594,6 +607,73 @@ public sealed partial class CoreRequestHandler
             thinkingEffort = teStr;
         }
 
+        TimeOfDayDiscountConfig? todDiscount = null;
+        if (inputObj["time_of_day_discount"] is { } todNode)
+        {
+            if (todNode is not JsonObject todObj)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "time_of_day_discount 必须是对象或 null");
+            }
+
+            if (todObj["enabled"] is not JsonValue enVal || !enVal.TryGetValue<bool>(out var todEnabled))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "time_of_day_discount.enabled 必须是布尔值");
+            }
+
+            var startStr = "00:30";
+            if (todObj["off_peak_start_bjt"] is { } stNode)
+            {
+                if (!TryGetString(stNode, out var s) || !TimeOfDayDiscountConfig.TryParseHhMm(s, out _))
+                {
+                    return CoreRequestOutcome.Failure("invalid_params", "off_peak_start_bjt 必须是 HH:mm 格式");
+                }
+
+                startStr = s.Trim();
+            }
+
+            var endStr = "08:30";
+            if (todObj["off_peak_end_bjt"] is { } endNode)
+            {
+                if (!TryGetString(endNode, out var e) || !TimeOfDayDiscountConfig.TryParseHhMm(e, out _))
+                {
+                    return CoreRequestOutcome.Failure("invalid_params", "off_peak_end_bjt 必须是 HH:mm 格式");
+                }
+
+                endStr = e.Trim();
+            }
+
+            var offPeakMult = 0.5m;
+            if (todObj["off_peak_multiplier"] is { } offNode)
+            {
+                if (!TryGetDecimal(offNode, out var om) || om < 0.01m || om > 2.0m)
+                {
+                    return CoreRequestOutcome.Failure("invalid_params", "off_peak_multiplier 必须是 0.01–2.0 的数字");
+                }
+
+                offPeakMult = om;
+            }
+
+            var peakMult = 1.0m;
+            if (todObj["peak_multiplier"] is { } peakNode)
+            {
+                if (!TryGetDecimal(peakNode, out var pm) || pm < 0.01m || pm > 2.0m)
+                {
+                    return CoreRequestOutcome.Failure("invalid_params", "peak_multiplier 必须是 0.01–2.0 的数字");
+                }
+
+                peakMult = pm;
+            }
+
+            todDiscount = new TimeOfDayDiscountConfig
+            {
+                Enabled = todEnabled,
+                OffPeakStartBjt = startStr,
+                OffPeakEndBjt = endStr,
+                OffPeakMultiplier = offPeakMult,
+                PeakMultiplier = peakMult,
+            };
+        }
+
         if (inputObj["use_system_proxy"] is not JsonValue proxyVal || !proxyVal.TryGetValue<bool>(out var useProxy))
         {
             return CoreRequestOutcome.Failure("invalid_params", "use_system_proxy 必须是布尔值");
@@ -618,6 +698,7 @@ public sealed partial class CoreRequestHandler
             OutputPricePerMillionCny = outPrice,
             CachedInputPricePerMillionCny = cachedInPrice,
             ReasoningPricePerMillionCny = reasoningOutPrice,
+            TimeOfDayDiscount = todDiscount,
             ThinkingEffort = thinkingEffort,
             UseSystemProxy = useProxy,
             StructuredOutput = prev?.StructuredOutput ?? StructuredOutputMode.JsonSchema,
@@ -754,6 +835,16 @@ public sealed partial class CoreRequestHandler
             },
             ["use_system_proxy"] = ep.UseSystemProxy,
             ["thinking_effort"] = string.IsNullOrWhiteSpace(ep.ThinkingEffort) ? "default" : ep.ThinkingEffort,
+            ["time_of_day_discount"] = ep.TimeOfDayDiscount is { } tod
+                ? new JsonObject
+                {
+                    ["enabled"] = tod.Enabled,
+                    ["off_peak_start_bjt"] = tod.OffPeakStartBjt,
+                    ["off_peak_end_bjt"] = tod.OffPeakEndBjt,
+                    ["off_peak_multiplier"] = tod.OffPeakMultiplier,
+                    ["peak_multiplier"] = tod.PeakMultiplier,
+                }
+                : null,
         };
     }
 
@@ -801,7 +892,8 @@ public sealed partial class CoreRequestHandler
 
         try
         {
-            using var handler = new SocketsHttpHandler { UseProxy = useProxy };
+            using var handler = _httpHandlerFactory?.Invoke(useProxy)
+                ?? new SocketsHttpHandler { UseProxy = useProxy, AllowAutoRedirect = false };
             using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             if (!string.IsNullOrWhiteSpace(apiKey))
@@ -829,11 +921,13 @@ public sealed partial class CoreRequestHandler
                 {
                     ["ok"] = false,
                     ["models"] = new JsonArray(),
+                    ["pricing"] = new JsonObject(),
                     ["error"] = $"HTTP {(int)resp.StatusCode}",
                 });
             }
 
             var models = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pricingMap = new Dictionary<string, ModelPricingSuggestion>(StringComparer.OrdinalIgnoreCase);
             using var doc = JsonDocument.Parse(body);
             if (doc.RootElement.ValueKind == JsonValueKind.Object
                 && doc.RootElement.TryGetProperty("data", out var dataArr)
@@ -847,20 +941,30 @@ public sealed partial class CoreRequestHandler
                         && idEl.GetString() is { Length: > 0 } id)
                     {
                         models.Add(id);
+                        if (ModelPricingCatalog.ResolveForModelItem(item, id) is { } suggestion)
+                        {
+                            pricingMap[id] = suggestion;
+                        }
                     }
                 }
             }
 
             var outArr = new JsonArray();
+            var pricingObj = new JsonObject();
             foreach (var m in models.Take(200))
             {
                 outArr.Add(m);
+                if (pricingMap.TryGetValue(m, out var suggestion))
+                {
+                    pricingObj[m] = suggestion.ToJson();
+                }
             }
 
             return CoreRequestOutcome.Success(new JsonObject
             {
                 ["ok"] = true,
                 ["models"] = outArr,
+                ["pricing"] = pricingObj,
                 ["error"] = null,
             });
         }
@@ -870,9 +974,347 @@ public sealed partial class CoreRequestHandler
             {
                 ["ok"] = false,
                 ["models"] = new JsonArray(),
+                ["pricing"] = new JsonObject(),
                 ["error"] = ex.GetType().Name,
             });
         }
+    }
+
+    private CoreRequestOutcome HandleModelsBalance(JsonObject p)
+    {
+        ModelEndpointConfig? tierEndpoint = null;
+        if (p["tier"] is { } tierNode && TryGetString(tierNode, out var tierStr))
+        {
+            var tier = tierStr switch
+            {
+                "triage" => (ModelTier?)ModelTier.Triage,
+                "main" => ModelTier.Main,
+                "deep" => ModelTier.Deep,
+                _ => null,
+            };
+            if (tier is not { } parsedTier)
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "tier 必须是 triage、main 或 deep");
+            }
+
+            tierEndpoint = FindTierEndpoint(_llm.CurrentConfig, parsedTier);
+        }
+
+        string protoStr;
+        string baseUrl;
+        bool useProxy;
+
+        if (p["base_url"] is { } urlNode)
+        {
+            if (!TryGetString(urlNode, out var rawUrl) || !IsAllowedModelBaseUrl(rawUrl))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "base_url 只允许 https://，或本机回环地址的 http://");
+            }
+
+            if (!TryGetString(p["protocol"], out var rawProto) || rawProto is not ("openai_compatible" or "anthropic"))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "protocol 必须是 openai_compatible 或 anthropic");
+            }
+
+            protoStr = rawProto;
+            baseUrl = rawUrl.Trim();
+            useProxy = p["use_system_proxy"] is JsonValue pv && pv.TryGetValue<bool>(out var up) && up;
+        }
+        else if (tierEndpoint != null)
+        {
+            if (!IsAllowedModelBaseUrl(tierEndpoint.BaseUrl))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "已保存端点的 base_url 不符合安全规则");
+            }
+
+            protoStr = tierEndpoint.Protocol == LlmProtocol.Anthropic ? "anthropic" : "openai_compatible";
+            baseUrl = tierEndpoint.BaseUrl.Trim();
+            useProxy = p["use_system_proxy"] is JsonValue pv && pv.TryGetValue<bool>(out var up)
+                ? up
+                : tierEndpoint.UseSystemProxy;
+        }
+        else
+        {
+            return CoreRequestOutcome.Success(new JsonObject
+            {
+                ["ok"] = false,
+                ["supported"] = false,
+                ["message"] = "尚未配置模型接口，无法查询余额",
+            });
+        }
+
+        string? apiKey = null;
+        if (p["api_key"] is { } keyNode && TryGetString(keyNode, out var k) && !string.IsNullOrWhiteSpace(k))
+        {
+            apiKey = k.Trim();
+        }
+        else if (tierEndpoint != null)
+        {
+            apiKey = _configStore.ResolveApiKey(tierEndpoint);
+        }
+
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            return CoreRequestOutcome.Success(new JsonObject
+            {
+                ["ok"] = false,
+                ["supported"] = false,
+                ["message"] = "未配置可用 Key，无法查询余额",
+            });
+        }
+
+        var trimmedBase = baseUrl.TrimEnd('/');
+        var baseNoV1 = trimmedBase.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
+            ? trimmedBase[..^3].TrimEnd('/')
+            : trimmedBase;
+
+        var probes = new List<(string Provider, string Url)>();
+        if (ModelPricingCatalog.IsDeepSeekOfficialBaseUrl(trimmedBase))
+        {
+            probes.Add(("deepseek", $"{baseNoV1}/user/balance"));
+        }
+        else if (protoStr == "anthropic")
+        {
+            probes.Add(("deepseek", $"{baseNoV1}/user/balance"));
+        }
+        else
+        {
+            probes.Add(("deepseek", $"{baseNoV1}/user/balance"));
+            probes.Add(("openrouter", $"{trimmedBase}/credits"));
+            probes.Add(("billing_credits", $"{trimmedBase}/dashboard/billing/credit_grants"));
+        }
+
+        try
+        {
+            using var handler = _httpHandlerFactory?.Invoke(useProxy)
+                ?? new SocketsHttpHandler { UseProxy = useProxy, AllowAutoRedirect = false };
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+
+            foreach (var (provider, probeUrl) in probes)
+            {
+                if (!IsAllowedModelBaseUrl(probeUrl))
+                {
+                    continue;
+                }
+
+                using var req = new HttpRequestMessage(HttpMethod.Get, probeUrl);
+                if (protoStr == "anthropic")
+                {
+                    req.Headers.TryAddWithoutValidation("x-api-key", apiKey);
+                    req.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
+                }
+                else
+                {
+                    req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + apiKey);
+                }
+
+                HttpResponseMessage resp;
+                try
+                {
+                    resp = http.Send(req);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                using (resp)
+                {
+                    var code = (int)resp.StatusCode;
+                    if (code is 401 or 403)
+                    {
+                        return CoreRequestOutcome.Success(new JsonObject
+                        {
+                            ["ok"] = false,
+                            ["supported"] = true,
+                            ["message"] = $"鉴权失败（HTTP {code}），请检查 Key 权限",
+                        });
+                    }
+
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        continue;
+                    }
+
+                    var body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                    if (TryParseGatewayBalance(body, provider, _clock.GetUtcNow(), out var parsed))
+                    {
+                        return CoreRequestOutcome.Success(parsed);
+                    }
+                }
+            }
+
+            return CoreRequestOutcome.Success(new JsonObject
+            {
+                ["ok"] = false,
+                ["supported"] = false,
+                ["message"] = "该网关未提供余额接口",
+            });
+        }
+        catch (Exception)
+        {
+            return CoreRequestOutcome.Success(new JsonObject
+            {
+                ["ok"] = false,
+                ["supported"] = false,
+                ["message"] = "该网关未提供余额接口或连接超时",
+            });
+        }
+    }
+
+    private static bool TryParseGatewayBalance(string body, string defaultProvider, DateTimeOffset checkedAtUtc, out JsonObject result)
+    {
+        result = new JsonObject();
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            // 1) DeepSeek 官方格式: { is_available, balance_infos: [{ currency, total_balance, granted_balance, topped_up_balance }] }
+            if (root.TryGetProperty("balance_infos", out var infos) && infos.ValueKind == JsonValueKind.Array)
+            {
+                JsonElement? selected = null;
+                foreach (var item in infos.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    selected ??= item;
+                    if (item.TryGetProperty("currency", out var currEl)
+                        && currEl.ValueKind == JsonValueKind.String
+                        && string.Equals(currEl.GetString(), "CNY", StringComparison.OrdinalIgnoreCase))
+                    {
+                        selected = item;
+                        break;
+                    }
+                }
+
+                if (selected is { } info && TryReadFlexibleDecimal(info, "total_balance", out var total))
+                {
+                    var currency = info.TryGetProperty("currency", out var cEl) && cEl.ValueKind == JsonValueKind.String
+                        ? cEl.GetString()!.Trim().ToUpperInvariant()
+                        : "CNY";
+                    var rate = currency is "CNY" or "RMB" ? 1m : ModelPricingCatalog.DefaultUsdToCnyRate;
+                    decimal? granted = TryReadFlexibleDecimal(info, "granted_balance", out var g) ? Math.Round(g, 4) : null;
+                    decimal? toppedUp = TryReadFlexibleDecimal(info, "topped_up_balance", out var t) ? Math.Round(t, 4) : null;
+                    var isAvailable = !root.TryGetProperty("is_available", out var avEl)
+                        || avEl.ValueKind != JsonValueKind.False;
+
+                    result = new JsonObject
+                    {
+                        ["ok"] = true,
+                        ["supported"] = true,
+                        ["provider"] = "deepseek",
+                        ["currency"] = currency,
+                        ["balance"] = Math.Round(total, 4),
+                        ["balance_cny"] = Math.Round(total * rate, 2, MidpointRounding.AwayFromZero),
+                        ["granted_balance"] = granted,
+                        ["topped_up_balance"] = toppedUp,
+                        ["is_available"] = isAvailable,
+                        ["checked_at"] = checkedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                        ["message"] = null,
+                    };
+                    return true;
+                }
+            }
+
+            // 2) OpenRouter 格式: { data: { total_credits, total_usage } }
+            if (root.TryGetProperty("data", out var dataObj)
+                && dataObj.ValueKind == JsonValueKind.Object
+                && TryReadFlexibleDecimal(dataObj, "total_credits", out var totalCredits)
+                && TryReadFlexibleDecimal(dataObj, "total_usage", out var totalUsage))
+            {
+                var remainingUsd = Math.Max(0m, totalCredits - totalUsage);
+                result = new JsonObject
+                {
+                    ["ok"] = true,
+                    ["supported"] = true,
+                    ["provider"] = "openrouter",
+                    ["currency"] = "USD",
+                    ["balance"] = Math.Round(remainingUsd, 4),
+                    ["balance_cny"] = Math.Round(remainingUsd * ModelPricingCatalog.DefaultUsdToCnyRate, 2, MidpointRounding.AwayFromZero),
+                    ["granted_balance"] = null,
+                    ["topped_up_balance"] = null,
+                    ["is_available"] = remainingUsd > 0m,
+                    ["checked_at"] = checkedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                    ["message"] = null,
+                };
+                return true;
+            }
+
+            // 3) OpenAI / OneAPI / NewAPI credit_grants 格式: { total_available, total_granted?, total_used?, currency? }
+            if (TryReadFlexibleDecimal(root, "total_available", out var available))
+            {
+                var currency = root.TryGetProperty("currency", out var cEl) && cEl.ValueKind == JsonValueKind.String
+                    ? cEl.GetString()!.Trim().ToUpperInvariant()
+                    : "USD";
+                var rate = currency is "CNY" or "RMB" ? 1m : ModelPricingCatalog.DefaultUsdToCnyRate;
+                result = new JsonObject
+                {
+                    ["ok"] = true,
+                    ["supported"] = true,
+                    ["provider"] = defaultProvider,
+                    ["currency"] = currency,
+                    ["balance"] = Math.Round(available, 4),
+                    ["balance_cny"] = Math.Round(available * rate, 2, MidpointRounding.AwayFromZero),
+                    ["granted_balance"] = TryReadFlexibleDecimal(root, "total_granted", out var tg) ? Math.Round(tg, 4) : null,
+                    ["topped_up_balance"] = null,
+                    ["is_available"] = available > 0m,
+                    ["checked_at"] = checkedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                    ["message"] = null,
+                };
+                return true;
+            }
+
+            return false;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryReadFlexibleDecimal(JsonElement obj, string propName, out decimal value)
+    {
+        value = 0m;
+        if (!obj.TryGetProperty(propName, out var el))
+        {
+            return false;
+        }
+
+        if (el.ValueKind == JsonValueKind.Number)
+        {
+            if (el.TryGetDecimal(out var dec))
+            {
+                value = dec;
+                return true;
+            }
+
+            if (el.TryGetDouble(out var dbl) && double.IsFinite(dbl) && Math.Abs(dbl) <= (double)decimal.MaxValue)
+            {
+                value = (decimal)dbl;
+                return true;
+            }
+        }
+        else if (el.ValueKind == JsonValueKind.String
+            && decimal.TryParse(el.GetString()?.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
+        {
+            value = parsed;
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>

@@ -78,6 +78,7 @@ public static partial class BridgeValidator
         "models.get",
         "models.set",
         "models.fetch",
+        "models.balance",
         "reviewer.get",
         "reviewer.set",
         "witness.get",
@@ -547,6 +548,7 @@ public static partial class BridgeValidator
         "spend.grant_override" => ValidateSpendGrantOverride(p),
         "models.set" => ValidateModelsSet(p),
         "models.fetch" => ValidateModelsFetch(p),
+        "models.balance" => ValidateModelsBalance(p),
         "reviewer.set" => ValidateReviewerSet(p),
         "witness.set" => ValidateWitnessSet(p),
         "proxy.set" => ValidateProxySet(p),
@@ -1027,9 +1029,53 @@ public static partial class BridgeValidator
             return "config 必须是对象或 null";
         }
 
-        if (CheckAllowedKeys(cfgElem, "protocol", "base_url", "model", "key", "price", "use_system_proxy", "thinking_effort") is { } cfgExtra)
+        if (CheckAllowedKeys(cfgElem, "protocol", "base_url", "model", "key", "price", "use_system_proxy", "thinking_effort", "time_of_day_discount") is { } cfgExtra)
         {
             return cfgExtra;
+        }
+
+        if (cfgElem.TryGetProperty("time_of_day_discount", out var todElem) && todElem.ValueKind != JsonValueKind.Null)
+        {
+            if (todElem.ValueKind != JsonValueKind.Object)
+            {
+                return "time_of_day_discount 必须是对象或 null";
+            }
+
+            if (CheckAllowedKeys(todElem, "enabled", "off_peak_start_bjt", "off_peak_end_bjt", "off_peak_multiplier", "peak_multiplier") is { } todExtra)
+            {
+                return todExtra;
+            }
+
+            if (!todElem.TryGetProperty("enabled", out var enEl) || enEl.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                return "time_of_day_discount.enabled 必须是布尔值";
+            }
+
+            if (todElem.TryGetProperty("off_peak_start_bjt", out var stEl)
+                && (stEl.ValueKind != JsonValueKind.String
+                    || !TimeOnly.TryParseExact(stEl.GetString()?.Trim(), "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)))
+            {
+                return "off_peak_start_bjt 必须是 HH:mm 格式";
+            }
+
+            if (todElem.TryGetProperty("off_peak_end_bjt", out var endEl)
+                && (endEl.ValueKind != JsonValueKind.String
+                    || !TimeOnly.TryParseExact(endEl.GetString()?.Trim(), "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)))
+            {
+                return "off_peak_end_bjt 必须是 HH:mm 格式";
+            }
+
+            if (todElem.TryGetProperty("off_peak_multiplier", out var omEl)
+                && (!TryGetFiniteNumber(omEl, out var omVal) || omVal < 0.01d || omVal > 2.0d))
+            {
+                return "off_peak_multiplier 必须是 0.01–2.0 的有限数字";
+            }
+
+            if (todElem.TryGetProperty("peak_multiplier", out var pmEl)
+                && (!TryGetFiniteNumber(pmEl, out var pmVal) || pmVal < 0.01d || pmVal > 2.0d))
+            {
+                return "peak_multiplier 必须是 0.01–2.0 的有限数字";
+            }
         }
 
         if (cfgElem.TryGetProperty("thinking_effort", out var teElem))
@@ -1162,6 +1208,66 @@ public static partial class BridgeValidator
         if (!TryGetNonEmptyString(p, "base_url", 1, 2048, out var baseUrl) || !IsAllowedModelBaseUrl(baseUrl))
         {
             return "base_url 只允许 https://，或本机回环地址（127.0.0.1、::1、localhost）的 http://";
+        }
+
+        if (p.TryGetProperty("api_key", out var keyEl)
+            && keyEl.ValueKind != JsonValueKind.Null
+            && (keyEl.ValueKind != JsonValueKind.String || keyEl.GetString() is not { Length: <= 4096 }))
+        {
+            return "api_key 必须是长度不超过 4096 的字符串";
+        }
+
+        if (p.TryGetProperty("tier", out var tierEl)
+            && tierEl.ValueKind != JsonValueKind.Null
+            && (tierEl.ValueKind != JsonValueKind.String || tierEl.GetString() is not { } t || !ModelTiers.Contains(t)))
+        {
+            return "tier 必须是 triage、main 或 deep";
+        }
+
+        if (p.TryGetProperty("use_system_proxy", out var proxyEl)
+            && proxyEl.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            return "use_system_proxy 必须是布尔值";
+        }
+
+        return null;
+    }
+
+    private static string? ValidateModelsBalance(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "protocol", "base_url", "api_key", "tier", "use_system_proxy") is { } extra)
+        {
+            return extra;
+        }
+
+        var hasBaseUrl = p.TryGetProperty("base_url", out var urlEl) && urlEl.ValueKind != JsonValueKind.Null;
+        if (hasBaseUrl)
+        {
+            if (urlEl.ValueKind != JsonValueKind.String
+                || urlEl.GetString() is not { Length: >= 1 and <= 2048 } baseUrl
+                || !IsAllowedModelBaseUrl(baseUrl))
+            {
+                return "base_url 只允许 https://，或本机回环地址（127.0.0.1、::1、localhost）的 http://";
+            }
+
+            if (!TryGetNonEmptyString(p, "protocol", 1, 32, out var proto) || !ModelProtocols.Contains(proto))
+            {
+                return "protocol 必须是 openai_compatible 或 anthropic";
+            }
+        }
+        else
+        {
+            if (p.TryGetProperty("protocol", out var protoEl)
+                && protoEl.ValueKind != JsonValueKind.Null
+                && (protoEl.ValueKind != JsonValueKind.String || protoEl.GetString() is not { } proto || !ModelProtocols.Contains(proto)))
+            {
+                return "protocol 必须是 openai_compatible 或 anthropic";
+            }
+
+            if (!TryGetNonEmptyString(p, "tier", 1, 16, out var reqTier) || !ModelTiers.Contains(reqTier))
+            {
+                return "未提供 base_url 时，tier 必须是 triage、main 或 deep";
+            }
         }
 
         if (p.TryGetProperty("api_key", out var keyEl)

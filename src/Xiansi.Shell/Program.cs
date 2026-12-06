@@ -292,6 +292,7 @@ public static class Program
         public event Action<ShellView>? ViewChanged;
         public event Action<string>? Notice;
         public event Action<string>? JournalAppended;
+        public event Action<JsonObject>? CycleStream;
 #pragma warning restore CS0067
 
         public Task<EmergencyResult> EmergencyStopAsync() => Task.FromResult(new EmergencyResult(true, "selftest", true));

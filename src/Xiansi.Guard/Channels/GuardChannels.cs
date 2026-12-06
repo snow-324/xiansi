@@ -269,7 +269,7 @@ internal sealed class GuardMcpTool : McpServerTool
         var outcome = await Task.Run(() => _engine.CallTool(_def.Name, args, _ctx), cancellationToken).ConfigureAwait(false);
         return new CallToolResult
         {
-            Content = [new TextContentBlock { Text = outcome.Body.ToJsonString() }],
+            Content = [new TextContentBlock { Text = outcome.ToJsonString() }],
             IsError = outcome.IsError,
         };
     }
@@ -298,7 +298,7 @@ public static class ApprovalFraming
 
     public static async Task WriteAsync(Stream s, JsonNode msg, CancellationToken ct)
     {
-        var body = Encoding.UTF8.GetBytes(msg.ToJsonString());
+        var body = Encoding.UTF8.GetBytes(msg.ToJsonString(GuardEngine.RelaxedJsonOptions));
         var len = new byte[4];
         BinaryPrimitives.WriteInt32LittleEndian(len, body.Length);
         await s.WriteAsync(len, ct).ConfigureAwait(false);

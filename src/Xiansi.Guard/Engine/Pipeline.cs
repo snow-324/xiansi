@@ -379,7 +379,7 @@ public sealed partial class GuardEngine
     {
         var id = NewId("I");
         var now = GuardDb.Ts(Now);
-        var payloadJson = JsonSerializer.Serialize(payload);
+        var payloadJson = JsonSerializer.Serialize(payload, RelaxedJsonOptions);
         if (tx != null)
         {
             _db.Exec("INSERT INTO intents(id,kind,payload_json,state,created_at,updated_at) VALUES($i,$k,$p,'begun',$a,$a)", tx,

@@ -34,6 +34,8 @@ internal sealed class FakeBridgeBackend : IBridgeBackend
 
     public event Action<string>? JournalAppended;
 
+    public event Action<JsonObject>? CycleStream;
+
     public void RaiseView(ShellView v)
     {
         View = v;
@@ -43,6 +45,8 @@ internal sealed class FakeBridgeBackend : IBridgeBackend
     public void RaiseNotice(string text) => Notice?.Invoke(text);
 
     public void RaiseJournal(string cycleId) => JournalAppended?.Invoke(cycleId);
+
+    public void RaiseCycleStream(JsonObject payload) => CycleStream?.Invoke(payload);
 
     public Task<EmergencyResult> EmergencyStopAsync()
     {
@@ -157,7 +161,7 @@ public sealed class ConsoleBridgeAdversarialTests
     [Fact]
     public void Whitelist_has_exact_33_contract_methods()
     {
-        Assert.Equal(74, BridgeValidator.MethodNames.Count);
+        Assert.Equal(75, BridgeValidator.MethodNames.Count);
         Assert.Equal(41, BridgeValidator.GuardMethods.Count);
         Assert.Contains("reviewer.get", BridgeValidator.MethodNames);
         Assert.Contains("reviewer.set", BridgeValidator.MethodNames);
@@ -1005,5 +1009,34 @@ public sealed class ConsoleBridgeRealGuardTests : IDisposable
         }
 
         return results;
+    }
+
+    [Fact]
+    public void CycleStream_Event_ForwardsToWebViewWithUnescapedChinese()
+    {
+        var backend = new FakeBridgeBackend();
+        using var bridge = new ConsoleBridge(backend);
+        var events = new List<string>();
+        bridge.EventEmitted += events.Add;
+
+        backend.RaiseCycleStream(new JsonObject
+        {
+            ["cycle_id"] = "C-STREAM-9",
+            ["seq"] = 1,
+            ["kind"] = "reasoning",
+            ["delta"] = "正在读取 闲思运维手册.md +08:00",
+            ["turn"] = 0,
+        });
+
+        var raw = Assert.Single(events);
+        Assert.Contains("闲思运维手册.md", raw, StringComparison.Ordinal);
+        Assert.Contains("+08:00", raw, StringComparison.Ordinal);
+        Assert.DoesNotContain(@"\u95F2", raw, StringComparison.OrdinalIgnoreCase);
+
+        var env = JsonNode.Parse(raw)!.AsObject();
+        Assert.Equal("event", env["kind"]?.GetValue<string>());
+        Assert.Equal("cycle.stream", env["event"]?.GetValue<string>());
+        Assert.Equal("C-STREAM-9", env["data"]?["cycle_id"]?.GetValue<string>());
+        Assert.Equal("reasoning", env["data"]?["kind"]?.GetValue<string>());
     }
 }

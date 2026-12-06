@@ -18,6 +18,11 @@
     <ProjectReference Include="..\Xiansi.Llm\Xiansi.Llm.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <Content Include="Bilibili\Workers\bili-platform-worker.mjs"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
     <InternalsVisibleTo Include="Xiansi.Guard.Tests" />
     <InternalsVisibleTo Include="Xiansi.Guard.TestHost" />
     <InternalsVisibleTo Include="Xiansi.M3.Tests" />

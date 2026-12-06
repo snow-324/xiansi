@@ -1,3 +1,4 @@
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -28,6 +29,7 @@ public static class Wire
     public const string CoreRequest = "core_request";
     public const string CoreResponse = "core_response";
     public const string JournalAppended = "journal_appended";
+    public const string CycleStream = "cycle_stream";
 
     // Core / Shell → Supervisor
     public const string CoreStatus = "core_status";
@@ -53,8 +55,13 @@ public static class Wire
             };
         }
 
-        return o.ToJsonString();
+        return o.ToJsonString(RelaxedJsonOptions);
     }
+
+    public static readonly JsonSerializerOptions RelaxedJsonOptions = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
 
     /// <summary>解析一行；不是 JSON 对象或没有字符串类型 <c>t</c> 时返回 null。</summary>
     public static JsonObject? TryParse(string line)

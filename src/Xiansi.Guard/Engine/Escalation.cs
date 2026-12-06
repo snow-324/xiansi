@@ -433,7 +433,7 @@ public sealed partial class GuardEngine
             State = next.State,
             Action = CardAction.None,
             LastError = outcome.IsError ? outcome.Code + (changed != null ? ":" + changed : "") : null,
-            Result = outcome.Body.ToJsonString(),
+            Result = outcome.ToJsonString(),
         };
         using (var tx = _db.Begin())
         {
@@ -656,7 +656,7 @@ public sealed partial class GuardEngine
                 State = next.State,
                 Action = CardAction.None,
                 LastError = outcome.IsError ? outcome.Code + (changed != null ? ":" + changed : "") : null,
-                Result = outcome.Body.ToJsonString(),
+                Result = outcome.ToJsonString(),
             };
             using (var tx = _db.Begin())
             {

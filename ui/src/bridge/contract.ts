@@ -514,6 +514,8 @@ export type CyclePhase =
 export interface CycleStep {
   at: IsoTime;
   phase: CyclePhase;
+  /** 可选：区分思考链（reasoning）、阶段性话语（thought）与工具调用（tool）。 */
+  step_kind?: 'reasoning' | 'thought' | 'tool';
   /** 这一步的摘要（大脑或 Core 写的，不可信文本）。 */
   summary: string;
   tool_call?: {
@@ -561,6 +563,28 @@ export interface ModelPrice {
   reasoning_output_per_mtok_cny?: number | null;
 }
 
+export interface TimeOfDayDiscountConfig {
+  enabled: boolean;
+  /** 北京时间低谷开始时间（HH:mm，默认 00:30）。 */
+  off_peak_start_bjt: string;
+  /** 北京时间低谷结束时间（HH:mm，默认 08:30；支持跨午夜）。 */
+  off_peak_end_bjt: string;
+  /** 低谷时段费率系数（默认 0.5；范围 0.01–2.0）。 */
+  off_peak_multiplier: number;
+  /** 高峰时段费率系数（默认 1.0；范围 0.01–2.0）。 */
+  peak_multiplier: number;
+}
+
+export type ModelPricingSource = 'gateway' | 'builtin';
+
+export interface ModelPricingSuggestion {
+  input_per_mtok_cny: number;
+  output_per_mtok_cny: number;
+  cached_input_per_mtok_cny?: number | null;
+  reasoning_output_per_mtok_cny?: number | null;
+  source: ModelPricingSource;
+}
+
 /** 模型接口（读出来的样子）。**没有 Key 字段**：只告诉你有没有、用的是哪种。 */
 export interface ModelTierConfig {
   protocol: ModelProtocol;
@@ -574,6 +598,8 @@ export interface ModelTierConfig {
   use_system_proxy: boolean;
   /** 思考强度（默认 `default`，交由模型端点自行决定）。 */
   thinking_effort?: ThinkingEffort;
+  /** 可选：分时优惠计费规则（如 DeepSeek 北京时间低谷折扣）。 */
+  time_of_day_discount?: TimeOfDayDiscountConfig | null;
 }
 
 /** 写入时 Key 的处理方式。 */
@@ -591,6 +617,7 @@ export interface ModelTierInput {
   price: ModelPrice;
   use_system_proxy: boolean;
   thinking_effort?: ThinkingEffort;
+  time_of_day_discount?: TimeOfDayDiscountConfig | null;
 }
 
 export interface ModelsFetchParams {
@@ -606,7 +633,33 @@ export interface ModelsFetchParams {
 export interface ModelsFetchResult {
   ok: boolean;
   models: string[];
+  /** 按模型 ID 索引的单价建议（网关返回优先，缺失时回退内置参考价）。 */
+  pricing?: Record<string, ModelPricingSuggestion>;
   error?: string | null;
+}
+
+export interface ModelsBalanceParams {
+  protocol?: ModelProtocol;
+  base_url?: string;
+  /** 可选：当尚未保存 Key 时临时随本次请求发送一次，绝不落盘、绝不回显。 */
+  api_key?: string;
+  /** 可选：若未传 base_url，或使用已保存 Key 时指定档位。 */
+  tier?: ModelTierName;
+  use_system_proxy?: boolean;
+}
+
+export interface ModelsBalanceResult {
+  ok: boolean;
+  supported: boolean;
+  provider?: string | null;
+  currency?: string | null;
+  balance?: number | null;
+  balance_cny?: number | null;
+  granted_balance?: number | null;
+  topped_up_balance?: number | null;
+  is_available?: boolean | null;
+  checked_at?: IsoTime | null;
+  message?: string | null;
 }
 
 /**
@@ -799,9 +852,13 @@ export interface MethodMap {
    */
   'models.set': { params: { tier: ModelTierName; config: ModelTierInput | null }; result: ModelSettings };
   /**
-   * [Core] 从模型接口拉取可用模型列表。可选传入临时 `api_key` 或 `tier`（使用已保存 Key），结果只返回模型名列表与错误说明。
+   * [Core] 从模型接口拉取可用模型列表。可选传入临时 `api_key` 或 `tier`（使用已保存 Key），结果只返回模型名列表、可选单价建议与错误说明。
    */
   'models.fetch': { params: ModelsFetchParams; result: ModelsFetchResult };
+  /**
+   * [Core] 只读探测兼容网关的账户余额（如 DeepSeek `/user/balance`、OpenRouter `/credits` 等）；不支持的网关优雅返回 `supported: false`，永不回显 Key。
+   */
+  'models.balance': { params: ModelsBalanceParams; result: ModelsBalanceResult };
 
   // ---------------------------------------------------------------- 审查模型 [Guard]
   /** [Guard] `reviewer.get`：不带任何参数（Guard 对任何多余字段都返回 `invalid_args`）。**结果里永远没有 Key。** */
@@ -1277,6 +1334,7 @@ export const METHOD_NAMES = [
   'models.get',
   'models.set',
   'models.fetch',
+  'models.balance',
   'reviewer.get',
   'reviewer.set',
   'witness.get',
@@ -1321,13 +1379,30 @@ export const METHOD_NAMES = [
   'persona.public.set',
 ] as const satisfies readonly MethodName[];
 
-/** 方法总数（M9 Phase 1 新增 8 个 B 站与记忆升格/公开人设方法，66 → 74）。 */
-export const METHOD_COUNT = 74;
+/** 方法总数（新增 `models.balance` 只读余额查询，74 → 75）。 */
+export const METHOD_COUNT = 75;
 
 /** 编译期检查：`MethodMap` 里的每个方法都列进了 `METHOD_NAMES`（漏列一个，这一行就过不了类型检查）。 */
 export const METHOD_TABLE_COMPLETE: Exclude<MethodName, (typeof METHOD_NAMES)[number]> extends never ? true : false = true;
 
 // ============================================================================ 事件（Shell 主动推送）
+
+export type CycleStreamKind = 'reasoning' | 'text' | 'tool_start' | 'tool_end' | 'done';
+
+export interface CycleStreamEvent {
+  cycle_id: string;
+  seq: number;
+  kind: CycleStreamKind;
+  delta?: string;
+  tool?: string;
+  args_summary?: string;
+  ok?: boolean;
+  result_code?: string;
+  result_summary?: string;
+  card_id?: string;
+  turn?: number;
+  at?: IsoTime;
+}
 
 export interface EventMap {
   /** 状态变化（生命状态、权限模式、闹钟、花费、熔断、告警、连接）：推送完整快照。 */
@@ -1340,6 +1415,8 @@ export interface EventMap {
   notice: { text: string; level: 'info' | 'warning' | 'error' };
   /** 思考日志有新周期或新步骤：React 收到后重新 `journal.list`。 */
   'journal.appended': { cycle_id: string };
+  /** 实时流式增量事件（DeepSeek/Gemini 思考链、正文逐字流式输出与工具人话状态）。 */
+  'cycle.stream': CycleStreamEvent;
 }
 
 export type EventName = keyof EventMap;
@@ -1350,6 +1427,7 @@ export const EVENT_NAMES = [
   'alert.raised',
   'notice',
   'journal.appended',
+  'cycle.stream',
 ] as const satisfies readonly EventName[];
 
 // ============================================================================ 常量

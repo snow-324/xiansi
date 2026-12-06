@@ -10,10 +10,10 @@ import { MemoryPage } from './pages/MemoryPage';
 import { WorkspacePage } from './pages/WorkspacePage';
 import { callsOf, mock, renderWith } from './test/helpers';
 
-describe('M8-3 桥接契约与 74 方法一致性', () => {
-  it('METHOD_NAMES 与 METHOD_COUNT 精确为 74，且包含全部 9 个 M8 方法', () => {
-    expect(METHOD_COUNT).toBe(74);
-    expect(METHOD_NAMES).toHaveLength(74);
+describe('M8-3 桥接契约与 75 方法一致性', () => {
+  it('METHOD_NAMES 与 METHOD_COUNT 精确为 75，且包含全部 9 个 M8 方法', () => {
+    expect(METHOD_COUNT).toBe(75);
+    expect(METHOD_NAMES).toHaveLength(75);
     for (const m of [
       'audit.list',
       'rules.list',
@@ -43,6 +43,9 @@ describe('M8-3 完整导航与工作视图', () => {
 
     await userEvent.click(screen.getByRole('tab', { name: '审计日志' }));
     expect(await screen.findByTestId('audit-page')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByTestId('rail-channels'));
+    expect(await screen.findByTestId('bili-channel-panel')).toBeInTheDocument();
   });
 
   it('工作视图整合运行态、思考轨迹、虚拟桌面与成果摘要，并支持一键跳转详情页', async () => {
