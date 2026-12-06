@@ -1,0 +1,32 @@
+{
+  "webui": {
+    "enable": false,
+    "host": "127.0.0.1",
+    "port": 3080
+  },
+  "milky": {
+    "enable": false
+  },
+  "satori": {
+    "enable": false
+  },
+  "ob11": {
+    "enable": true,
+    "connect": [
+      {
+        "type": "ws",
+        "enable": true,
+        "host": "0.0.0.0",
+        "port": 3001,
+        "heartInterval": 60000,
+        "token": "<TOKEN>",
+        "reportSelfMessage": false,
+        "reportOfflineMessage": false,
+        "messageFormat": "array",
+        "debug": false
+      }
+    ]
+  },
+  "log": true,
+  "logLevel": "warn"
+}

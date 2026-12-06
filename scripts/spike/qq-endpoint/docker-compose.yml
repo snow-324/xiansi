@@ -1,0 +1,37 @@
+services:
+  xiansi-qq-endpoint:
+    # LuckyLilliaBot v9.0.11 (2026-12-02)
+    # Multi-arch index digest; linux/amd64 digest:
+    # sha256:60a960fe094b3c65958a4fbe0246a3fb26a072d9389f370e3bc884f1f7000e7b
+    image: linyuchen/llbot@sha256:395c1802806fcbfb7c7b272d570f4903b97d7f2c0a6bd2a717b968e3d8761b57
+    platform: linux/amd64
+    container_name: xiansi-qq-endpoint
+    restart: unless-stopped
+
+    # 仅绑定宿主机回环地址，绝不暴露局域网；不映射 WebUI 3080 端口
+    ports:
+      - "127.0.0.1:3001:3001"
+
+    environment:
+      - TZ=Asia/Shanghai
+      - NTQQ_MODE=direct
+      # 显式禁止任何 GPU 暴露，确保 0 显存占用
+      - NVIDIA_VISIBLE_DEVICES=none
+
+    # 持久化登录态、设备指纹与配置到 D:\Xiansi\connectors\qq\data
+    volumes:
+      - D:/Xiansi/connectors/qq/data:/app/llbot/data
+
+    # ADR-048 资源硬上限：内存 <= 768MB，CPU <= 1 核，0 显存
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1.0
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+          cpus: "1.0"
+
+    # 容器安全加固
+    security_opt:
+      - no-new-privileges:true
