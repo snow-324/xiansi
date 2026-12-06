@@ -178,12 +178,14 @@ describe('重塑后的日常交互体验', () => {
     expect(activityTabs).toHaveTextContent('思考日志');
     expect(activityTabs).not.toHaveTextContent('B 站渠道');
 
-    // B 站渠道已提升为左侧主导航导轨一级入口，一键直达
+    // 渠道域已升级为 B 站 + QQ 并列直达
     const railChannels = screen.getByTestId('rail-channels');
-    expect(railChannels).toHaveTextContent('B 站');
+    expect(railChannels).toHaveTextContent('渠道');
     await userEvent.click(railChannels);
     expect(await screen.findByTestId('bili-channel-panel')).toBeInTheDocument();
-    expect(screen.queryByTestId('domain-subtabs')).toBeNull();
+    const channelTabs = await screen.findByTestId('domain-subtabs');
+    expect(channelTabs).toHaveTextContent('B 站渠道');
+    expect(channelTabs).toHaveTextContent('QQ 渠道');
   });
 });
 

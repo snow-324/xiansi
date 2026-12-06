@@ -44,6 +44,7 @@ import { SettingsPage } from './pages/SettingsPage';
 import { SkillsPanel } from './pages/SkillsPanel';
 import { VirtualDesktopPanel } from './pages/VirtualDesktopPanel';
 import { BiliChannelPanel } from './pages/BiliChannelPanel';
+import { QqChannelPanel } from './pages/QqChannelPanel';
 import { UntrustedText } from './text/UntrustedText';
 
 export type PageName =
@@ -53,6 +54,7 @@ export type PageName =
   | 'deliverables'
   | 'virtual_desktop'
   | 'bilibili'
+  | 'qq'
   | 'skills'
   | 'memory'
   | 'audit'
@@ -83,8 +85,8 @@ const DOMAINS: DomainConfig[] = [
   OVERVIEW_DOMAIN,
   { id: 'inbox', label: '事项', fullTitle: '待决事项', icon: <CheckmarkSquare20Regular />, defaultPage: 'cards', pages: ['cards', 'deliverables'] },
   { id: 'activity', label: '活动', fullTitle: '运行活动', icon: <Board20Regular />, defaultPage: 'workspace', pages: ['workspace', 'virtual_desktop', 'journal'] },
-  // 独立渠道一级入口（当前一键直达 B 站，预留后续 QQ 等渠道并列扩展为页内子标签）
-  { id: 'channels', label: 'B 站', fullTitle: 'B 站渠道', icon: <Tv20Regular />, defaultPage: 'bilibili', pages: ['bilibili'] },
+  // 独立渠道一级入口（B 站与 QQ 并列直达，页内清晰切换）
+  { id: 'channels', label: '渠道', fullTitle: '社交渠道', icon: <Tv20Regular />, defaultPage: 'bilibili', pages: ['bilibili', 'qq'] },
   { id: 'archive', label: '档案', fullTitle: '记忆与审计', icon: <Archive20Regular />, defaultPage: 'memory', pages: ['memory', 'skills', 'audit'] },
   { id: 'settings', label: '设置', fullTitle: '设置与护栏', icon: <Settings20Regular />, defaultPage: 'settings', pages: ['settings'] },
 ];
@@ -96,6 +98,7 @@ const ALL_PAGES: PageName[] = [
   'workspace',
   'virtual_desktop',
   'bilibili',
+  'qq',
   'journal',
   'memory',
   'skills',
@@ -110,6 +113,7 @@ const PAGE_TITLES: Record<PageName, string> = {
   workspace: '工作视图',
   virtual_desktop: '虚拟桌面',
   bilibili: 'B 站渠道',
+  qq: 'QQ 渠道',
   journal: '思考日志',
   memory: '记忆管理',
   skills: '技能管理',
@@ -751,6 +755,7 @@ function Shell({
             {page === 'deliverables' && <DeliverablesPanel />}
             {page === 'virtual_desktop' && <VirtualDesktopPanel overview={overview} />}
             {page === 'bilibili' && <BiliChannelPanel overview={overview} />}
+            {page === 'qq' && <QqChannelPanel overview={overview} />}
             {page === 'skills' && <SkillsPanel />}
             {page === 'memory' && <MemoryPage />}
             {page === 'audit' && <AuditPage />}

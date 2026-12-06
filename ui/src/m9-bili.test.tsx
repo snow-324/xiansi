@@ -5,18 +5,20 @@ import { App } from './App';
 import { callsOf, mock } from './test/helpers';
 
 describe('M9 Phase 1 · B 站渠道面板', () => {
-  it('B 站渠道位于左侧主导航导轨一级入口，点击一次即可直达渠道面板且不再藏在活动分组内', async () => {
+  it('B 站渠道位于左侧主导航导轨「渠道」一级入口，点击直达渠道面板并展示 B 站与 QQ 并列标签', async () => {
     const b = mock();
     render(<App bridge={b} />);
 
     const rail = screen.getByLabelText('主导航导轨');
     const channelBtn = within(rail).getByTestId('rail-channels');
-    expect(channelBtn).toHaveAttribute('role', 'tab');
-    expect(channelBtn).toHaveAttribute('aria-label', 'B 站渠道');
+    expect(channelBtn).toHaveAttribute('aria-label', '渠道');
 
     await userEvent.click(channelBtn);
     expect(await screen.findByTestId('bili-channel-panel')).toBeInTheDocument();
-    expect(channelBtn).toHaveAttribute('aria-selected', 'true');
+    expect(channelBtn).toHaveAttribute('aria-current', 'page');
+    const subtabs = await screen.findByTestId('domain-subtabs');
+    expect(subtabs).toHaveTextContent('B 站渠道');
+    expect(subtabs).toHaveTextContent('QQ 渠道');
   });
 
   it('展示小号登录状态、风控冷却状态，支持一键启动扫码登录、急停开关与 PUBLIC_PERSONA.md 查看编辑', async () => {

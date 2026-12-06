@@ -110,6 +110,7 @@ public sealed class ConsoleBridge : IDisposable
         "net_proxy.rules.set",
         "rules.set_enabled",
         "rules.delete",
+        "qq.channel.reset_circuit",
     };
     private static readonly TimeSpan DefaultPollInterval = TimeSpan.FromSeconds(5);
 
@@ -123,6 +124,7 @@ public sealed class ConsoleBridge : IDisposable
         "batches.confirm_all",
         "batches.reject_all",
         "bili.video.publish",
+        "qq.channel.friend_request_decide",
     };
 
     private static readonly HashSet<string> OverviewMutationMethods = new(StringComparer.Ordinal)
@@ -136,6 +138,8 @@ public sealed class ConsoleBridge : IDisposable
         "batches.confirm_all",
         "batches.reject_all",
         "bili.video.publish",
+        "qq.channel.reset_circuit",
+        "qq.channel.friend_request_decide",
         "alerts.ack",
         "breakers.reset",
         "witness.set",

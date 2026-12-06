@@ -57,15 +57,15 @@ describe('WebView2 桥接客户端', () => {
     await expect(p).resolves.toEqual({ mode: 'Sandbox' });
   });
 
-  it('方法表里没有重复，也没有能拿到 Key 的方法', () => {
+  it('方法表里没有重复，也没有能读取已有 Key/Token 的方法（仅允许一次性生成 qq.channel.generate_token）', () => {
     expect(new Set(METHOD_NAMES).size).toBe(METHOD_NAMES.length);
-    expect(METHOD_NAMES.filter((m) => /key|secret|token/i.test(m))).toEqual([]);
+    expect(METHOD_NAMES.filter((m) => /key|secret|token/i.test(m))).toEqual(['qq.channel.generate_token']);
   });
 });
 
 describe('方法表（M4 收尾「对接契约」第 1 条）', () => {
-  it('一共 76 个方法；包含 models.balance、translate.text 与 M9 B 站/记忆升格方法；没有 models.set_reviewer；审查模型走 reviewer.get / reviewer.set', () => {
-    expect(METHOD_COUNT).toBe(76);
+  it('一共 84 个方法；包含 models.balance、translate.text 与 M9 B 站/QQ/记忆升格方法；没有 models.set_reviewer；审查模型走 reviewer.get / reviewer.set', () => {
+    expect(METHOD_COUNT).toBe(84);
     expect(METHOD_NAMES).toHaveLength(METHOD_COUNT);
     expect(METHOD_TABLE_COMPLETE).toBe(true);
     expect(METHOD_NAMES).toContain('models.fetch');
@@ -75,6 +75,14 @@ describe('方法表（M4 收尾「对接契约」第 1 条）', () => {
       'bili.status',
       'bili.login.start',
       'bili.video.publish',
+      'qq.channel.status',
+      'qq.channel.config_get',
+      'qq.channel.config_set',
+      'qq.channel.generate_token',
+      'qq.channel.connect',
+      'qq.channel.disconnect',
+      'qq.channel.reset_circuit',
+      'qq.channel.friend_request_decide',
       'memory.staged.list',
       'memory.staged.approve',
       'memory.staged.reject',

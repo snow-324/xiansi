@@ -119,6 +119,14 @@ public static partial class BridgeValidator
         "bili.status",
         "bili.login.start",
         "bili.video.publish",
+        "qq.channel.status",
+        "qq.channel.config_get",
+        "qq.channel.config_set",
+        "qq.channel.generate_token",
+        "qq.channel.connect",
+        "qq.channel.disconnect",
+        "qq.channel.reset_circuit",
+        "qq.channel.friend_request_decide",
         "persona.public.get",
         "persona.public.set",
         "translate.text",
@@ -167,6 +175,14 @@ public static partial class BridgeValidator
         "bili.status",
         "bili.login.start",
         "bili.video.publish",
+        "qq.channel.status",
+        "qq.channel.config_get",
+        "qq.channel.config_set",
+        "qq.channel.generate_token",
+        "qq.channel.connect",
+        "qq.channel.disconnect",
+        "qq.channel.reset_circuit",
+        "qq.channel.friend_request_decide",
     };
 
     private static readonly HashSet<string> MemoryLayers = new(StringComparer.Ordinal)
@@ -494,9 +510,17 @@ public static partial class BridgeValidator
         or "games.list"
         or "bili.status"
         or "bili.login.start"
+        or "qq.channel.status"
+        or "qq.channel.config_get"
+        or "qq.channel.generate_token"
+        or "qq.channel.connect"
+        or "qq.channel.disconnect"
         or "persona.public.get" => RequireEmptyObject(p),
 
         "bili.video.publish" => ValidateBiliVideoPublish(p),
+        "qq.channel.config_set" => ValidateQqConfigSet(p),
+        "qq.channel.reset_circuit" => ValidateQqResetCircuit(p),
+        "qq.channel.friend_request_decide" => ValidateQqFriendRequestDecide(p),
         "memory.staged.list" => ValidateMemoryStagedList(p),
         "memory.staged.approve" => ValidateMemoryStagedApprove(p),
         "memory.staged.reject" => ValidateMemoryStagedReject(p),
@@ -2704,6 +2728,177 @@ public static partial class BridgeValidator
             {
                 return "target_lang 目前仅支持 zh-CN";
             }
+        }
+
+        return null;
+    }
+
+    public static bool IsAllowedQqLoopbackWsUrl(string? wsUrl)
+    {
+        if (string.IsNullOrWhiteSpace(wsUrl) || wsUrl.Length > 512)
+        {
+            return false;
+        }
+
+        if (wsUrl != wsUrl.Trim() || wsUrl.Any(char.IsControl))
+        {
+            return false;
+        }
+
+        if (!wsUrl.StartsWith("ws://127.0.0.1:", StringComparison.OrdinalIgnoreCase)
+            && !wsUrl.StartsWith("ws://[::1]:", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!Uri.TryCreate(wsUrl, UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        if (!string.Equals(uri.Scheme, "ws", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Fragment))
+        {
+            return false;
+        }
+
+        if (uri.IsDefaultPort || uri.Port is < 1 or > 65535)
+        {
+            return false;
+        }
+
+        return string.Equals(uri.Host, "127.0.0.1", StringComparison.Ordinal)
+            || string.Equals(uri.Host, "[::1]", StringComparison.Ordinal);
+    }
+
+    private static string? ValidateQqConfigSet(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "bot_qq", "owner_qq", "ws_url", "token", "allowed_groups", "friend_request_policy") is { } extra)
+        {
+            return extra;
+        }
+
+        if (p.TryGetProperty("bot_qq", out var botElem))
+        {
+            if (!TryGetExactInt64(botElem, out var botQq) || botQq < 1)
+            {
+                return "bot_qq 必须是正整数";
+            }
+        }
+
+        if (p.TryGetProperty("owner_qq", out var ownerElem))
+        {
+            if (!TryGetExactInt64(ownerElem, out var ownerQq) || ownerQq < 1)
+            {
+                return "owner_qq 必须是正整数";
+            }
+        }
+
+        if (p.TryGetProperty("ws_url", out var wsElem))
+        {
+            if (wsElem.ValueKind != JsonValueKind.String || !IsAllowedQqLoopbackWsUrl(wsElem.GetString()))
+            {
+                return "ws_url 仅允许 ws://127.0.0.1:<port> 或 ws://[::1]:<port>（拒绝 localhost、非回环与 wss）";
+            }
+        }
+
+        if (p.TryGetProperty("token", out var tokenElem))
+        {
+            if (tokenElem.ValueKind != JsonValueKind.String)
+            {
+                return "token 必须是字符串";
+            }
+
+            var token = tokenElem.GetString()!;
+            if (token.Length > 512 || token.Any(char.IsControl))
+            {
+                return "token 长度不得超过 512 且不得含控制字符";
+            }
+        }
+
+        if (p.TryGetProperty("allowed_groups", out var groupsElem))
+        {
+            if (groupsElem.ValueKind != JsonValueKind.Array)
+            {
+                return "allowed_groups 必须是数组";
+            }
+
+            var count = 0;
+            foreach (var item in groupsElem.EnumerateArray())
+            {
+                count++;
+                if (count > 64)
+                {
+                    return "allowed_groups 最多 64 个群号";
+                }
+
+                if (TryGetExactInt64(item, out var groupId))
+                {
+                    if (groupId < 1)
+                    {
+                        return "allowed_groups 群号必须是正整数";
+                    }
+                }
+                else if (item.ValueKind == JsonValueKind.String)
+                {
+                    var s = item.GetString()!;
+                    if (s.Length is < 1 or > 32
+                        || s.Any(char.IsControl)
+                        || !long.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed)
+                        || parsed < 1)
+                    {
+                        return "allowed_groups 字符串元素必须是正整数群号";
+                    }
+                }
+                else
+                {
+                    return "allowed_groups 元素必须是正整数或纯数字字符串";
+                }
+            }
+        }
+
+        if (p.TryGetProperty("friend_request_policy", out var policyElem))
+        {
+            if (policyElem.ValueKind != JsonValueKind.String
+                || policyElem.GetString() is not ("card" or "deny"))
+            {
+                return "friend_request_policy 必须是 card 或 deny";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateQqResetCircuit(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "action_id") is { } extra)
+        {
+            return extra;
+        }
+
+        return ValidateOptionalActionId(p);
+    }
+
+    private static string? ValidateQqFriendRequestDecide(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "request_id", "approve") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!TryGetNonEmptyString(p, "request_id", 1, 128, out _))
+        {
+            return "request_id 必须是 1–128 字的非空无控制字符字符串";
+        }
+
+        if (!p.TryGetProperty("approve", out var approveElem)
+            || approveElem.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            return "approve 必须是布尔值";
         }
 
         return null;

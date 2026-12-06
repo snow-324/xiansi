@@ -39,7 +39,7 @@
 
 1. **来源**：只处理 `e.Source` 以控制台虚拟主机开头的消息（建议 `https://console.xiansi.example/`，用 `SetVirtualHostNameToFolderMapping` 映射到 `ui/dist`，`CoreWebView2HostResourceAccessKind.Deny`）。
 2. **导航**：`NavigationStarting` 里拒绝所有不在虚拟主机下的地址；`NewWindowRequested` 一律 `Handled = true` 不开窗。关闭 `AreHostObjectsAllowed`、`AreDefaultContextMenusEnabled`，发布版关闭 `AreDevToolsEnabled`。
-3. **白名单**：`method` 必须在 `METHOD_NAMES` 里（66 个，其中 Guard 38 个）；`params` 按 `contract.ts` 严格校验类型、必填项、长度和取值范围，**不允许多余字段**。不认识的方法回 `unknown_method`，参数不对回 `invalid_params`。
+3. **白名单**：`method` 必须在 `METHOD_NAMES` 里（84 个，其中 Guard 49 个）；`params` 按 `contract.ts` 严格校验类型、必填项、长度和取值范围，**不允许多余字段**。不认识的方法回 `unknown_method`，参数不对回 `invalid_params`。
    - `reviewer.set` 照 `docs/handoff/Guard-审查配置.md`「新接口契约」第 2 节校验（`mode: "off"` 不许带别的字段；`api_key` 只在 `key_action = set` 时出现、`key_env_var` 只在 `key_action = env` 时出现）。
    - **模型接口地址**（`models.set` 的 `config.base_url`、`reviewer.set` 的 `base_url`）：只允许 `https`；`http` 只允许 `127.0.0.1`、`[::1]`、`localhost`；其他协议一律拒绝。控制台表单已经先查过一遍（`ui/src/validation/baseUrl.ts`），Shell 不能因此省掉自己这一遍。
 4. **原样转发**：标 `[Guard]` 的方法把 `params` 原样交给审批管道的同名方法，Guard 的结果原样放进 `result`；Guard 拒绝时把 Guard 的 `code` 放进 `error.code`。
@@ -48,7 +48,7 @@
 
 ## 3. 方法映射
 
-### 3.1 直接转发给 Guard 审批管道（`ApprovalPipeClient.CallAsync`，38 个）
+### 3.1 直接转发给 Guard 审批管道（`ApprovalPipeClient.CallAsync`，49 个）
 
 | 契约方法 | 审批管道方法 | 备注 |
 |---|---|---|
@@ -90,6 +90,14 @@
 | `rules.list` | `rules.list` | M8-3 新增。不带参数；列出全量自动放行规则与命中统计 |
 | `rules.set_enabled` | `rules.set_enabled` | M8-3 新增。启用或停用指定自动放行规则；高敏配置触发提权确认 |
 | `rules.delete` | `rules.delete` | M8-3 新增。删除指定自动放行规则；高敏配置触发提权确认 |
+| `qq.channel.status` | `qq.channel.status` | M9-QQ 新增。无参；查询 QQ 连接状态、小号核验态、离线补读支持态、待处理好友申请与防失控熔断状态（不含 Token） |
+| `qq.channel.config_get` | `qq.channel.config_get` | M9-QQ 新增。无参；读取 QQ 渠道配置快照（不含 Token 明文） |
+| `qq.channel.config_set` | `qq.channel.config_set` | M9-QQ 新增。更新 `bot_qq`/`owner_qq`/`ws_url`（仅本机回环 `ws://127.0.0.1:<port>` 或 `ws://[::1]:<port>`）/`token`/`allowed_groups`/`friend_request_policy`（`card`\|`deny`），零多余字段 |
+| `qq.channel.generate_token` | `qq.channel.generate_token` | M9-QQ 新增。无参；生成 32 字节强随机 Token，DPAPI 加密保存并仅在本次响应返回一次，前端不得持久保存或落日志 |
+| `qq.channel.connect` | `qq.channel.connect` | M9-QQ 新增。无参；建立正向 OneBot WebSocket 连接、核验 `self_id` 并执行离线补读 |
+| `qq.channel.disconnect` | `qq.channel.disconnect` | M9-QQ 新增。无参；主动断开 OneBot WebSocket 连接并停止自动重连 |
+| `qq.channel.reset_circuit` | `qq.channel.reset_circuit` | M9-QQ 新增。可选 `action_id`；走 ADR-036 提权确认手动解除 QQ 防失控熔断，并推送 `overview.changed` |
+| `qq.channel.friend_request_decide` | `qq.channel.friend_request_decide` | M9-QQ 新增。`request_id`、`approve`；主人审批 QQ 好友申请卡片，推送 `cards.changed` 与 `overview.changed` |
 
 审批管道里另有 `rules.create/disable`、`maintenance.run`、`status`：Shell 的白名单**不要**放进这几个。
 

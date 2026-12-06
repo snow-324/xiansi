@@ -20,6 +20,7 @@ import {
   type TranslateTextResult,
 } from './contract';
 import { isPredominantlyChinese } from '../preferences';
+import { validateQqWsUrl } from '../validation/qqWsUrl';
 import { buildScenario, emptyReviewer, emptyWitness, type MockData, type ScenarioName } from './scenarios';
 
 /**
@@ -1374,6 +1375,180 @@ export class MockBridge implements Bridge {
           draft_id: draftId ?? card?.action?.draft_id ?? null,
           published_at: nowIso,
           message: '视频已批准并提交发布。',
+        };
+      }
+      case 'qq.channel.status': {
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_params', 'qq.channel.status takes no arguments');
+        return {
+          ...clone(this.data.qqStatus),
+          emergency_stopped: o.permission.emergency_stopped,
+        };
+      }
+      case 'qq.channel.config_get': {
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_params', 'qq.channel.config_get takes no arguments');
+        return clone(this.data.qqConfig);
+      }
+      case 'qq.channel.config_set': {
+        this.guardReady();
+        const allowed = new Set(['bot_qq', 'owner_qq', 'ws_url', 'token', 'allowed_groups', 'friend_request_policy']);
+        for (const k of Object.keys(p)) {
+          if (!allowed.has(k)) this.fail('invalid_params', `不允许的多余字段: ${k}`);
+        }
+        const next = clone(this.data.qqConfig);
+        if (p.bot_qq !== undefined) {
+          if (typeof p.bot_qq !== 'number' || !Number.isInteger(p.bot_qq) || p.bot_qq < 1) {
+            this.fail('invalid_params', 'bot_qq 必须是正整数');
+          }
+          next.bot_qq = p.bot_qq;
+        }
+        if (p.owner_qq !== undefined) {
+          if (typeof p.owner_qq !== 'number' || !Number.isInteger(p.owner_qq) || p.owner_qq < 1) {
+            this.fail('invalid_params', 'owner_qq 必须是正整数');
+          }
+          next.owner_qq = p.owner_qq;
+        }
+        if (p.ws_url !== undefined) {
+          if (typeof p.ws_url !== 'string') this.fail('invalid_params', 'ws_url 必须是字符串');
+          const wsErr = validateQqWsUrl(p.ws_url);
+          if (wsErr) this.fail('invalid_params', wsErr);
+          next.ws_url = p.ws_url;
+        }
+        if (p.token !== undefined) {
+          if (typeof p.token !== 'string' || p.token.length > 512 || /[\u0000-\u001F\u007F]/.test(p.token)) {
+            this.fail('invalid_params', 'token 长度不得超过 512 且不得含控制字符');
+          }
+          // 模拟 Guard：绝不保存明文 Token，仅记录已配置状态
+          next.token_configured = p.token.length > 0;
+        }
+        if (p.allowed_groups !== undefined) {
+          if (!Array.isArray(p.allowed_groups) || p.allowed_groups.length > 64) {
+            this.fail('invalid_params', 'allowed_groups 必须是最多 64 项的数组');
+          }
+          const groups: number[] = [];
+          for (const g of p.allowed_groups) {
+            if (typeof g === 'number' && Number.isInteger(g) && g >= 1) {
+              groups.push(g);
+            } else if (typeof g === 'string' && /^\d{1,18}$/.test(g) && Number(g) >= 1) {
+              groups.push(Number(g));
+            } else {
+              this.fail('invalid_params', 'allowed_groups 元素必须是正整数群号');
+            }
+          }
+          next.allowed_groups = groups;
+        }
+        if (p.friend_request_policy !== undefined) {
+          if (p.friend_request_policy !== 'card' && p.friend_request_policy !== 'deny') {
+            this.fail('invalid_params', 'friend_request_policy 必须是 card 或 deny');
+          }
+          next.friend_request_policy = p.friend_request_policy;
+        }
+        this.data.qqConfig = next;
+        return clone(next);
+      }
+      case 'qq.channel.generate_token': {
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_params', 'qq.channel.generate_token takes no arguments');
+        this.data.qqConfig.token_configured = true;
+        const n = this.nextDecision++;
+        const oneTimeToken = `mockqqtok${String(n).padStart(8, '0')}a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071`;
+        return {
+          ok: true,
+          token: oneTimeToken,
+          token_configured: true,
+          note: '此 Token 仅显示一次，请立即复制到协议端配置。',
+        };
+      }
+      case 'qq.channel.connect': {
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_params', 'qq.channel.connect takes no arguments');
+        if (o.permission.emergency_stopped) this.fail('emergency_stopped', '紧急停止中，无法连接 QQ 渠道');
+        this.data.qqStatus = {
+          ...this.data.qqStatus,
+          state: 'connected',
+          connected: true,
+          self_id_verified: true,
+          last_error: null,
+          offline_imported: 0,
+        };
+        return {
+          ...clone(this.data.qqStatus),
+          emergency_stopped: o.permission.emergency_stopped,
+        };
+      }
+      case 'qq.channel.disconnect': {
+        this.guardReady();
+        if (Object.keys(p).length > 0) this.fail('invalid_params', 'qq.channel.disconnect takes no arguments');
+        this.data.qqStatus = {
+          ...this.data.qqStatus,
+          state: 'disconnected',
+          connected: false,
+        };
+        return {
+          ...clone(this.data.qqStatus),
+          emergency_stopped: o.permission.emergency_stopped,
+        };
+      }
+      case 'qq.channel.reset_circuit': {
+        this.guardReady();
+        for (const k of Object.keys(p)) {
+          if (k !== 'action_id') this.fail('invalid_params', `不允许的多余字段: ${k}`);
+        }
+        if (p.action_id !== undefined && (typeof p.action_id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(p.action_id))) {
+          this.fail('invalid_params', 'action_id 格式无效');
+        }
+        this.data.qqStatus = {
+          ...this.data.qqStatus,
+          circuit_open: false,
+          circuit_reason: null,
+          last_error: null,
+        };
+        this.emit('overview.changed', this.overview());
+        return {
+          ...clone(this.data.qqStatus),
+          emergency_stopped: o.permission.emergency_stopped,
+        };
+      }
+      case 'qq.channel.friend_request_decide': {
+        this.guardReady();
+        for (const k of Object.keys(p)) {
+          if (k !== 'request_id' && k !== 'approve') this.fail('invalid_params', `不允许的多余字段: ${k}`);
+        }
+        if (typeof p.request_id !== 'string' || !p.request_id.trim() || p.request_id.length > 128) {
+          this.fail('invalid_params', 'request_id 必须是 1–128 字的非空字符串');
+        }
+        if (typeof p.approve !== 'boolean') {
+          this.fail('invalid_params', 'approve 必须是布尔值');
+        }
+        const reqIdx = this.data.qqStatus.pending_friend_requests.findIndex((r) => r.request_id === p.request_id);
+        if (reqIdx < 0) this.fail('friend_request_not_found', '好友申请不存在或已处理');
+        const rec = this.data.qqStatus.pending_friend_requests[reqIdx]!;
+        this.data.qqStatus.pending_friend_requests.splice(reqIdx, 1);
+        const nowIso = this.now().toISOString();
+        const newState = p.approve ? 'approved' : 'rejected';
+        const card = rec.card_id ? this.data.cards.find((c) => c.card_id === rec.card_id) : undefined;
+        if (card) {
+          card.state = p.approve ? 'Executed' : 'Rejected';
+          card.note = newState;
+          this.data.decisions.unshift({
+            id: this.nextDecision++,
+            card_id: card.card_id,
+            decision: p.approve ? 'Confirm' : 'Reject',
+            actor: 'shell',
+            at: nowIso,
+            details: { method: 'qq.channel.friend_request_decide', request_id: rec.request_id, approve: p.approve },
+          });
+          this.syncPending();
+        }
+        this.emit('cards.changed', { reason: 'updated', card_ids: card ? [card.card_id] : [], batch_id: null });
+        this.emit('overview.changed', this.overview());
+        return {
+          ok: true,
+          request_id: rec.request_id,
+          user_id: rec.user_id,
+          approve: p.approve,
+          state: newState,
         };
       }
       case 'memory.staged.list': {

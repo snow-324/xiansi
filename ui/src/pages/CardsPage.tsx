@@ -15,7 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { BatchItemResult, Card, Decision } from '../bridge/contract';
 import { describeError } from '../bridge/client';
 import { useBridge, useBridgeEvent } from '../bridge/react';
-import { CardView, isBiliVideoPublishCard, type CardHandlers } from '../components/CardViews';
+import { CardView, isBiliVideoPublishCard, isQqFriendRequestCard, type CardHandlers } from '../components/CardViews';
 import { Section } from '../components/Section';
 import { cardStateLabel, formatTime } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
@@ -80,6 +80,33 @@ export function CardsPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [batchNote, setBatchNote] = useState<Record<string, string>>({});
+  const qqReqIdByCard = useRef<Record<string, string>>({});
+
+  const resolveQqRequestId = useCallback(
+    async (c: Card): Promise<string> => {
+      const direct = c.action?.request_id?.trim();
+      if (direct) return direct;
+      const cached = qqReqIdByCard.current[c.card_id];
+      if (cached) return cached;
+      const status = await bridge.call('qq.channel.status', {});
+      for (const req of status.pending_friend_requests ?? []) {
+        if (req.card_id) {
+          qqReqIdByCard.current[req.card_id] = req.request_id;
+        }
+      }
+      const byCard = qqReqIdByCard.current[c.card_id];
+      if (byCard) return byCard;
+      const byUser = (status.pending_friend_requests ?? []).find(
+        (r) => c.action?.user_id !== undefined && c.action?.user_id !== null && String(r.user_id) === String(c.action.user_id),
+      );
+      if (byUser) {
+        qqReqIdByCard.current[c.card_id] = byUser.request_id;
+        return byUser.request_id;
+      }
+      throw new Error('找不到对应的 QQ 好友申请记录，可能已被处理或已过期');
+    },
+    [bridge],
+  );
 
   const load = useCallback(async () => {
     try {
@@ -131,25 +158,39 @@ export function CardsPage() {
 
   const handlers: CardHandlers = {
     confirm: (c) =>
-      void act(c, () =>
-        isBiliVideoPublishCard(c)
-          ? bridge.call('bili.video.publish', {
-              card_id: c.card_id,
-              ...(c.action?.draft_id ? { draft_id: c.action.draft_id } : {}),
-              action: 'approve',
-            })
-          : bridge.call('cards.confirm', { card_id: c.card_id }),
-      ),
+      void act(c, async () => {
+        if (isQqFriendRequestCard(c)) {
+          const requestId = await resolveQqRequestId(c);
+          await bridge.call('qq.channel.friend_request_decide', { request_id: requestId, approve: true });
+          return;
+        }
+        if (isBiliVideoPublishCard(c)) {
+          await bridge.call('bili.video.publish', {
+            card_id: c.card_id,
+            ...(c.action?.draft_id ? { draft_id: c.action.draft_id } : {}),
+            action: 'approve',
+          });
+          return;
+        }
+        await bridge.call('cards.confirm', { card_id: c.card_id });
+      }),
     reject: (c) =>
-      void act(c, () =>
-        isBiliVideoPublishCard(c)
-          ? bridge.call('bili.video.publish', {
-              card_id: c.card_id,
-              ...(c.action?.draft_id ? { draft_id: c.action.draft_id } : {}),
-              action: 'reject',
-            })
-          : bridge.call('cards.reject', { card_id: c.card_id }),
-      ),
+      void act(c, async () => {
+        if (isQqFriendRequestCard(c)) {
+          const requestId = await resolveQqRequestId(c);
+          await bridge.call('qq.channel.friend_request_decide', { request_id: requestId, approve: false });
+          return;
+        }
+        if (isBiliVideoPublishCard(c)) {
+          await bridge.call('bili.video.publish', {
+            card_id: c.card_id,
+            ...(c.action?.draft_id ? { draft_id: c.action.draft_id } : {}),
+            action: 'reject',
+          });
+          return;
+        }
+        await bridge.call('cards.reject', { card_id: c.card_id });
+      }),
     restore: (c) => void act(c, () => bridge.call('cards.restore', { card_id: c.card_id })),
     requestPermanent: (c) =>
       void act(c, async () => {
