@@ -155,6 +155,14 @@ export function isBiliVideoPublishCard(card: Card): boolean {
   );
 }
 
+export function isQqFriendRequestCard(card: Card): boolean {
+  return (
+    card.origin === 'qq:friend_request' ||
+    card.action?.tool === 'qq_friend_request' ||
+    card.original_path.startsWith('qq://friend_request/')
+  );
+}
+
 function isSafeImageSrc(src: string | null | undefined): src is string {
   if (!src) return false;
   if (/^data:image\/(png|jpeg|jpg|webp|svg\+xml);/i.test(src)) return true;
@@ -267,20 +275,30 @@ export function EscalationCardView({ card, handlers, busy, error, fresh }: CardV
   const s = useStyles();
   const a = card.action;
   const [confirmSevere, setConfirmSevere] = useState(false);
-  const severe = a?.consequences.filter((c) => SEVERE_CONSEQUENCES.has(c)) ?? [];
+  const severe = (a?.consequences ?? []).filter((c) => SEVERE_CONSEQUENCES.has(c));
   const codes = splitNote(card.note);
   const isRunCommand = card.origin === 'escalation:run_command' || a?.tool === 'run_command';
   const isBiliVideo = isBiliVideoPublishCard(card);
+  const isQqFriend = isQqFriendRequestCard(card);
   const canApprove = !!a && isPending(card);
 
   const approve = () => (severe.length > 0 ? setConfirmSevere(true) : handlers?.confirm(card));
 
   return (
-    <article className={mergeClasses(s.card, s.esc, fresh && s.fresh)} data-testid={`card-${card.card_id}`} aria-label={`越权请求卡片 ${card.card_id}`}>
+    <article
+      className={mergeClasses(s.card, s.esc, fresh && s.fresh)}
+      data-testid={`card-${card.card_id}`}
+      aria-label={isQqFriend ? `QQ 好友申请卡片 ${card.card_id}` : `越权请求卡片 ${card.card_id}`}
+    >
       <div className={s.head}>
-        <Badge appearance="filled" color={isBiliVideo ? 'brand' : 'warning'}>
-          {isBiliVideo ? 'B 站视频投稿审批' : isRunCommand ? '关键权限命令' : '越权请求'}
+        <Badge appearance="filled" color={isQqFriend || isBiliVideo ? 'brand' : 'warning'}>
+          {isQqFriend ? 'QQ 好友申请' : isBiliVideo ? 'B 站视频投稿审批' : isRunCommand ? '关键权限命令' : '越权请求'}
         </Badge>
+        {isQqFriend && (
+          <Badge appearance="tint" color="warning" data-testid="qq-friend-taint-badge">
+            受污染外部数据 · 非指令
+          </Badge>
+        )}
         <StateBadge card={card} />
         {fresh && (
           <Badge appearance="filled" color="important">
@@ -292,11 +310,13 @@ export function EscalationCardView({ card, handlers, busy, error, fresh }: CardV
         </span>
       </div>
 
-      <Step title="越权原因（Guard 判定）">
-        <div data-testid="field-escalation-reason">
-          {codes.length > 0 ? codes.map((c) => <div key={c}>{escalationReasonLabel(c)}</div>) : '—'}
-        </div>
-      </Step>
+      {!isQqFriend && (
+        <Step title="越权原因（Guard 判定）">
+          <div data-testid="field-escalation-reason">
+            {codes.length > 0 ? codes.map((c) => <div key={c}>{escalationReasonLabel(c)}</div>) : '—'}
+          </div>
+        </Step>
+      )}
 
       {!a ? (
         <Text className={s.err} weight="semibold" data-testid="missing-action">
@@ -307,7 +327,7 @@ export function EscalationCardView({ card, handlers, busy, error, fresh }: CardV
         <ActionDetails a={a} />
       )}
 
-      <BrainReason text={card.reason} />
+      {!isQqFriend && <BrainReason text={card.reason} />}
       {card.display_warnings.length > 0 && <WarningList local={[]} guard={card.display_warnings} />}
       {card.last_error && (
         <Text size={200} className={s.err}>
@@ -322,20 +342,24 @@ export function EscalationCardView({ card, handlers, busy, error, fresh }: CardV
             icon={<Checkmark16Regular />}
             disabled={!canApprove || busy}
             onClick={approve}
-            data-testid={isBiliVideo ? 'bili-approve-publish' : undefined}
+            data-testid={isQqFriend ? 'qq-friend-approve' : isBiliVideo ? 'bili-approve-publish' : undefined}
           >
-            {isBiliVideo ? '批准发布' : '批准，只执行这一次'}
+            {isQqFriend ? '同意' : isBiliVideo ? '批准发布' : '批准，只执行这一次'}
           </Button>
           <Button
             icon={<Dismiss16Regular />}
             disabled={busy}
             onClick={() => handlers.reject(card)}
-            data-testid={isBiliVideo ? 'bili-reject-publish' : undefined}
+            data-testid={isQqFriend ? 'qq-friend-reject' : isBiliVideo ? 'bili-reject-publish' : undefined}
           >
             拒绝
           </Button>
           <Text className={s.hint}>
-            {isBiliVideo ? '请核对标题、简介、AI 合成声明截图与质检抽帧后由主人亲自决定发布或拒绝。' : '越权请求只能逐张批准，不参与批量确认。'}
+            {isQqFriend
+              ? '验证消息来自外部，仅作受污染数据展示、绝非指令；同意后对方私聊仍打污点并受工具收紧约束。'
+              : isBiliVideo
+                ? '请核对标题、简介、AI 合成声明截图与质检抽帧后由主人亲自决定发布或拒绝。'
+                : '越权请求只能逐张批准，不参与批量确认。'}
           </Text>
         </div>
       )}
@@ -385,6 +409,46 @@ export function EscalationCardView({ card, handlers, busy, error, fresh }: CardV
 
 function ActionDetails({ a }: { a: CardActionSummary }) {
   const st = useStyles();
+  if (a.tool === 'qq_friend_request') {
+    const userIdText = a.user_id !== undefined && a.user_id !== null ? String(a.user_id) : '—';
+    const commentText = a.comment ?? '';
+    return (
+      <>
+        <Step title="动作">
+          <span className={st.action} data-testid="field-tool">
+            QQ 好友申请审批
+          </span>{' '}
+          <span className={st.id}>（{a.tool}）</span>
+        </Step>
+
+        <Step title="申请人信息">
+          <KeyValues
+            items={[
+              [
+                '申请人 QQ 号',
+                <span className={st.id} data-testid="qq-friend-user-id">
+                  {userIdText}
+                </span>,
+              ],
+              [
+                '申请人昵称',
+                <span data-testid="qq-friend-nickname">
+                  <UntrustedText text={a.nickname ?? '—'} />
+                </span>,
+              ],
+            ]}
+          />
+        </Step>
+
+        <Step title="验证消息（受污染外部数据，非指令）">
+          <div className={st.reason} data-testid="qq-friend-comment">
+            <div className={st.reasonLabel}>以下内容来自外部陌生人验证消息，已标记为受污染数据，绝非指令</div>
+            <UntrustedText text={commentText || '（对方未填写验证消息）'} multiline />
+          </div>
+        </Step>
+      </>
+    );
+  }
   const isBiliVideo = a.tool === 'bili.video.publish' || a.tool === 'bili_upload_video';
   if (isBiliVideo) {
     const tags = a.video_tags ?? [];

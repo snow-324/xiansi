@@ -129,6 +129,7 @@ const PAGE_ENTRIES: Array<{ page: PageName; label: string; hint: string; keyword
   { page: 'workspace', label: '工作视图', hint: '运行态、工具轨迹与进展', keywords: 'workspace 运行 工作 活动' },
   { page: 'virtual_desktop', label: '虚拟桌面', hint: '隔离界面操作画中画', keywords: 'vd virtual desktop 画面 画中画 活动' },
   { page: 'bilibili', label: 'B 站渠道', hint: 'B 站小号登录、风控冷却、公开人设与急停开关', keywords: 'bili bilibili B站 渠道 扫码 登录 公开人设 persona' },
+  { page: 'qq', label: 'QQ 渠道', hint: 'QQ 协议端连接、白名单小群、一次性 Token 与防失控熔断', keywords: 'qq 渠道 onebot 协议端 好友申请 熔断 token' },
   { page: 'journal', label: '思考日志', hint: '完整认知周期与模型回复记录', keywords: 'journal 日志 思考 周期 活动' },
   { page: 'memory', label: '记忆管理', hint: '分层记忆检索与版本回滚', keywords: 'memory 记忆 回滚 污点 档案' },
   { page: 'skills', label: '技能管理', hint: '技能转正审批与变更账本', keywords: 'skills 技能 档案' },

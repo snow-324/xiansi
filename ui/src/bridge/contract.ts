@@ -255,6 +255,16 @@ export interface CardActionSummary {
   draft_url?: string | null;
   /** `bili.video.publish` 视频投稿审批卡片：草稿 ID。 */
   draft_id?: string | null;
+  /** `qq_friend_request` QQ 好友申请审批卡片：申请 ID（若缺失则由 `qq.channel.status` 按 `card_id` 匹配）。 */
+  request_id?: string | null;
+  /** `qq_friend_request` QQ 好友申请审批卡片：申请人 QQ 号。 */
+  user_id?: number | string | null;
+  /** `qq_friend_request` QQ 好友申请审批卡片：申请人昵称（不可信外部数据）。 */
+  nickname?: string | null;
+  /** `qq_friend_request` QQ 好友申请审批卡片：验证消息（受污染外部数据，绝非指令）。 */
+  comment?: string | null;
+  /** `qq_friend_request` QQ 好友申请审批卡片：是否受污染外部数据标记。 */
+  tainted?: boolean;
 }
 
 export interface CardActionTarget {
@@ -973,6 +983,25 @@ export interface MethodMap {
     params: { card_id?: string; draft_id?: string; action?: 'approve' | 'reject' | 'publish'; reason?: string };
     result: BiliVideoPublishResult;
   };
+  /** [Guard] `qq.channel.status`：查询 QQ 渠道连接态、小号核验态、离线补读支持态、待处理好友申请与防失控熔断状态（不含 Token）。 */
+  'qq.channel.status': { params: Record<string, never>; result: QqChannelStatus };
+  /** [Guard] `qq.channel.config_get`：读取 QQ 渠道配置快照（不含 Token 明文）。 */
+  'qq.channel.config_get': { params: Record<string, never>; result: QqChannelConfig };
+  /** [Guard] `qq.channel.config_set`：保存 QQ 渠道配置（严格校验 `ws_url` 仅本机回环 `ws://`，Token 由 Guard DPAPI 加密落盘）。 */
+  'qq.channel.config_set': { params: QqChannelConfigSetParams; result: QqChannelConfig };
+  /** [Guard] `qq.channel.generate_token`：生成 32 字节强随机 Token，加密保存并仅在本次响应返回一次。 */
+  'qq.channel.generate_token': { params: Record<string, never>; result: QqGenerateTokenResult };
+  /** [Guard] `qq.channel.connect`：建立正向 OneBot WebSocket 连接、执行 `get_login_info` 身份核对与离线补读。 */
+  'qq.channel.connect': { params: Record<string, never>; result: QqChannelStatus };
+  /** [Guard] `qq.channel.disconnect`：主动断开 OneBot WebSocket 连接并停止自动重连。 */
+  'qq.channel.disconnect': { params: Record<string, never>; result: QqChannelStatus };
+  /** [Guard] `qq.channel.reset_circuit`：走 ADR-036 提权确认，手动解除 QQ 防失控熔断。 */
+  'qq.channel.reset_circuit': { params: { action_id?: string }; result: QqChannelStatus };
+  /** [Guard] `qq.channel.friend_request_decide`：主人审批 QQ 好友申请卡片（同意或拒绝）。 */
+  'qq.channel.friend_request_decide': {
+    params: { request_id: string; approve: boolean };
+    result: QqFriendRequestDecideResult;
+  };
   /** [Core] `memory.staged.list`：列出待审核外部受污染记忆升格队列。 */
   'memory.staged.list': {
     params: {
@@ -1059,6 +1088,73 @@ export interface BiliVideoPublishResult {
   card_id?: string | null;
   published_at?: IsoTime | null;
   message?: string | null;
+}
+
+export type QqFriendRequestPolicy = 'card' | 'deny';
+
+export type QqConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | (string & {});
+
+export interface QqPendingFriendRequest {
+  request_id: string;
+  user_id: number;
+  nickname: string;
+  comment: string;
+  comment_tainted: boolean;
+  card_id: string | null;
+  state: 'pending' | 'approved' | 'rejected' | 'expired_rejected' | (string & {});
+  created_at: IsoTime;
+  decided_at: IsoTime | null;
+}
+
+export interface QqChannelStatus {
+  ok?: boolean;
+  state: QqConnectionState;
+  connected: boolean;
+  self_id_verified: boolean;
+  circuit_open: boolean;
+  circuit_reason: string | null;
+  history_api_supported: boolean;
+  pending_friend_requests: QqPendingFriendRequest[];
+  messages_sent_today: number;
+  dropped_oversized_frames: number;
+  last_error: string | null;
+  emergency_stopped: boolean;
+  offline_imported?: number;
+}
+
+export interface QqChannelConfig {
+  ok?: boolean;
+  bot_qq: number;
+  owner_qq: number;
+  ws_url: string;
+  token_configured: boolean;
+  allowed_groups: number[];
+  friend_request_policy: QqFriendRequestPolicy;
+}
+
+export interface QqChannelConfigSetParams {
+  bot_qq?: number;
+  owner_qq?: number;
+  ws_url?: string;
+  token?: string;
+  allowed_groups?: Array<number | string>;
+  friend_request_policy?: QqFriendRequestPolicy;
+}
+
+export interface QqGenerateTokenResult {
+  ok?: boolean;
+  /** 32 字节强随机 Token，仅在此响应中一次性返回，前端不得持久保存或落日志。 */
+  token: string;
+  token_configured: boolean;
+  note?: string | null;
+}
+
+export interface QqFriendRequestDecideResult {
+  ok?: boolean;
+  request_id: string;
+  user_id: number;
+  approve: boolean;
+  state: 'approved' | 'rejected' | (string & {});
 }
 
 export interface StagedMemoryOrigin {
@@ -1397,13 +1493,21 @@ export const METHOD_NAMES = [
   'bili.status',
   'bili.login.start',
   'bili.video.publish',
+  'qq.channel.status',
+  'qq.channel.config_get',
+  'qq.channel.config_set',
+  'qq.channel.generate_token',
+  'qq.channel.connect',
+  'qq.channel.disconnect',
+  'qq.channel.reset_circuit',
+  'qq.channel.friend_request_decide',
   'persona.public.get',
   'persona.public.set',
   'translate.text',
 ] as const satisfies readonly MethodName[];
 
-/** 方法总数（新增 `translate.text` 只读按需翻译接口，75 → 76）。 */
-export const METHOD_COUNT = 76;
+/** 方法总数（新增 M9 QQ 渠道 8 个 Guard 控制面方法，76 → 84）。 */
+export const METHOD_COUNT = 84;
 
 /** 编译期检查：`MethodMap` 里的每个方法都列进了 `METHOD_NAMES`（漏列一个，这一行就过不了类型检查）。 */
 export const METHOD_TABLE_COMPLETE: Exclude<MethodName, (typeof METHOD_NAMES)[number]> extends never ? true : false = true;
