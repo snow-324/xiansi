@@ -79,7 +79,9 @@ internal static class Program
             Fs = fs,
             RecycleBin = new ShellRecycleBin(),
             Reviewer = LlmSemanticReviewer.FromConfigDir(Path.GetDirectoryName(Path.GetFullPath(settings.ConfigPath))!),
-            Game = o.GetValueOrDefault("game-probe", "on") == "off" ? new NoGameProbe() : new RealGameProbe(),
+            Game = string.Equals(o.GetValueOrDefault("game-probe", "off"), "on", StringComparison.OrdinalIgnoreCase)
+                ? new RealGameProbe()
+                : new NoGameProbe(),
             EventLogWitness = o.GetValueOrDefault("event-log", "on") == "off"
                 ? new NoOpEventLogWitness()
                 : new WindowsEventLogWitness(o.GetValueOrDefault("event-log-source", WindowsEventLogWitness.ProductionSourceName)),
@@ -147,7 +149,9 @@ internal static class Program
             Fs = fs,
             RecycleBin = new ShellRecycleBin(),
             Reviewer = LlmSemanticReviewer.FromConfigDir(Path.GetDirectoryName(Path.GetFullPath(settings.ConfigPath))!),
-            Game = o.GetValueOrDefault("game-probe", "on") == "off" ? new NoGameProbe() : new RealGameProbe(),
+            Game = string.Equals(o.GetValueOrDefault("game-probe", "off"), "on", StringComparison.OrdinalIgnoreCase)
+                ? new RealGameProbe()
+                : new NoGameProbe(),
             EventLogWitness = o.GetValueOrDefault("event-log", "on") == "off"
                 ? new NoOpEventLogWitness()
                 : new WindowsEventLogWitness(o.GetValueOrDefault("event-log-source", WindowsEventLogWitness.ProductionSourceName)),

@@ -27,8 +27,8 @@ public sealed record CoreOptions
     public int StubTools { get; init; } = 1;
     public double StubAlarmMinutes { get; init; } = 60;
     public double GameRecheckMinutes { get; init; } = 15;
-    /// <summary>on：真实判定；off：永不判定为游戏（测试）。</summary>
-    public string GameProbe { get; init; } = "on";
+    /// <summary>on：真实判定；off：关闭游戏让路（2026-12-06 用户决策默认关闭，可用 --game-probe on 重新开启）。</summary>
+    public string GameProbe { get; init; } = "off";
     public string? GameFlagFile { get; init; }
     /// <summary>自由区根目录（成果交付源文件校验边界）。</summary>
     public string PlaygroundDir { get; init; } = @"D:\Xiansi\playground";
@@ -52,7 +52,7 @@ public sealed record CoreOptions
             StubTools = (int)(D("stub-tools") ?? 1),
             StubAlarmMinutes = D("stub-alarm-minutes") ?? 60,
             GameRecheckMinutes = D("game-recheck-minutes") ?? 15,
-            GameProbe = d.GetValueOrDefault("game-probe", "on"),
+            GameProbe = d.GetValueOrDefault("game-probe", "off"),
             GameFlagFile = d.GetValueOrDefault("game-flag-file"),
             PlaygroundDir = d.GetValueOrDefault("playground", @"D:\Xiansi\playground"),
             DeliverablesRootDir = d.GetValueOrDefault("deliverables-root"),

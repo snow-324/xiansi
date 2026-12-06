@@ -318,7 +318,13 @@ public sealed class AuditLog
             }
 
             var tmp = _anchorPath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(new { seq = a.Seq, hash = a.Hash }));
+            var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { seq = a.Seq, hash = a.Hash }));
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
             File.Move(tmp, _anchorPath, overwrite: true);
             _pendingAnchor = null;
         }
