@@ -43,6 +43,7 @@ public static class BrainToolCatalog
         "qq_recent_messages",
         "qq_send_private",
         "qq_send_group",
+        "qq_toggle",
     };
 
     public static readonly HashSet<string> GuardToolNames = new(StringComparer.Ordinal)
@@ -80,6 +81,7 @@ public static class BrainToolCatalog
         "qq_recent_messages",
         "qq_send_private",
         "qq_send_group",
+        "qq_toggle",
     };
 
     public static IReadOnlyList<AITool> BuildTools(IEnumerable<AITool>? extraTools = null)
@@ -218,6 +220,10 @@ public static class BrainToolCatalog
                 ([Description("白名单 QQ 群号")] long group_id, [Description("发送文本正文")] string text, [Description("可选 @ 群内出现过的成员 QQ 号列表")] string[]? at_user_ids = null, [Description("可选引用回复的 message_id")] string? reply_to = null, [Description("发送模式：single 或 split（最多 3 段，每段不超过 500 字）")] string? segments_mode = null, [Description("当前周期的唤醒批次标识")] string? wake_batch_id = null) => string.Empty,
                 "qq_send_group",
                 "向白名单 QQ 群发送消息（经 Guard 群白名单、@ 成员核对、内部标签清洗、隐私防火墙与防失控熔断护栏执行）。"),
+            AIFunctionFactory.Create(
+                ([Description("是否开启 QQ 消息收发（true 开启 / false 暂停）")] bool enabled, [Description("切换原因（必填，写入审计）")] string reason) => string.Empty,
+                "qq_toggle",
+                "模型自主开启或暂停 QQ 消息收发（不改动安全配置或群白名单；急停期间禁止开启，写入审计）。"),
             AIFunctionFactory.Create(
                 ([Description("从当前本机时间算起的延迟分钟数，10 到 1440（10 分钟到 24 小时）")] double delay_minutes, [Description("定闹钟的理由（必填，不超过 500 字）")] string reason) => string.Empty,
                 SetAlarmToolName,

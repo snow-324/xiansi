@@ -173,9 +173,9 @@ public sealed partial class GuardEngine
     /// <summary>带调用来源通道标识的审批入口（用于校验 QQ 来源禁提权、非控制台对端禁审批好友申请、非 Core 对端禁调 inbox_wait）。</summary>
     public ToolOutcome Approve(string method, IReadOnlyDictionary<string, JsonElement>? args, string callerChannel)
     {
-        if (method == "qq.channel.inbox_wait")
+        if (method is "qq.channel.inbox_wait" or "qq.channel.cycle_begin" or "qq.channel.cycle_end")
         {
-            return FinalizeApprovalAudit(method, args, ToolOutcome.Denied("peer_not_allowed", "qq.channel.inbox_wait is only callable by Core peer"));
+            return FinalizeApprovalAudit(method, args, ToolOutcome.Denied("peer_not_allowed", $"{method} is only callable by Core peer"));
         }
 
         if (string.Equals(callerChannel, "qq", StringComparison.OrdinalIgnoreCase)

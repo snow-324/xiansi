@@ -217,10 +217,22 @@ public static class GuardTools
                 new ArgSpec("segments_mode", ArgType.String, false) { Enum = ["single", "split"] },
                 new ArgSpec("wake_batch_id", ArgType.String, false) { MinLength = 1, MaxLength = 64 }), true,
             (e, a, c) => e.ToolQqStub()),
+        new("qq_toggle", "模型自主开启或暂停 QQ 消息收发（不改动安全配置或白名单，急停期间禁止开启，写入审计）。",
+            new ArgSchema(
+                new ArgSpec("enabled", ArgType.Boolean),
+                new ArgSpec("reason", ArgType.String) { MinLength = 1, MaxLength = 500 }), true,
+            (e, a, c) => e.ToolQqStub()),
         new("qq.channel.inbox_wait", "Core 专用：长轮询拉取 Guard QQ 收件箱新增消息（非 Core 对端一律拒绝）。",
             new ArgSchema(
                 new ArgSpec("after_seq", ArgType.Integer) { Min = 0, Max = long.MaxValue },
                 new ArgSpec("timeout_ms", ArgType.Integer, false) { Min = 0, Max = 30_000 }), false,
+            (e, a, c) => e.ToolQqStub()),
+        new("qq.channel.cycle_begin", "Core 专用：声明当前会话由指定 QQ 批次唤醒（Guard 核验收件箱以强制执行受污染周期工具收紧与单向隐私墙）。",
+            new ArgSchema(
+                new ArgSpec("wake_batch_id", ArgType.String) { MinLength = 1, MaxLength = 64 }), false,
+            (e, a, c) => e.ToolQqStub()),
+        new("qq.channel.cycle_end", "Core 专用：结束当前会话的 QQ 周期上下文。",
+            new ArgSchema(), false,
             (e, a, c) => e.ToolQqStub()),
     ];
 

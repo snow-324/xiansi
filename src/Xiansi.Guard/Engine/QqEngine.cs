@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Xiansi.Guard.Platform;
 using Xiansi.Guard.Policy;
 using Xiansi.Guard.Policy.Bilibili;
 using Xiansi.Guard.Policy.Qq;
@@ -13,12 +14,22 @@ public sealed partial class GuardEngine
 {
     public const string QqOriginFriendRequest = "qq:friend_request";
 
+    private sealed class QqSessionCycleState
+    {
+        public bool TaintedByNonOwnerQq { get; set; }
+        public bool ReadOwnerPrivate { get; set; }
+        public List<string> OwnerPrivateTexts { get; } = [];
+    }
+
     private QqConfigStore _qqConfig = null!;
     private QqInbox _qqInbox = null!;
     private QqConnection _qqConnection = null!;
     private QqHistoryCatchup _qqCatchup = null!;
     private QqFriendRequestStore _qqFriendRequests = null!;
     private QqSender _qqSender = null!;
+    private readonly object _qqSessionLock = new();
+    private readonly Dictionary<string, QqSessionCycleState> _qqSessions = new(StringComparer.Ordinal);
+    private volatile bool _qqEnabled = true;
 
     public QqConfigStore QqConfig => _qqConfig;
     public QqInbox QqInboxStore => _qqInbox;
@@ -26,6 +37,7 @@ public sealed partial class GuardEngine
     public QqHistoryCatchup QqCatchup => _qqCatchup;
     public QqFriendRequestStore QqFriendRequests => _qqFriendRequests;
     public QqSender QqOutboundSender => _qqSender;
+    public bool QqEnabled => _qqEnabled;
 
     private void InitQqComponents()
     {
@@ -77,7 +89,7 @@ public sealed partial class GuardEngine
 
     private void OnQqInboundFrame(byte[] frameBytes)
     {
-        if (IsEmergencyStoppedFast() || _disposed)
+        if (IsEmergencyStoppedFast() || _disposed || !_qqEnabled)
         {
             return;
         }
@@ -241,12 +253,12 @@ public sealed partial class GuardEngine
     {
         var a = new ToolArgs(rawArgs);
 
-        // 1. qq.channel.inbox_wait 仅允许 Core 对端（ADR-022 MCP 通道）调用，非 Core 对端一律拒绝
-        if (def.Name == "qq.channel.inbox_wait")
+        // 1. Core 专用方法（inbox_wait / cycle_begin / cycle_end）仅允许 Core 对端（ADR-022 MCP 通道）调用
+        if (def.Name is "qq.channel.inbox_wait" or "qq.channel.cycle_begin" or "qq.channel.cycle_end")
         {
             if (ctx.Channel is not ("mcp" or "core" or "test"))
             {
-                return FinalizeEarlyDenial(def.Name, rawArgs, ctx, ToolOutcome.Denied("peer_not_allowed", "qq.channel.inbox_wait is only callable by Core peer"));
+                return FinalizeEarlyDenial(def.Name, rawArgs, ctx, ToolOutcome.Denied("peer_not_allowed", $"{def.Name} is only callable by Core peer"));
             }
 
             CancellationToken stopToken;
@@ -260,6 +272,29 @@ public sealed partial class GuardEngine
                 }
 
                 stopToken = EmergencyStopToken;
+            }
+
+            if (def.Name == "qq.channel.cycle_begin")
+            {
+                var batchId = a.Str("wake_batch_id");
+                var (tainted, readOwnerPrivate) = BeginQqCycle(ctx.SessionId, batchId);
+                return FinalizeToolAuditOnly(def.Name, rawArgs, ctx, ToolOutcome.Ok(new JsonObject
+                {
+                    ["session_id"] = ctx.SessionId,
+                    ["wake_batch_id"] = batchId,
+                    ["tainted_qq_cycle"] = tainted,
+                    ["read_owner_private"] = readOwnerPrivate,
+                }));
+            }
+
+            if (def.Name == "qq.channel.cycle_end")
+            {
+                EndQqCycle(ctx.SessionId);
+                return FinalizeToolAuditOnly(def.Name, rawArgs, ctx, ToolOutcome.Ok(new JsonObject
+                {
+                    ["session_id"] = ctx.SessionId,
+                    ["ended"] = true,
+                }));
             }
 
             var afterSeq = a.OptInt("after_seq") ?? 0;
@@ -281,7 +316,7 @@ public sealed partial class GuardEngine
             }
         }
 
-        // 2. qq_recent_messages / qq_send_private / qq_send_group：持锁检查急停与完整性锁（不拦截打游戏）
+        // 2. qq_recent_messages / qq_send_private / qq_send_group / qq_toggle：持锁检查急停与完整性锁（不拦截打游戏）
         CancellationToken toolStopToken;
         lock (_gate)
         {
@@ -297,9 +332,10 @@ public sealed partial class GuardEngine
 
         ToolOutcome result = def.Name switch
         {
-            "qq_recent_messages" => ExecuteQqRecentMessages(a),
-            "qq_send_private" => ExecuteQqSend(isGroup: false, a, toolStopToken),
-            "qq_send_group" => ExecuteQqSend(isGroup: true, a, toolStopToken),
+            "qq_recent_messages" => ExecuteQqRecentMessages(a, ctx),
+            "qq_send_private" => ExecuteQqSend(isGroup: false, a, ctx, toolStopToken),
+            "qq_send_group" => ExecuteQqSend(isGroup: true, a, ctx, toolStopToken),
+            "qq_toggle" => ExecuteQqToggle(a, ctx),
             _ => ToolOutcome.Denied("unknown_tool"),
         };
 
@@ -309,11 +345,127 @@ public sealed partial class GuardEngine
         }
     }
 
-    private ToolOutcome ExecuteQqRecentMessages(ToolArgs a)
+    /// <summary>
+    /// 根据收件箱核验唤醒批次并登记当前会话的 QQ 周期上下文（Guard 不轻信 Core 声明）：
+    /// - 批次无效或包含任一非主人消息 -> 标记受污染 QQ 周期（工具管线层硬收紧）；
+    /// - 批次包含主人私聊 -> 标记本周期读过主人私聊并缓存原文供单向隐私墙检查。
+    /// </summary>
+    public (bool TaintedByNonOwnerQq, bool ReadOwnerPrivate) BeginQqCycle(string sessionId, string wakeBatchId)
+    {
+        var entries = LoadWakeBatchEntries(wakeBatchId);
+        var hasOwnerPrivate = false;
+        var hasNonOwner = false;
+        var ownerTexts = new List<string>();
+
+        if (entries.Count == 0)
+        {
+            // 失败即关闭：找不到对应收件箱批次时按受污染处理
+            hasNonOwner = true;
+        }
+        else
+        {
+            foreach (var e in entries)
+            {
+                var isOwnerPriv = e.Trust == QqInboundPolicy.TrustOwner
+                    && e.SessionKey.StartsWith("private:", StringComparison.Ordinal);
+                if (isOwnerPriv)
+                {
+                    hasOwnerPrivate = true;
+                    if (!string.IsNullOrWhiteSpace(e.PlainText))
+                    {
+                        ownerTexts.Add(e.PlainText);
+                    }
+                }
+                else
+                {
+                    hasNonOwner = true;
+                }
+            }
+        }
+
+        lock (_qqSessionLock)
+        {
+            var state = new QqSessionCycleState
+            {
+                TaintedByNonOwnerQq = hasNonOwner,
+                ReadOwnerPrivate = hasOwnerPrivate,
+            };
+            state.OwnerPrivateTexts.AddRange(ownerTexts);
+            _qqSessions[sessionId] = state;
+        }
+
+        return (hasNonOwner, hasOwnerPrivate);
+    }
+
+    public void EndQqCycle(string sessionId)
+    {
+        lock (_qqSessionLock)
+        {
+            _qqSessions.Remove(sessionId);
+        }
+    }
+
+    private bool IsSessionTaintedQqCycle(string sessionId)
+    {
+        lock (_qqSessionLock)
+        {
+            return _qqSessions.TryGetValue(sessionId, out var s) && s.TaintedByNonOwnerQq;
+        }
+    }
+
+    private void RecordSessionOwnerPrivateRead(string sessionId, IEnumerable<string> plainTexts)
+    {
+        lock (_qqSessionLock)
+        {
+            if (!_qqSessions.TryGetValue(sessionId, out var s))
+            {
+                s = new QqSessionCycleState();
+                _qqSessions[sessionId] = s;
+            }
+
+            s.ReadOwnerPrivate = true;
+            foreach (var text in plainTexts)
+            {
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    s.OwnerPrivateTexts.Add(text);
+                }
+            }
+        }
+    }
+
+    private (bool ReadOwnerPrivate, List<string> Texts) GetSessionOwnerPrivateSnapshot(string sessionId)
+    {
+        lock (_qqSessionLock)
+        {
+            if (_qqSessions.TryGetValue(sessionId, out var s) && s.ReadOwnerPrivate)
+            {
+                return (true, [.. s.OwnerPrivateTexts]);
+            }
+
+            return (false, []);
+        }
+    }
+
+    private ToolOutcome ExecuteQqRecentMessages(ToolArgs a, CallerContext ctx)
     {
         var sessionKey = a.Str("session_key");
         var limit = (int)(a.OptInt("limit") ?? 30);
         var items = _qqInbox.GetRecentBySession(sessionKey, limit);
+        var cfg = _qqConfig.GetSnapshot();
+        var ownerPrivateKey = cfg.OwnerQq > 0
+            ? "private:" + cfg.OwnerQq.ToString(CultureInfo.InvariantCulture)
+            : string.Empty;
+
+        var ownerTexts = items
+            .Where(i => i.Trust == QqInboundPolicy.TrustOwner && i.SessionKey.StartsWith("private:", StringComparison.Ordinal))
+            .Select(i => i.PlainText)
+            .ToList();
+        if (ownerTexts.Count > 0 || (!string.IsNullOrEmpty(ownerPrivateKey) && string.Equals(sessionKey, ownerPrivateKey, StringComparison.Ordinal)))
+        {
+            RecordSessionOwnerPrivateRead(ctx.SessionId, ownerTexts);
+        }
+
         var arr = new JsonArray([.. items.Select(i => (JsonNode)i.ToJson())]);
         return ToolOutcome.Ok(new JsonObject
         {
@@ -323,11 +475,39 @@ public sealed partial class GuardEngine
         });
     }
 
-    private ToolOutcome ExecuteQqSend(bool isGroup, ToolArgs a, CancellationToken ct)
+    private ToolOutcome ExecuteQqToggle(ToolArgs a, CallerContext ctx)
+    {
+        var enabled = a.OptBool("enabled") == true;
+        var reason = a.Str("reason");
+        var decision = QqP2Policy.EvaluateToggle(enabled, IsEmergencyStoppedFast(), reason);
+        if (!decision.Allowed)
+        {
+            AuditNow("qq_toggle_denied", "brain:" + ctx.Pid, new { enabled, code = decision.Code });
+            return ToolOutcome.Denied(decision.Code);
+        }
+
+        // 只切换运行期开关，绝不修改 qq.json 安全配置或群白名单
+        _qqEnabled = enabled;
+        AuditNow("qq_toggled", "brain:" + ctx.Pid, new { enabled, reason });
+        return ToolOutcome.Ok(new JsonObject
+        {
+            ["enabled"] = enabled,
+            ["reason"] = reason,
+        });
+    }
+
+    private ToolOutcome ExecuteQqSend(bool isGroup, ToolArgs a, CallerContext ctx, CancellationToken ct)
     {
         var cfg = _qqConfig.GetSnapshot();
         var targetId = isGroup ? a.OptInt("group_id")!.Value : a.OptInt("user_id")!.Value;
         var targetLabel = (isGroup ? "group:" : "private:") + targetId.ToString(CultureInfo.InvariantCulture);
+
+        // 0. 模型自主暂停开关检查
+        if (!_qqEnabled)
+        {
+            AuditQqOutbound(targetLabel, 0, 0, "denied", "qq_paused_by_toggle");
+            return ToolOutcome.Denied("qq_paused_by_toggle", "QQ channel is paused by qq_toggle");
+        }
 
         // 1. 熔断快速检查
         if (_qqSender.CircuitOpen)
@@ -338,7 +518,7 @@ public sealed partial class GuardEngine
 
         // 2. 目标权限核对（用 Guard 收件箱核对唤醒批次，不轻信 Core 的声明）
         var wakeBatchId = a.OptStr("wake_batch_id");
-        var (hasTargetPrivate, hasOwnerPrivate) = VerifyWakeBatchFromInbox(wakeBatchId, targetId);
+        var (hasTargetPrivate, hasOwnerPrivate, batchOwnerTexts) = VerifyWakeBatchFromInbox(wakeBatchId, targetId);
         var perm = QqOutboundPolicy.EvaluateTargetPermission(
             isGroup ? "group" : "private",
             targetId,
@@ -368,6 +548,31 @@ public sealed partial class GuardEngine
             return ToolOutcome.Denied(plan.Code);
         }
 
+        // 3.5 主人私聊单向隐私墙（ADR-048 第 5.4 节）：
+        // 若本周期读过主人私聊内容且发往非主人目标，强制检查连续 ≥12 字归一化重合，并启用 L2 传话模式复核
+        var isNonOwnerTarget = isGroup || targetId != cfg.OwnerQq;
+        var (sessionReadOwner, sessionOwnerTexts) = GetSessionOwnerPrivateSnapshot(ctx.SessionId);
+        var isRelayFromOwnerPrivate = isNonOwnerTarget && (sessionReadOwner || hasOwnerPrivate);
+        if (isRelayFromOwnerPrivate)
+        {
+            var allOwnerTexts = new List<string>(sessionOwnerTexts.Count + batchOwnerTexts.Count);
+            allOwnerTexts.AddRange(sessionOwnerTexts);
+            allOwnerTexts.AddRange(batchOwnerTexts);
+
+            var overlap = QqP2Policy.CheckOwnerPrivateOverlap(plan.CombinedCleanedText, allOwnerTexts);
+            if (!overlap.Allowed)
+            {
+                AuditNow("qq_privacy_wall_blocked", "guard", new
+                {
+                    target = targetLabel,
+                    code = overlap.Code,
+                    chars = plan.CombinedCleanedText.Length,
+                });
+                AuditQqOutbound(targetLabel, plan.Chunks.Count, plan.CombinedCleanedText.Length, "denied", overlap.Code);
+                return ToolOutcome.Denied(overlap.Code, "outbound QQ text overlaps >=12 normalized chars with owner private chat");
+            }
+        }
+
         // 4. 隐私防火墙（复用 OutboundPrivacyPolicy / IOutboundPrivacyFirewall，主人 QQ 号必入 L1）
         if (cfg.OwnerQq > 0)
         {
@@ -383,7 +588,9 @@ public sealed partial class GuardEngine
             }
         }
 
-        var actionName = isGroup ? "qq.send.group" : "qq.send.private";
+        var actionName = isRelayFromOwnerPrivate
+            ? (isGroup ? "qq.relay.group" : "qq.relay.private")
+            : (isGroup ? "qq.send.group" : "qq.send.private");
         var privacy = _outboundPrivacy.CheckOutbound(actionName, targetLabel, plan.CombinedCleanedText, requireL2: _svc.Reviewer.IsConfigured);
         if (!privacy.Allowed)
         {
@@ -392,6 +599,16 @@ public sealed partial class GuardEngine
             denied.Body["privacy_layer"] = privacy.Layer;
             denied.Body["matched_rules"] = new JsonArray([.. privacy.MatchedRules.Select(r => (JsonNode)r)]);
             return denied;
+        }
+
+        // 传话场景：走 L2 语义复核“传话模式”（仅允许传达主人明确交代要转告的意思）
+        if (isRelayFromOwnerPrivate && _svc.Reviewer.IsConfigured)
+        {
+            var relayDeny = CheckQqRelayModeL2(targetLabel, plan.CombinedCleanedText, plan.Chunks.Count);
+            if (relayDeny != null)
+            {
+                return relayDeny;
+            }
         }
 
         // 5. 串行队列发送
@@ -411,11 +628,44 @@ public sealed partial class GuardEngine
         });
     }
 
-    private (bool HasTargetPrivate, bool HasOwnerPrivate) VerifyWakeBatchFromInbox(string? wakeBatchId, long targetUserId)
+    private ToolOutcome? CheckQqRelayModeL2(string targetLabel, string cleanedText, int chunkCount)
+    {
+        SemanticVerdict verdict;
+        try
+        {
+            var req = new SemanticReviewRequest(
+                Kind: "outbound_privacy:qq.relay",
+                Path: targetLabel,
+                Reason: cleanedText,
+                InstructionText: QqP2Policy.RelayL2InstructionPrompt);
+            verdict = _svc.Reviewer is IBudgetedSemanticReviewer budgeted
+                ? budgeted.ReviewWithBudget(req, TimeSpan.FromSeconds(8))
+                : _svc.Reviewer.Review(req);
+        }
+        catch (Exception ex)
+        {
+            AuditQqOutbound(targetLabel, chunkCount, cleanedText.Length, "denied", "privacy_l2_relay_error");
+            return ToolOutcome.Denied("privacy_l2_relay_error", $"L2 relay check failed (fail-closed): {ex.GetType().Name}");
+        }
+
+        var l2 = OutboundPrivacyPolicy.EvaluateL2Verdict(verdict);
+        if (!l2.Allowed)
+        {
+            AuditNow("qq_relay_l2_blocked", "guard", new { target = targetLabel, code = l2.Code, verdict = verdict.ToString() });
+            AuditQqOutbound(targetLabel, chunkCount, cleanedText.Length, "denied", l2.Code);
+            var denied = ToolOutcome.Denied(l2.Code, $"L2 relay mode rejected outbound QQ content: {verdict}");
+            denied.Body["privacy_layer"] = "L2_relay";
+            return denied;
+        }
+
+        return null;
+    }
+
+    private IReadOnlyList<QqInboxEntry> LoadWakeBatchEntries(string? wakeBatchId)
     {
         if (string.IsNullOrWhiteSpace(wakeBatchId) || !wakeBatchId.StartsWith("seq:", StringComparison.Ordinal))
         {
-            return (false, false);
+            return [];
         }
 
         var span = wakeBatchId.AsSpan("seq:".Length);
@@ -426,7 +676,7 @@ public sealed partial class GuardEngine
         {
             if (!long.TryParse(span, NumberStyles.Integer, CultureInfo.InvariantCulture, out fromSeq) || fromSeq <= 0)
             {
-                return (false, false);
+                return [];
             }
 
             toSeq = fromSeq;
@@ -438,20 +688,43 @@ public sealed partial class GuardEngine
                 || fromSeq <= 0
                 || toSeq < fromSeq)
             {
-                return (false, false);
+                return [];
             }
         }
 
-        var entries = _qqInbox.GetRange(fromSeq, toSeq);
+        return _qqInbox.GetRange(fromSeq, toSeq);
+    }
+
+    private (bool HasTargetPrivate, bool HasOwnerPrivate, List<string> OwnerPrivateTexts) VerifyWakeBatchFromInbox(string? wakeBatchId, long targetUserId)
+    {
+        var entries = LoadWakeBatchEntries(wakeBatchId);
         if (entries.Count == 0)
         {
-            return (false, false);
+            return (false, false, []);
         }
 
-        var hasOwnerPrivate = entries.Any(e => e.Trust == QqInboundPolicy.TrustOwner && e.SessionKey.StartsWith("private:", StringComparison.Ordinal));
+        var ownerTexts = new List<string>();
+        var hasOwnerPrivate = false;
         var targetKey = "private:" + targetUserId.ToString(CultureInfo.InvariantCulture);
-        var hasTargetPrivate = entries.Any(e => e.SessionKey == targetKey);
-        return (hasTargetPrivate, hasOwnerPrivate);
+        var hasTargetPrivate = false;
+        foreach (var e in entries)
+        {
+            if (e.Trust == QqInboundPolicy.TrustOwner && e.SessionKey.StartsWith("private:", StringComparison.Ordinal))
+            {
+                hasOwnerPrivate = true;
+                if (!string.IsNullOrWhiteSpace(e.PlainText))
+                {
+                    ownerTexts.Add(e.PlainText);
+                }
+            }
+
+            if (e.SessionKey == targetKey)
+            {
+                hasTargetPrivate = true;
+            }
+        }
+
+        return (hasTargetPrivate, hasOwnerPrivate, ownerTexts);
     }
 
     private static List<string>? ExtractStringOrIntList(ToolArgs a, string key)
@@ -522,6 +795,7 @@ public sealed partial class GuardEngine
         var pending = _qqFriendRequests.ListPending();
         return ToolOutcome.Ok(new JsonObject
         {
+            ["enabled"] = _qqEnabled,
             ["state"] = _qqConnection.State.ToString().ToLowerInvariant(),
             ["connected"] = _qqConnection.State == QqConnectionState.Connected,
             ["self_id_verified"] = _qqConnection.SelfIdVerified,

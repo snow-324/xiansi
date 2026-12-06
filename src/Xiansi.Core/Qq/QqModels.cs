@@ -13,11 +13,18 @@ public sealed record QqInboxItem(
     string PlainText,
     bool Offline,
     bool Wake,
-    string Ts)
+    string Ts,
+    IReadOnlyList<string>? AtTargetIds = null)
 {
     public bool IsOwnerPrivate =>
         string.Equals(Trust, "owner", StringComparison.Ordinal)
         && SessionKey.StartsWith("private:", StringComparison.Ordinal);
+
+    public bool IsGroup => SessionKey.StartsWith("group:", StringComparison.Ordinal);
+
+    public bool IsNonOwnerPrivate =>
+        SessionKey.StartsWith("private:", StringComparison.Ordinal)
+        && !IsOwnerPrivate;
 }
 
 public sealed record QqInboxWaitResponse(IReadOnlyList<QqInboxItem> Items, long NextSeq);
@@ -36,13 +43,16 @@ public sealed record QqPrivateBatch(
     public string BuildPromptText()
     {
         var sb = new StringBuilder();
+        var isOwner = Items.Any(i => i.IsOwnerPrivate);
         if (IsOfflineCatchup)
         {
-            sb.AppendLine("【QQ 睡醒补读】这些是你睡着时收到的主人私聊消息：");
+            sb.AppendLine(isOwner
+                ? "【QQ 睡醒补读】这些是你睡着时收到的主人私聊消息："
+                : $"【QQ 睡醒补读 {SessionKey}】这些是你睡着时收到的私聊消息：");
         }
         else
         {
-            sb.AppendLine("【QQ 主人私聊】");
+            sb.AppendLine(isOwner ? "【QQ 主人私聊】" : $"【QQ 好友私聊 {SessionKey}】");
         }
 
         foreach (var item in Items)

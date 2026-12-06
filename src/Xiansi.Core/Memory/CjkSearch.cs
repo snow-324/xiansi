@@ -232,6 +232,8 @@ public sealed record MemorySearchOptions
     public double RecencyHalfLifeHours { get; init; } = 168.0;
     /// <summary>打游戏时跳过向量嵌入，仅走字面检索（ADR-006 建议第 2 条）。</summary>
     public bool LexicalOnly { get; init; }
+    /// <summary>ADR-048 第 5.4 节单向隐私墙：为群聊或非主人私聊召回时硬排除一切来源为主人私聊（channel=qq 且 trust=owner）的记忆。</summary>
+    public bool ExcludeOwnerPrivateQq { get; init; }
 
     /// <summary>纯相关度模式（用于 ADR-006 Recall@5 回归基准）。</summary>
     public static MemorySearchOptions PureRelevance(int topK = 5) => new()
@@ -266,7 +268,67 @@ public sealed class MemorySearchEngine
         _embedder = embedder;
         _clock = clock ?? TimeProvider.System;
         _dims = embedder?.Dimensions ?? 1024;
+        EnsurePrivacyTagTable();
         TryInitVecTable();
+    }
+
+    private void EnsurePrivacyTagTable()
+    {
+        _db.Exec("""
+            CREATE TABLE IF NOT EXISTS memory_privacy_tags(
+                doc_id TEXT PRIMARY KEY,
+                channel TEXT NOT NULL,
+                trust TEXT NOT NULL,
+                session_key TEXT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_memory_privacy_channel_trust ON memory_privacy_tags(channel, trust);
+            """);
+    }
+
+    /// <summary>为检索文档打上渠道与信任来源标签（用于 ADR-048 第 5.4 节主人私聊单向隐私墙硬排除）。</summary>
+    public void TagPrivacyOrigin(string docId, string channel, string trust, string? sessionKey = null)
+    {
+        if (string.IsNullOrWhiteSpace(docId) || string.IsNullOrWhiteSpace(channel) || string.IsNullOrWhiteSpace(trust))
+        {
+            return;
+        }
+
+        _db.Exec("""
+            INSERT INTO memory_privacy_tags(doc_id, channel, trust, session_key)
+            VALUES($d, $c, $t, $sk)
+            ON CONFLICT(doc_id) DO UPDATE SET channel=excluded.channel, trust=excluded.trust, session_key=excluded.session_key
+            """,
+            ("$d", docId),
+            ("$c", channel.Trim().ToLowerInvariant()),
+            ("$t", trust.Trim().ToLowerInvariant()),
+            ("$sk", sessionKey));
+    }
+
+    private bool IsOwnerPrivateQqDoc(string docId, string layer, string refId, string text)
+    {
+        var tagged = _db.Scalar(
+            "SELECT 1 FROM memory_privacy_tags WHERE doc_id=$d AND channel='qq' AND trust='owner'",
+            ("$d", docId));
+        if (tagged != null)
+        {
+            return true;
+        }
+
+        if (string.Equals(layer, "episode", StringComparison.Ordinal))
+        {
+            var epScope = _db.Scalar(
+                "SELECT scope FROM memory_episodes WHERE cycle_id=$c",
+                ("$c", refId)) as string;
+            if (!string.IsNullOrEmpty(epScope)
+                && (epScope.Contains("owner_private", StringComparison.OrdinalIgnoreCase)
+                    || epScope.Equals("qq:owner", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return text.Contains("【QQ 主人私聊】", StringComparison.Ordinal)
+            || text.Contains("【QQ 睡醒补读】这些是你睡着时收到的主人私聊", StringComparison.Ordinal);
     }
 
     public bool IsSqliteVecActive => _vecTableReady;
@@ -454,6 +516,11 @@ public sealed class MemorySearchEngine
                     CreatedAt: CoreDb.ParseTs(r.GetString(6))),
                 ("$d", docId)).FirstOrDefault();
             if (meta.Text == null)
+            {
+                continue;
+            }
+
+            if (opts.ExcludeOwnerPrivateQq && IsOwnerPrivateQqDoc(docId, meta.Layer, meta.RefId, meta.Text))
             {
                 continue;
             }
