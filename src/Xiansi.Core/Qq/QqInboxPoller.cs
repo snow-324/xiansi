@@ -66,8 +66,25 @@ public sealed class McpQqInboxClient : IQqInboxClient
                     var offline = el.TryGetProperty("offline", out var offEl) && offEl.GetBoolean();
                     var wake = !el.TryGetProperty("wake", out var wkEl) || wkEl.GetBoolean();
                     var ts = el.TryGetProperty("ts", out var tsEl) ? tsEl.GetString() ?? "" : "";
+                    List<string>? atTargets = null;
+                    if (el.TryGetProperty("segments", out var segsEl) && segsEl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var seg in segsEl.EnumerateArray())
+                        {
+                            if (seg.ValueKind == JsonValueKind.Object
+                                && seg.TryGetProperty("type", out var tEl)
+                                && string.Equals(tEl.GetString(), "at", StringComparison.Ordinal)
+                                && seg.TryGetProperty("target_id", out var tidEl)
+                                && tidEl.ValueKind == JsonValueKind.String
+                                && !string.IsNullOrWhiteSpace(tidEl.GetString()))
+                            {
+                                atTargets ??= [];
+                                atTargets.Add(tidEl.GetString()!);
+                            }
+                        }
+                    }
 
-                    items.Add(new QqInboxItem(seq, sessionKey, messageId, senderId, senderName, trust, tainted, plainText, offline, wake, ts));
+                    items.Add(new QqInboxItem(seq, sessionKey, messageId, senderId, senderName, trust, tainted, plainText, offline, wake, ts, atTargets));
                 }
             }
 
@@ -93,6 +110,9 @@ public sealed class QqInboxPoller : IDisposable
     private readonly CoreDb _db;
     private readonly IQqInboxClient _client;
     private readonly PrivateDebouncer _debouncer;
+    private readonly GroupDebouncer? _groupDebouncer;
+    private readonly GroupAirReader? _airReader;
+    private readonly bool _enableNonOwnerSessions;
     private readonly CoreRuntime _runtime;
     private readonly int _waitTimeoutMs;
     private long _lastSeq;
@@ -106,19 +126,30 @@ public sealed class QqInboxPoller : IDisposable
         CoreRuntime runtime,
         TimeProvider clock,
         PrivateDebouncerOptions? debouncerOptions = null,
-        int waitTimeoutMs = 25_000)
+        int waitTimeoutMs = 25_000,
+        GroupDebouncerOptions? groupOptions = null,
+        GroupAirReader? airReader = null,
+        bool enableNonOwnerSessions = false)
     {
         _db = db;
         _client = client;
         _runtime = runtime;
         _waitTimeoutMs = Math.Clamp(waitTimeoutMs, 0, 30_000);
         _lastSeq = LoadCursor();
-        _debouncer = new PrivateDebouncer(clock, OnBatchReady, debouncerOptions);
+        _airReader = airReader;
+        _enableNonOwnerSessions = enableNonOwnerSessions || groupOptions != null || airReader != null;
+        _debouncer = new PrivateDebouncer(clock, OnPrivateBatchReady, debouncerOptions);
+        if (_enableNonOwnerSessions)
+        {
+            _groupDebouncer = new GroupDebouncer(clock, OnGroupBatchReady, groupOptions);
+        }
     }
 
     public long LastSeq => Interlocked.Read(ref _lastSeq);
 
     public PrivateDebouncer Debouncer => _debouncer;
+
+    public GroupDebouncer? GroupDebouncer => _groupDebouncer;
 
     public void Start()
     {
@@ -160,7 +191,8 @@ public sealed class QqInboxPoller : IDisposable
             return 0;
         }
 
-        var ownerPrivateItems = new List<QqInboxItem>();
+        var privateItems = new List<QqInboxItem>();
+        var groupItems = new List<QqInboxItem>();
         var maxSeq = current;
         foreach (var item in resp.Items)
         {
@@ -174,10 +206,25 @@ public sealed class QqInboxPoller : IDisposable
                 maxSeq = item.Seq;
             }
 
-            // P1 阶段：仅主人私聊唤醒大脑；其他来源（群聊、非主人私聊）留在收件箱不唤醒
-            if (item.IsOwnerPrivate && item.Wake)
+            if (!item.Wake)
             {
-                ownerPrivateItems.Add(item);
+                continue;
+            }
+
+            if (item.IsOwnerPrivate)
+            {
+                privateItems.Add(item);
+            }
+            else if (_enableNonOwnerSessions)
+            {
+                if (item.IsGroup)
+                {
+                    groupItems.Add(item);
+                }
+                else if (item.IsNonOwnerPrivate)
+                {
+                    privateItems.Add(item);
+                }
             }
         }
 
@@ -186,9 +233,14 @@ public sealed class QqInboxPoller : IDisposable
             maxSeq = resp.NextSeq;
         }
 
-        if (ownerPrivateItems.Count > 0)
+        if (privateItems.Count > 0)
         {
-            _debouncer.EnqueueRange(ownerPrivateItems);
+            _debouncer.EnqueueRange(privateItems);
+        }
+
+        if (groupItems.Count > 0 && _groupDebouncer != null)
+        {
+            _groupDebouncer.EnqueueRange(groupItems);
         }
 
         if (maxSeq > current)
@@ -199,14 +251,48 @@ public sealed class QqInboxPoller : IDisposable
         return resp.Items.Count;
     }
 
-    private void OnBatchReady(QqPrivateBatch batch)
+    private void OnPrivateBatchReady(QqPrivateBatch batch)
     {
+        var isOwner = batch.Items.All(i => i.IsOwnerPrivate);
         _runtime.SubmitChannelMessage(
             id: batch.BatchId,
             text: batch.BuildPromptText(),
             channel: "qq",
-            isOwnerPrivate: true,
-            isOfflineCatchup: batch.IsOfflineCatchup);
+            isOwnerPrivate: isOwner,
+            isOfflineCatchup: batch.IsOfflineCatchup,
+            sessionKey: batch.SessionKey);
+    }
+
+    private void OnGroupBatchReady(QqGroupBatch batch)
+    {
+        if (batch.SkipAirRead)
+        {
+            _runtime.SubmitChannelMessage(
+                id: batch.BatchId,
+                text: batch.BuildPromptText(),
+                channel: "qq",
+                isOwnerPrivate: false,
+                isOfflineCatchup: batch.IsOfflineCatchup,
+                sessionKey: batch.SessionKey);
+            return;
+        }
+
+        if (_airReader == null)
+        {
+            return;
+        }
+
+        var decision = _airReader.ShouldReplyAsync(batch).GetAwaiter().GetResult();
+        if (decision.ShouldReply)
+        {
+            _runtime.SubmitChannelMessage(
+                id: batch.BatchId,
+                text: batch.BuildPromptText(),
+                channel: "qq",
+                isOwnerPrivate: false,
+                isOfflineCatchup: batch.IsOfflineCatchup,
+                sessionKey: batch.SessionKey);
+        }
     }
 
     private async Task PollLoopAsync(CancellationToken ct)
@@ -251,5 +337,6 @@ public sealed class QqInboxPoller : IDisposable
         try { _cts?.Cancel(); } catch { }
         try { _cts?.Dispose(); } catch { }
         _debouncer.Dispose();
+        _groupDebouncer?.Dispose();
     }
 }

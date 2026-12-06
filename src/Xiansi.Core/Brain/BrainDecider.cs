@@ -176,6 +176,13 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         var started = clock.GetUtcNow();
         var deadline = started + limits.Duration;
         var taint = new CycleTaintTracker(_options.ToolProvenanceRegistry);
+        var isQqChannel = string.Equals(ctx.Request.Channel, "qq", StringComparison.OrdinalIgnoreCase);
+        var isNonOwnerQq = isQqChannel && !ctx.Request.IsOwnerPrivate;
+        if (isNonOwnerQq)
+        {
+            taint.MarkTainted("qq_inbound", MemoryProvenance.ExternalPlatform, ctx.Request.SessionKey ?? ctx.Request.CommandId);
+        }
+
         var transcript = new JsonArray();
         var toolCalls = 0;
         string? limitNote = null;
@@ -223,8 +230,8 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
             }
         }
 
-        // ---------------- RECALL：检索相关记忆（外部渠道周期严禁加载核心/私密记忆；游戏中或规则引擎降级时跳过向量嵌入）
-        var isExternalChannel = BiliChannelHelper.IsExternalChannelCycle(ctx);
+        // ---------------- RECALL：检索相关记忆（外部渠道周期严禁加载核心/私密记忆；非主人 QQ 周期遵循单向隐私墙硬排除主人私聊；游戏中或规则引擎降级时跳过向量嵌入）
+        var isExternalChannel = BiliChannelHelper.IsExternalChannelCycle(ctx) && !(isQqChannel && ctx.Request.IsOwnerPrivate);
         var llmReady = _llm.IsConfigured(ModelTier.Main);
         IReadOnlyList<MemoryProject> activeProjects = isExternalChannel ? [] : _memory.ActiveProjects();
         var recallQuery = isExternalChannel ? string.Empty : BuildRecallQuery(ctx, activeProjects);
@@ -234,6 +241,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
             {
                 TopK = _options.RecallTopK,
                 LexicalOnly = ctx.Game.IsGaming || ctx.Request.LightOnly || !llmReady,
+                ExcludeOwnerPrivateQq = isNonOwnerQq,
             }, ct).ConfigureAwait(false);
         var activeSkills = isExternalChannel ? [] : (_skills?.ListActiveIndex() ?? []);
         logStep(CycleState.Recall, $"recalled={recalled.Count} active_projects={activeProjects.Count} active_skills={activeSkills.Count} external_channel={isExternalChannel}");
@@ -502,13 +510,18 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         await _memory.RecordEpisodeAsync(
             ctx.CycleId,
             ctx.Request.Source.ToString(),
-            ctx.Scope,
+            isQqChannel && ctx.Request.IsOwnerPrivate ? "qq:owner_private" : ctx.Scope,
             string.IsNullOrWhiteSpace(finalReply) ? $"周期 {ctx.CycleId} 完成（工具 {toolCalls} 次）" : TrimReply(finalReply, 500),
             transcript.ToJsonString(RelaxedJsonOptions),
             episodeProvenance,
             taint.IsTainted,
             episodeImportance,
             ct).ConfigureAwait(false);
+
+        if (isQqChannel && ctx.Request.IsOwnerPrivate)
+        {
+            _memory.Search.TagPrivacyOrigin("episode:" + ctx.CycleId, "qq", "owner", ctx.Request.SessionKey);
+        }
 
         // 若模型输出中包含记忆提议 JSON，统一受污点与来源门禁管控（受污染只能进暂存区）
         await ProcessInlineMemoryProposalsAsync(finalReply, ctx.CycleId, taint.IsTainted, ct).ConfigureAwait(false);

@@ -63,7 +63,7 @@ public sealed class CoreRuntime : IDisposable
     private readonly CoreRuntimeOptions _o;
     private readonly object _sync = new();
     private readonly HashSet<WakeSource> _autoPending = [];
-    private readonly Queue<(string Id, string Text, string? TicketId, WakeSource Source, string? Channel, bool IsOffline)> _commands = new();
+    private readonly Queue<(string Id, string Text, string? TicketId, WakeSource Source, string? Channel, bool IsOffline, bool IsOwnerPrivate, string? SessionKey)> _commands = new();
     private string? _lastAlarmReason;
     private readonly ConcurrentBag<Task> _inflight = [];
     private ITimer? _timer;
@@ -198,7 +198,7 @@ public sealed class CoreRuntime : IDisposable
         bool busy;
         lock (_sync)
         {
-            _commands.Enqueue((id, text, ticketId, WakeSource.UserCommand, null, false));
+            _commands.Enqueue((id, text, ticketId, WakeSource.UserCommand, null, false, false, null));
             busy = _pumping;
         }
 
@@ -209,20 +209,34 @@ public sealed class CoreRuntime : IDisposable
     /// <summary>
     /// M9 渠道消息唤醒入口（ADR-048 第 6.1 节）：
     /// - 主人私聊（isOwnerPrivate=true）：按 UserCommand 规则处理，游戏期间照常唤醒（只做轻量回复）；
-    /// - 非主人来源（isOwnerPrivate=false）：P1 阶段不唤醒，只留在收件箱里。
+    /// - 非主人来源（isOwnerPrivate=false，群聊或他人私聊）：游戏期间同样允许唤醒，但仍受预算闸门（autonomousGate）约束。
     /// </summary>
-    public CommandDisposition SubmitChannelMessage(string id, string text, string channel, bool isOwnerPrivate = true, bool isOfflineCatchup = false, string? ticketId = null)
+    public CommandDisposition SubmitChannelMessage(
+        string id,
+        string text,
+        string channel,
+        bool isOwnerPrivate = true,
+        bool isOfflineCatchup = false,
+        string? ticketId = null,
+        string? sessionKey = null)
     {
-        if (!isOwnerPrivate)
+        if (!isOwnerPrivate && _autonomousGate?.Invoke(WakeSource.ChannelMessage) is { } gateWhy)
         {
-            WakeLog("channel_ignored_non_owner", $"channel={channel} id={id}", WakeSource.ChannelMessage);
+            lock (_sync)
+            {
+                _budgetPaused = true;
+                _budgetPauseReason = gateWhy;
+            }
+
+            WakeLog("budget_paused", $"channel={channel} id={id} {gateWhy}", WakeSource.ChannelMessage);
+            Publish();
             return CommandDisposition.RejectedPaused;
         }
 
         bool busy;
         lock (_sync)
         {
-            _commands.Enqueue((id, text, ticketId, WakeSource.ChannelMessage, channel, isOfflineCatchup));
+            _commands.Enqueue((id, text, ticketId, WakeSource.ChannelMessage, channel, isOfflineCatchup, isOwnerPrivate, sessionKey));
             busy = _pumping;
         }
 
@@ -415,8 +429,8 @@ public sealed class CoreRuntime : IDisposable
     /// <summary>处理一件待办。返回 true 表示做了事、还要再看一遍。</summary>
     private async Task<bool> StepAsync()
     {
-        // 1) 用户指令与主人渠道私聊优先
-        (string Id, string Text, string? TicketId, WakeSource Source, string? Channel, bool IsOffline)? cmd = null;
+        // 1) 用户指令与渠道消息优先
+        (string Id, string Text, string? TicketId, WakeSource Source, string? Channel, bool IsOffline, bool IsOwnerPrivate, string? SessionKey)? cmd = null;
         lock (_sync)
         {
             if (_commands.Count > 0)
@@ -557,7 +571,7 @@ public sealed class CoreRuntime : IDisposable
         return true;
     }
 
-    private async Task RunCommandAsync((string Id, string Text, string? TicketId, WakeSource Source, string? Channel, bool IsOffline) cmd)
+    private async Task RunCommandAsync((string Id, string Text, string? TicketId, WakeSource Source, string? Channel, bool IsOffline, bool IsOwnerPrivate, string? SessionKey) cmd)
     {
         var mode = _modes.Get();
         if (ActivityPolicy.Blocks(mode, cmd.Source) is { } why)
@@ -567,14 +581,16 @@ public sealed class CoreRuntime : IDisposable
         }
 
         var gaming = Game().IsGaming;
+        // ADR-048 第 5.7、6.1 节：主人私聊游戏期间只做轻量回复；非主人 QQ 群/私聊游戏期间同样允许唤醒发消息
+        var lightOnly = gaming && (cmd.Source != WakeSource.ChannelMessage || cmd.IsOwnerPrivate);
         var detail = string.IsNullOrWhiteSpace(cmd.TicketId) ? $"id={cmd.Id}" : $"id={cmd.Id} ticket_id={cmd.TicketId}";
         if (cmd.IsOffline)
         {
             detail += " offline_catchup=true";
         }
 
-        WakeLog(gaming ? "light_reply" : (cmd.Source == WakeSource.ChannelMessage ? "channel_message" : "command"), detail, cmd.Source);
-        var req = new CycleRequest(cmd.Source, mode, gaming, cmd.Id, cmd.Text, cmd.TicketId, cmd.Text, cmd.Channel);
+        WakeLog(lightOnly ? "light_reply" : (cmd.Source == WakeSource.ChannelMessage ? "channel_message" : "command"), detail, cmd.Source);
+        var req = new CycleRequest(cmd.Source, mode, lightOnly, cmd.Id, cmd.Text, cmd.TicketId, cmd.Text, cmd.Channel, cmd.IsOwnerPrivate, cmd.SessionKey);
         await RunCycleAsync(() => _runner!.RunAsync(req, ActivityPolicy.Scope(mode, cmd.Source), _cycleCts!.Token), cmd.Source == WakeSource.ChannelMessage ? "channel_message" : "command").ConfigureAwait(false);
     }
 

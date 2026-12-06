@@ -68,6 +68,16 @@ public sealed partial class GuardEngine
             return FinalizeToolAuditOnly(name, args, ctx, ToolOutcome.Denied(ModeMachine.Stopped));
         }
 
+        // 3.5 受污染 QQ 周期工具硬收紧（ADR-048 第 6.5 节，Guard 工具管线层强制执行，绝不只靠提示词）
+        if (IsSessionTaintedQqCycle(ctx.SessionId) && !Policy.Qq.QqP2Policy.IsToolAllowedInTaintedQqCycle(def.Name))
+        {
+            return FinalizeEarlyDenial(
+                name,
+                args,
+                ctx,
+                ToolOutcome.Denied("tainted_qq_cycle_tool_forbidden", $"tool '{def.Name}' is forbidden in a tainted QQ cycle"));
+        }
+
         // 4. 申请删除走两段式：第一段持锁检查并快照 → 锁外语义审查 → 第二段重新持锁核对并执行
         if (def.Name == "run_command")
         {
@@ -119,7 +129,8 @@ public sealed partial class GuardEngine
             return CallBilibiliToolTwoPhase(def, args, ctx);
         }
 
-        if (def.Name.StartsWith("qq_", StringComparison.Ordinal) || def.Name == "qq.channel.inbox_wait")
+        if (def.Name.StartsWith("qq_", StringComparison.Ordinal)
+            || def.Name is "qq.channel.inbox_wait" or "qq.channel.cycle_begin" or "qq.channel.cycle_end")
         {
             return CallQqToolTwoPhase(def, args, ctx);
         }

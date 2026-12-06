@@ -123,6 +123,11 @@ public sealed class ToolProvenanceRegistry
         r.Register("bili_post_dynamic", MemoryProvenance.ExternalPlatform);
         r.Register("bili_prepare_video_draft", MemoryProvenance.ExternalPlatform);
         r.Register("bili_publish_video", MemoryProvenance.ExternalPlatform);
+        // M9 Phase 2：QQ 渠道工具（只读消息与发送按外部平台标污，开关属本机状态）
+        r.Register("qq_recent_messages", MemoryProvenance.ExternalPlatform);
+        r.Register("qq_send_private", MemoryProvenance.ExternalPlatform);
+        r.Register("qq_send_group", MemoryProvenance.ExternalPlatform);
+        r.Register("qq_toggle", MemoryProvenance.LocalObservation);
         return r;
     }
 
