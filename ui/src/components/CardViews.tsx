@@ -149,6 +149,7 @@ export function isBiliVideoPublishCard(card: Card): boolean {
   return (
     card.origin === 'escalation:bili.video.publish' ||
     card.origin === 'bili.video.publish' ||
+    card.origin === 'bili:video_publish' ||
     card.action?.tool === 'bili.video.publish' ||
     card.action?.tool === 'bili_upload_video'
   );

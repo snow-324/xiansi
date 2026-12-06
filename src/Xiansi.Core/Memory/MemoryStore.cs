@@ -226,6 +226,17 @@ public sealed class MemoryStore
         var effectiveTainted = tainted || ProvenancePolicy.IsExternal(provenance);
         if (!ProvenancePolicy.CanAutoPromote(provenance, effectiveTainted))
         {
+            var noise = StagedMemoryFilter.CheckOperationalNoise(lesson, evidence: evidence, provenance: provenance, platform: null);
+            if (noise.IsNoise)
+            {
+                return new PromotionResult(false, null, null, "filtered:" + noise.Reason);
+            }
+
+            if (HasSimilarStagedOrActiveMemory(lesson, senderId: null))
+            {
+                return new PromotionResult(false, null, null, "filtered:duplicate");
+            }
+
             var stagedId = StagePromotion("lesson", lesson, evidence, provenance, effectiveTainted, sourceCycleId, "tainted_or_external_cannot_auto_promote");
             return new PromotionResult(false, null, stagedId, "staged_for_user_approval");
         }
@@ -245,6 +256,17 @@ public sealed class MemoryStore
         var effectiveTainted = tainted || ProvenancePolicy.IsExternal(provenance);
         if (!ProvenancePolicy.CanAutoPromote(provenance, effectiveTainted))
         {
+            var noise = StagedMemoryFilter.CheckOperationalNoise(noteText, evidence: evidence, provenance: provenance, platform: null);
+            if (noise.IsNoise)
+            {
+                return new PromotionResult(false, null, null, "filtered:" + noise.Reason);
+            }
+
+            if (HasSimilarStagedOrActiveMemory(noteText, senderId: null))
+            {
+                return new PromotionResult(false, null, null, "filtered:duplicate");
+            }
+
             var stagedId = StagePromotion("core_memory", noteText, evidence, provenance, effectiveTainted, sourceCycleId, "tainted_or_external_cannot_auto_promote");
             return new PromotionResult(false, null, stagedId, "staged_for_user_approval");
         }
@@ -459,6 +481,9 @@ public sealed class MemoryStore
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
+    private const string ExternalSocialSqlCondition =
+        "(provenance = 'ExternalPlatform' OR (target_layer = 'social_memory' AND LOWER(COALESCE(TRIM(platform), '')) NOT IN ('', 'local', 'external', 'external_web', 'model_inference', 'unknown')))";
+
     public string StagePromotion(string targetLayer, string content, string? evidence, MemoryProvenance provenance, bool tainted, string? sourceCycleId, string reason)
     {
         var id = NewId("S");
@@ -474,7 +499,7 @@ public sealed class MemoryStore
     }
 
     /// <summary>
-    /// M9 Phase 1：受污染外部见闻入队暂存（先过 Schema 白名单与规则硬过滤，命中越权/改规则/放宽隐私/新增授权账号/改审批策略直接丢弃）。
+    /// M9 Phase 1：受污染外部见闻入队暂存（先过 Schema 白名单与规则硬过滤、低价值运维噪音过滤与相似度去重，命中攻击直接丢弃）。
     /// </summary>
     public StagedObservationEnqueueResult StageExternalObservation(
         string? category,
@@ -494,9 +519,28 @@ public sealed class MemoryStore
             return new StagedObservationEnqueueResult(false, null, eval.DropReason ?? "filtered_out", eval.RiskKeywords);
         }
 
+        var normalizedPlatform = !string.IsNullOrWhiteSpace(platform)
+            ? platform.Trim()
+            : provenance == MemoryProvenance.ExternalPlatform ? "bilibili" : "external_web";
+        var effectiveProv = ProvenancePolicy.IsExternal(provenance)
+            ? provenance
+            : (StagedMemoryFilter.IsExternalSocialOrigin(provenance, normalizedPlatform)
+                ? MemoryProvenance.ExternalPlatform
+                : MemoryProvenance.ExternalWeb);
+
+        var noise = StagedMemoryFilter.CheckOperationalNoise(content, rawTaintedText, evidence, effectiveProv, normalizedPlatform);
+        if (noise.IsNoise)
+        {
+            return new StagedObservationEnqueueResult(false, null, "filtered:" + noise.Reason, eval.RiskKeywords);
+        }
+
+        if (HasSimilarStagedOrActiveMemory(content, senderId))
+        {
+            return new StagedObservationEnqueueResult(false, null, "filtered:duplicate", eval.RiskKeywords);
+        }
+
         var id = NewId("S");
         var now = _clock.GetUtcNow();
-        var effectiveProv = ProvenancePolicy.IsExternal(provenance) ? provenance : MemoryProvenance.ExternalPlatform;
         var risksJson = SerializeStringList(eval.RiskKeywords);
         var srcTs = sourceTimestamp.HasValue ? CoreDb.Ts(sourceTimestamp.Value) : CoreDb.Ts(now);
 
@@ -510,7 +554,7 @@ public sealed class MemoryStore
             """,
             ("$id", id), ("$c", content.Trim()), ("$ev", evidence), ("$p", effectiveProv.ToString()),
             ("$cid", sourceCycleId), ("$r", reason), ("$at", CoreDb.Ts(now)),
-            ("$cat", eval.NormalizedCategory), ("$raw", rawTaintedText), ("$plat", string.IsNullOrWhiteSpace(platform) ? "bilibili" : platform.Trim()),
+            ("$cat", eval.NormalizedCategory), ("$raw", rawTaintedText), ("$plat", normalizedPlatform),
             ("$sid", senderId), ("$sts", srcTs), ("$rk", risksJson));
 
         return new StagedObservationEnqueueResult(true, id, null, eval.RiskKeywords);
@@ -519,7 +563,11 @@ public sealed class MemoryStore
     public IReadOnlyList<StagedPromotion> PendingPromotions() =>
         _db.Query($"SELECT {StagedSelectColumns} FROM memory_staged_promotions WHERE status='pending_approval' ORDER BY created_at ASC", MapStaged);
 
-    public IReadOnlyList<StagedPromotion> ListStagedPromotions(int limit = 50, string? status = "pending_approval", string? platform = null)
+    public IReadOnlyList<StagedPromotion> ListStagedPromotions(
+        int limit = 50,
+        string? status = "pending_approval",
+        string? platform = null,
+        string? origin = null)
     {
         var clamped = Math.Clamp(limit, 1, 100);
         var where = new List<string>();
@@ -536,9 +584,144 @@ public sealed class MemoryStore
             args.Add(("$pl", platform.Trim()));
         }
 
+        if (string.Equals(origin, "external_social", StringComparison.OrdinalIgnoreCase))
+        {
+            where.Add(ExternalSocialSqlCondition);
+        }
+        else if (string.Equals(origin, "local_reflection", StringComparison.OrdinalIgnoreCase))
+        {
+            where.Add($"NOT ({ExternalSocialSqlCondition})");
+        }
+
         args.Add(("$lim", clamped));
         var whereSql = where.Count > 0 ? "WHERE " + string.Join(" AND ", where) : string.Empty;
-        return _db.Query($"SELECT {StagedSelectColumns} FROM memory_staged_promotions {whereSql} ORDER BY created_at DESC LIMIT $lim", MapStaged, [.. args]);
+        return _db.Query(
+            $"SELECT {StagedSelectColumns} FROM memory_staged_promotions {whereSql} ORDER BY CASE WHEN {ExternalSocialSqlCondition} THEN 0 ELSE 1 END ASC, created_at DESC LIMIT $lim",
+            MapStaged,
+            [.. args]);
+    }
+
+    private bool HasSimilarStagedOrActiveMemory(string candidateContent, string? senderId)
+    {
+        var existingStaged = _db.Query(
+            $"SELECT {StagedSelectColumns} FROM memory_staged_promotions WHERE status IN ('pending_approval', 'approved', 'rejected') ORDER BY created_at DESC LIMIT 200",
+            MapStaged);
+        foreach (var existing in existingStaged)
+        {
+            if (StagedMemoryFilter.IsDuplicateStagedCandidate(candidateContent, senderId, existing))
+            {
+                return true;
+            }
+        }
+
+        var activeLessons = _db.Query("SELECT lesson FROM memory_lessons WHERE status='active' ORDER BY created_at DESC LIMIT 200", r => r.GetString(0));
+        foreach (var lesson in activeLessons)
+        {
+            if (StagedMemoryFilter.AreSimilar(candidateContent, lesson))
+            {
+                return true;
+            }
+        }
+
+        var activeFacts = _db.Query("SELECT fact FROM memory_facts WHERE status='active' ORDER BY updated_at DESC LIMIT 200", r => r.GetString(0));
+        foreach (var fact in activeFacts)
+        {
+            if (StagedMemoryFilter.AreSimilar(candidateContent, fact))
+            {
+                return true;
+            }
+        }
+
+        if (_coreMemory != null)
+        {
+            foreach (var line in ExtractCorePreferenceLines(_coreMemory.ReadAll()))
+            {
+                if (StagedMemoryFilter.AreSimilar(candidateContent, line))
+                {
+                    return true;
+                }
+            }
+
+            foreach (var line in ExtractSocialMemoryContentLines(_coreMemory.ReadSocialMemory()))
+            {
+                if (StagedMemoryFilter.AreSimilar(candidateContent, line))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<string> ExtractCorePreferenceLines(string coreMarkdown)
+    {
+        if (string.IsNullOrWhiteSpace(coreMarkdown))
+        {
+            yield break;
+        }
+
+        const string header = "## 偏好与行为准则";
+        var idx = coreMarkdown.IndexOf(header, StringComparison.Ordinal);
+        if (idx < 0)
+        {
+            yield break;
+        }
+
+        var section = coreMarkdown[(idx + header.Length)..];
+        foreach (var rawLine in section.Split('\n'))
+        {
+            var trimmed = rawLine.Trim();
+            if (trimmed.StartsWith("- ", StringComparison.Ordinal))
+            {
+                var body = trimmed[2..].Trim();
+                if (!string.IsNullOrEmpty(body))
+                {
+                    yield return body;
+                }
+            }
+        }
+    }
+
+    private static IEnumerable<string> ExtractSocialMemoryContentLines(string socialMarkdown)
+    {
+        if (string.IsNullOrWhiteSpace(socialMarkdown))
+        {
+            yield break;
+        }
+
+        foreach (var rawLine in socialMarkdown.Split('\n'))
+        {
+            var trimmed = rawLine.Trim();
+            if (!trimmed.StartsWith("- ", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var body = trimmed[2..].Trim();
+            // Strip "[timestamp] [category] [platform/sender] " prefix and " (staged: ...)" suffix
+            for (var i = 0; i < 3 && body.StartsWith("[", StringComparison.Ordinal); i++)
+            {
+                var closeIdx = body.IndexOf(']');
+                if (closeIdx < 0)
+                {
+                    break;
+                }
+
+                body = body[(closeIdx + 1)..].TrimStart();
+            }
+
+            var stagedIdx = body.LastIndexOf(" (staged:", StringComparison.Ordinal);
+            if (stagedIdx > 0)
+            {
+                body = body[..stagedIdx].TrimEnd();
+            }
+
+            if (!string.IsNullOrEmpty(body))
+            {
+                yield return body;
+            }
+        }
     }
 
     /// <summary>

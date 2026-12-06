@@ -616,6 +616,42 @@ public sealed class ConsoleBridgeAdversarialTests
         Assert.Contains(events, e => e["event"]!.GetValue<string>() == "notice" && e["data"]!["level"]!.GetValue<string>() == "warning");
         Assert.Contains(events, e => e["event"]!.GetValue<string>() == "journal.appended" && e["data"]!["cycle_id"]!.GetValue<string>() == "C-123");
     }
+
+    [Fact]
+    public async Task Overview_get_propagates_next_alarm_set_at_and_cycle_id()
+    {
+        var backend = new FakeBridgeBackend
+        {
+            View = new ShellView(
+                TrayState.Sleeping,
+                false,
+                null,
+                "2026-12-06T04:12:00Z",
+                true,
+                null)
+            {
+                NextWakeReason = "午休后继续",
+                NextWakeSetAt = "2026-12-06T03:05:00Z",
+                NextWakeCycleId = "CYC-SET-1",
+                ActivityMode = "full_autonomous",
+                CoreConnected = true,
+            },
+        };
+        using var bridge = new ConsoleBridge(backend);
+
+        var resJson = await bridge.HandleMessageAsync(
+            GoodOrigin,
+            """{"v":1,"kind":"request","id":91,"method":"overview.get","params":{}}""",
+            TestContext.Current.CancellationToken);
+        var res = JsonNode.Parse(resJson!)!.AsObject();
+        Assert.True(res["ok"]!.GetValue<bool>());
+
+        var nextAlarm = res["result"]!["next_alarm"]!.AsObject();
+        Assert.Equal("2026-12-06T04:12:00Z", nextAlarm["at"]!.GetValue<string>());
+        Assert.Equal("2026-12-06T03:05:00Z", nextAlarm["set_at"]!.GetValue<string>());
+        Assert.Equal("CYC-SET-1", nextAlarm["cycle_id"]!.GetValue<string>());
+        Assert.Equal("午休后继续", nextAlarm["reason"]!.GetValue<string>());
+    }
 }
 
 /// <summary>

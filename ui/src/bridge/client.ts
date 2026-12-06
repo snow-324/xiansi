@@ -174,6 +174,14 @@ export const ERROR_LABELS: Readonly<Record<string, string>> = {
   elevation_timeout: '提权确认已超时，请重新发起操作',
   elevation_failed: '无法拉起提权确认窗口（Xiansi.Confirm），请检查安装完整性',
   not_locked: '当前不处于完整性锁定状态',
+  bili_risk_cooldown: '触发 B 站风控冷却，已暂停操作',
+  bili_human_interval_throttled: 'B 站操作过于频繁，请稍后再试',
+  bili_draft_not_prepared: '视频草稿尚未完成前置质检与 AI 声明留证',
+  playwright_worker_not_configured: 'Playwright 平台浏览器执行脚本未配置',
+  browser_not_found: '未检测到可用的系统浏览器（Edge / Chrome）',
+  invalid_state: '当前状态不允许此操作',
+  invalid_card_origin: '卡片类型不匹配，无法执行该操作',
+  draft_id_mismatch: '草稿编号与审批卡片不一致',
 };
 
 /** 把桥接错误翻成给人看的中文。 */

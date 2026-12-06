@@ -3,10 +3,12 @@ import type { Cycle } from './bridge/contract';
 import {
   buildActivityTimeline,
   buildConversationTurns,
+  buildTimelineEntries,
   cleanReplyText,
   describeCycleProgress,
   extractCycleReply,
   findMatchingTurnForPending,
+  type TimelineAlarmInfo,
 } from './conversation';
 import { toolLabel } from './format';
 
@@ -196,5 +198,92 @@ describe('conversation 纯函数逻辑', () => {
     expect(
       describeCycleProgress([{ at: '2026-12-03T10:00:02Z', phase: 'set_alarm', summary: 'alarm #1' }], toolLabel),
     ).toBe('正在定闹钟…');
+  });
+
+  it('buildTimelineEntries 将闹钟归属在设定它的周期之后，后续唤醒回复一定排在闹钟之后', () => {
+    const c1 = makeCycle({
+      cycle_id: 'C-10',
+      started_at: '2026-12-06T03:00:00Z',
+      ended_at: '2026-12-06T03:01:00Z',
+      steps: [{ at: '2026-12-06T03:00:50Z', phase: 'reply', summary: '我先定个闹钟休息会儿。' }],
+      alarm_set: {
+        at: '2026-12-06T04:12:00Z',
+        set_at: '2026-12-06T03:01:00Z',
+        cycle_id: 'C-10',
+        reason: '午休',
+      },
+    });
+    const c2 = makeCycle({
+      cycle_id: 'C-11',
+      wake_detail: '刚醒呀？',
+      started_at: '2026-12-06T03:33:00Z',
+      ended_at: '2026-12-06T03:33:20Z',
+      steps: [{ at: '2026-12-06T03:33:18Z', phase: 'reply', summary: '我被主人提前叫醒啦！' }],
+    });
+
+    const turns = buildConversationTurns([c2, c1]);
+    expect(buildTimelineEntries(turns, null).map((e) => e.kind)).toEqual(['turn', 'turn']);
+
+    const alarm: TimelineAlarmInfo = {
+      at: '2026-12-06T04:12:00Z',
+      set_at: '2026-12-06T03:01:00Z',
+      cycle_id: 'C-10',
+      reason: '午休',
+    };
+    const entries = buildTimelineEntries(turns, alarm);
+    expect(entries.map((e) => (e.kind === 'turn' ? e.turn.cycleId : 'ALARM'))).toEqual(['C-10', 'ALARM', 'C-11']);
+
+    const alarmEntry = entries[1]!;
+    expect(alarmEntry.kind).toBe('alarm');
+    if (alarmEntry.kind === 'alarm') {
+      // 左侧时间戳绝不取未来唤醒时间 at，优先取真实设定时间 set_at
+      expect(alarmEntry.stampSource).toBe('2026-12-06T03:01:00Z');
+      expect(alarmEntry.stampSource).not.toBe(alarm.at);
+    }
+  });
+
+  it('running 周期的 decide 中间思考不会冒充最终 replyText', () => {
+    const running = makeCycle({
+      cycle_id: 'C-RUN-THOUGHT',
+      status: 'running',
+      ended_at: null,
+      steps: [{ at: '2026-12-06T03:00:02Z', phase: 'decide', summary: '先列目录再检查文件。' }],
+    });
+    expect(extractCycleReply(running)).toBeNull();
+  });
+
+  it('buildTimelineEntries 在未命中 cycle_id 时按 set_at 排入正确位置，缺失 set_at 时才兜底末尾', () => {
+    const c1 = makeCycle({
+      cycle_id: 'C-20',
+      started_at: '2026-12-06T02:00:00Z',
+      ended_at: '2026-12-06T02:01:00Z',
+      steps: [{ at: '2026-12-06T02:00:50Z', phase: 'reply', summary: '第一轮' }],
+    });
+    const c2 = makeCycle({
+      cycle_id: 'C-21',
+      started_at: '2026-12-06T03:30:00Z',
+      ended_at: '2026-12-06T03:31:00Z',
+      steps: [{ at: '2026-12-06T03:30:50Z', phase: 'reply', summary: '后续回复' }],
+    });
+    // journal.list 按新到旧返回，buildConversationTurns 会翻转为时间正序 [C-20, C-21]
+    const turns = buildConversationTurns([c2, c1]);
+
+    const midAlarm: TimelineAlarmInfo = {
+      at: '2026-12-06T04:12:00Z',
+      set_at: '2026-12-06T02:45:00Z',
+      cycle_id: 'C-OLD-OUT-OF-WINDOW',
+      reason: '中间设定的闹钟',
+    };
+    const midEntries = buildTimelineEntries(turns, midAlarm);
+    expect(midEntries.map((e) => (e.kind === 'turn' ? e.turn.cycleId : 'ALARM'))).toEqual(['C-20', 'ALARM', 'C-21']);
+    expect(midEntries[1]!.kind === 'alarm' && midEntries[1]!.stampSource).toBe('2026-12-06T02:45:00Z');
+
+    const legacyAlarm: TimelineAlarmInfo = {
+      at: '2026-12-06T04:12:00Z',
+      reason: '旧数据无 set_at',
+    };
+    const tailEntries = buildTimelineEntries(turns, legacyAlarm);
+    expect(tailEntries.map((e) => (e.kind === 'turn' ? e.turn.cycleId : 'ALARM'))).toEqual(['C-20', 'C-21', 'ALARM']);
+    expect(tailEntries[2]!.kind === 'alarm' && tailEntries[2]!.stampSource).toBeNull();
   });
 });

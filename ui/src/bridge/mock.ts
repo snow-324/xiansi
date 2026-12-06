@@ -1313,10 +1313,31 @@ export class MockBridge implements Bridge {
         this.coreReady();
         const limit = typeof p.limit === 'number' ? p.limit : 50;
         if (!Number.isInteger(limit) || limit < 1 || limit > 100) this.fail('invalid_params', 'limit must be 1..100');
+        const originFilter = typeof p.origin === 'string' ? p.origin : 'all';
+        const platformFilter = typeof p.platform === 'string' && p.platform.trim() ? p.platform.trim().toLowerCase() : null;
+        const isSocial = (item: (typeof this.data.stagedMemories)[number]): boolean => {
+          if (item.origin_kind === 'external_social') return true;
+          if (item.origin_kind === 'local_reflection') return false;
+          const plat = (item.raw_conversation?.platform || item.platform || '').trim().toLowerCase();
+          if (plat && !['local', 'external', 'external_web', 'model_inference', 'unknown'].includes(plat)) return true;
+          return /^(bilibili|qq|external_platform)/i.test(item.source);
+        };
+        const filtered = this.data.stagedMemories
+          .filter((item) => {
+            if (platformFilter) {
+              const plat = (item.raw_conversation?.platform || item.platform || '').trim().toLowerCase();
+              if (plat !== platformFilter) return false;
+            }
+            if (originFilter === 'external_social') return isSocial(item);
+            if (originFilter === 'local_reflection') return !isSocial(item);
+            return true;
+          })
+          .sort((a, b) => Number(isSocial(b)) - Number(isSocial(a)));
         return {
-          total: this.data.stagedMemories.length,
-          items: this.data.stagedMemories.slice(0, limit).map((item) => ({
+          total: filtered.length,
+          items: filtered.slice(0, limit).map((item) => ({
             ...item,
+            origin_kind: item.origin_kind ?? (isSocial(item) ? 'external_social' : 'local_reflection'),
             raw_conversation: item.raw_conversation ? { ...item.raw_conversation } : undefined,
             risk_keywords: item.risk_keywords ? [...item.risk_keywords] : undefined,
           })),
@@ -1338,13 +1359,20 @@ export class MockBridge implements Bridge {
           targetId = ids[0] as string;
         }
         const idx = this.data.stagedMemories.findIndex((x) => x.id === targetId);
-        if (idx < 0) this.fail('not_found', '待审核记忆条目不存在');
-        const [item] = this.data.stagedMemories.splice(idx, 1);
+        const item = idx >= 0 ? this.data.stagedMemories[idx] : undefined;
+        if (!item) this.fail('not_found', '待审核记忆条目不存在');
+        this.data.stagedMemories.splice(idx, 1);
         const nowIso = this.now().toISOString();
         const newCommit = `c9${String(this.nextDecision++).padStart(5, '0')}e8f7a6b5`;
+        const mappedLayer =
+          item.target_layer === 'core' || item.target_layer === 'core_memory'
+            ? 'core'
+            : item.target_layer === 'episodic'
+              ? 'episodic'
+              : 'semantic';
         this.data.memories.unshift({
           id: `MEM-PROMO-${item.id}`,
-          layer: item.target_layer,
+          layer: mappedLayer,
           title: `人工审核升格（${item.id}）`,
           preview: item.content,
           source: `approved:${item.source}`,

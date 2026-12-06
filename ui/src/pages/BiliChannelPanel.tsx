@@ -371,7 +371,7 @@ export function BiliChannelPanel({ overview }: { overview: Overview | null }) {
         {!persona && !personaErr && <Spinner size="tiny" label="正在读取 PUBLIC_PERSONA.md…" />}
         {persona && !editingPersona && (
           <pre className={s.personaView} data-testid="persona-content-view">
-            <UntrustedText text={persona.content} multiline showWarnings={false} />
+            <UntrustedText text={persona.content} multiline showNewlineMarkers={false} showWarnings={false} />
           </pre>
         )}
         {persona && editingPersona && (

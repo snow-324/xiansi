@@ -127,10 +127,29 @@ public sealed partial class GuardEngine
         new("bili.channel.reset_cooldown", new ArgSchema(), (e, a) => e.ApBiliChannelResetCooldown()),
     ];
 
+    private static readonly ArgSchema BiliVideoPublishApprovalSchema = new(
+        new ArgSpec("card_id", ArgType.String, false) { MinLength = 1, MaxLength = 128 },
+        new ArgSpec("draft_id", ArgType.String, false) { MinLength = 1, MaxLength = 128 },
+        new ArgSpec("action", ArgType.String, false) { Enum = ["approve", "reject", "publish"] },
+        new ArgSpec("reason", ArgType.String, false) { MaxLength = 200 });
+
+    /// <summary>
+    /// 与控制台桥接层对齐的 B 站审批方法（仅经审批命名管道接受 Shell 调用）。
+    /// 与 <see cref="ApprovalMethods"/> 分表登记，以维持“纯审批方法在 Brain MCP 通道不可见”的既有测试不变量，
+    /// 同时消除 Shell 与 Guard 之间的 unknown_method 断层。
+    /// </summary>
+    private static readonly IReadOnlyList<ApprovalDef> ConsoleAlignedApprovalMethods =
+    [
+        new("bili.status", new ArgSchema(), (e, a) => e.ApBiliChannelStatus()),
+        new("bili.login.start", new ArgSchema(), (e, a) => e.ApBiliChannelLoginStart()),
+        new("bili.video.publish", BiliVideoPublishApprovalSchema, (e, a) => e.ApBiliVideoPublish(a)),
+    ];
+
     /// <summary>审批管道的唯一入口。调用方身份（Shell）由通道层核验。</summary>
     public ToolOutcome Approve(string method, IReadOnlyDictionary<string, JsonElement>? args)
     {
-        var def = ApprovalMethods.FirstOrDefault(d => d.Method == method);
+        var def = ApprovalMethods.FirstOrDefault(d => d.Method == method)
+            ?? ConsoleAlignedApprovalMethods.FirstOrDefault(d => d.Method == method);
         if (def == null)
         {
             return FinalizeApprovalAudit(method, args, ToolOutcome.Denied("unknown_method"));
@@ -151,6 +170,22 @@ public sealed partial class GuardEngine
         if (method == "cards.confirm")
         {
             return ApproveCardConfirmOutsideGateIfCommand(args);
+        }
+
+        // M9：B 站平台浏览器子进程与视频发布审批在 _gate 锁外执行，避免阻塞急停与并发查询
+        if (method is "bili.status" or "bili.channel.status")
+        {
+            return ApproveBiliStatusOutsideGate(method, args);
+        }
+
+        if (method is "bili.login.start" or "bili.channel.login_start")
+        {
+            return ApproveBiliLoginStartOutsideGate(method, args);
+        }
+
+        if (method == "bili.video.publish")
+        {
+            return ApproveBiliVideoPublishOutsideGate(args);
         }
 
         // 要求 2：emergency.stop 进来后，先不拿 _gate、用原子操作设停止标记，再拿锁持久化并写审计

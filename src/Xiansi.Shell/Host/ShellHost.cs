@@ -27,6 +27,10 @@ public sealed record ShellView(TrayState Tray, bool SafeMode, string? GameProces
 
     public string? NextWakeReason { get; init; }
 
+    public string? NextWakeSetAt { get; init; }
+
+    public string? NextWakeCycleId { get; init; }
+
     public bool CoreConnected { get; init; }
 
     public string? GuardServiceAlert { get; init; }
@@ -220,6 +224,8 @@ public sealed class ShellHost
                     GameProcess = msg["game_process"]?.GetValue<string>(),
                     NextWake = msg["next_wake"]?.GetValue<string>(),
                     NextWakeReason = msg["next_wake_reason"]?.GetValue<string>(),
+                    NextWakeSetAt = msg["next_wake_set_at"]?.GetValue<string>(),
+                    NextWakeCycleId = msg["next_wake_cycle_id"]?.GetValue<string>(),
                     ActivityMode = coreMode ?? v.ActivityMode,
                     CoreConnected = !v.SafeMode,
                 });

@@ -148,8 +148,11 @@ public sealed class CycleStore
         JournalChanged?.Invoke(cycleId, false);
     }
 
-    public void Event(string cycleId, string step, string? detail = null) =>
+    public void Event(string cycleId, string step, string? detail = null)
+    {
         _db.Exec("INSERT INTO cycle_log(cycle_id,step,at,detail) VALUES($i,$s,$t,$d)", ("$i", cycleId), ("$s", step), ("$t", CoreDb.Ts(_clock.GetUtcNow())), ("$d", detail));
+        JournalChanged?.Invoke(cycleId, false);
+    }
 
     public void SetToolCalls(string cycleId, int n) => _db.Exec("UPDATE cycles SET tool_calls=$n WHERE cycle_id=$i", ("$n", n), ("$i", cycleId));
 
@@ -248,9 +251,9 @@ public sealed class CycleStore
         return (rows, hasMore);
     }
 
-    public (string At, string Reason)? AlarmSetByCycle(string cycleId) =>
-        _db.Query("SELECT due_at,reason FROM alarms WHERE cycle_id=$i ORDER BY id DESC LIMIT 1",
-            r => ((string, string)?)(r.GetString(0), r.GetString(1)), ("$i", cycleId)).FirstOrDefault();
+    public (string At, string SetAt, string Reason, string? CycleId)? AlarmSetByCycle(string cycleId) =>
+        _db.Query("SELECT due_at,set_at,reason,cycle_id FROM alarms WHERE cycle_id=$i ORDER BY id DESC LIMIT 1",
+            r => ((string, string, string, string?)?)(r.GetString(0), r.GetString(1), r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3)), ("$i", cycleId)).FirstOrDefault();
 
     public decimal CostForCycle(string cycleId)
     {
@@ -363,7 +366,7 @@ public sealed class CycleRunner
                     return new CycleOutcome(id, CycleStatus.PausedGame, "yielded_to_game", r.ToolCalls, verdict);
                 }
 
-                var alarm = _alarms.Set(r.NextAlarmDelay, r.AlarmReason, id);
+                var alarm = _alarms.Set(r.NextAlarmDelay, r.AlarmReason, id, AlarmReplaceScope.CycleAndRecovery);
                 _store.Step(id, CycleState.SetAlarm, alarm.Ok ? $"alarm #{alarm.Alarm!.Id} due {alarm.Alarm.Due:O}" : "alarm_rejected:" + alarm.Rejection);
                 _store.Step(id, CycleState.Sleep);
                 var note = r.LimitNote ?? (alarm.Ok ? null : "alarm_rejected:" + alarm.Rejection);
@@ -471,7 +474,7 @@ public sealed class CycleRunner
 
         _store.Step(id, CycleState.Reflect, note ?? "stub");
         _store.Step(id, CycleState.Commit, "stub: nothing to commit");
-        var alarm = _alarms.Set(d.NextAlarmDelay, d.AlarmReason, id);
+        var alarm = _alarms.Set(d.NextAlarmDelay, d.AlarmReason, id, AlarmReplaceScope.CycleAndRecovery);
         _store.Step(id, CycleState.SetAlarm, alarm.Ok ? $"alarm #{alarm.Alarm!.Id} due {alarm.Alarm.Due:O}" : "alarm_rejected:" + alarm.Rejection);
         _store.Step(id, CycleState.Sleep);
         _store.Finish(id, CycleStatus.Completed, note ?? (alarm.Ok ? null : "alarm_rejected:" + alarm.Rejection));

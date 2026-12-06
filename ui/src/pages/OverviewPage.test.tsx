@@ -376,6 +376,212 @@ describe('总览页顶部「对话与回复」区', () => {
     expect(resolvedIds).toContain('CMD-FIN-1');
     expect(container.querySelector('script')).toBeNull();
   });
+
+  it('replyText 使用 SafeMarkdown 渲染常见语法并防御 HTML/危险链接/自动外图', async () => {
+    const b = mock();
+    b.data.overview.next_alarm = null;
+    b.data.cycles = [
+      {
+        cycle_id: 'CYC-MD-1',
+        wake_source: 'user_command',
+        wake_detail: '汇报检查结果',
+        started_at: '2026-12-06T03:00:00Z',
+        ended_at: '2026-12-06T03:00:08Z',
+        status: 'completed',
+        cost_cny: 0.002,
+        tool_calls: 0,
+        alarm_set: null,
+        steps: [
+          {
+            at: '2026-12-06T03:00:07Z',
+            phase: 'reply',
+            summary: [
+              '## **巡检摘要**',
+              '',
+              '- 目录 `D:/logs` 清理完毕',
+              '- [危险链接](javascript:alert(1)) 与 [安全参考](https://example.com/ok)',
+              '',
+              '| 项目 | 状态 |',
+              '| --- | --- |',
+              '| 磁盘 | 正常 |',
+              '',
+              '![外链图](https://evil.invalid/pixel.png) <b>字面HTML</b>',
+            ].join('\n'),
+          },
+        ],
+      },
+    ];
+
+    renderWith(<OverviewPage overview={b.data.overview} onOpen={() => undefined} />, b);
+    const reply = await screen.findByTestId('conversation-reply-CYC-MD-1');
+
+    expect(reply.querySelector('h2')).toHaveTextContent('巡检摘要');
+    expect(reply.querySelector('h2 strong')).toHaveTextContent('巡检摘要');
+    expect(reply.querySelector('ul code')).toHaveTextContent('D:/logs');
+    expect(reply.querySelector('table')).not.toBeNull();
+    expect(reply.querySelector('td')).toHaveTextContent('磁盘');
+
+    const links = reply.querySelectorAll('a');
+    expect(links.length).toBe(1);
+    expect(links[0]?.getAttribute('href')).toBe('https://example.com/ok');
+    expect(reply.querySelector('[data-blocked-link="true"]')).toHaveTextContent('危险链接');
+    expect(reply.querySelector('[data-blocked-image="true"]')).toHaveTextContent('外链图');
+
+    // 不生成 <img> 与 <b>，原始 HTML 保留字面纯文本
+    expect(reply.querySelector('img')).toBeNull();
+    expect(reply.querySelector('b')).toBeNull();
+    expect(reply).toHaveTextContent('<b>字面HTML</b>');
+  });
+
+  it('running 周期实时默认展开步骤与工具调用进度，完成后保持展开不跳动并支持手动收起', async () => {
+    const b = mock();
+    b.data.overview.next_alarm = null;
+    b.data.cycles = [
+      {
+        cycle_id: 'CYC-LIVE-1',
+        wake_source: 'user_command',
+        wake_detail: '查一下桌面大文件',
+        started_at: '2026-12-06T03:10:00Z',
+        ended_at: null,
+        status: 'running',
+        cost_cny: 0.001,
+        tool_calls: 1,
+        alarm_set: null,
+        steps: [
+          { at: '2026-12-06T03:10:01Z', phase: 'snapshot', summary: 'command_id=CMD-LIVE-1' },
+          { at: '2026-12-06T03:10:02Z', phase: 'decide', summary: '先列目录看看占用。' },
+          {
+            at: '2026-12-06T03:10:03Z',
+            phase: 'act',
+            summary: 'list_dir ok',
+            tool_call: {
+              tool: 'list_dir',
+              ok: true,
+              result_code: 'Ok',
+              args_summary: 'path="D:/temp"',
+              result_summary: '12 items',
+            },
+          },
+        ],
+      },
+    ];
+
+    renderWith(
+      <OverviewPage
+        overview={b.data.overview}
+        onOpen={() => undefined}
+        pendingCommand={{ text: '查一下桌面大文件', sentAt: '2026-12-06T03:09:59Z', phase: 'thinking', commandId: 'CMD-LIVE-1' }}
+      />,
+      b,
+    );
+
+    // 运行中直接原地展开步骤面板，不缩成单一等待占位
+    const panel = await screen.findByTestId('thinking-panel-CYC-LIVE-1');
+    expect(panel).toHaveTextContent('先列目录看看占用。');
+    expect(panel).toHaveTextContent('path="D:/temp"');
+    expect(panel).toHaveTextContent('12 items');
+    expect(screen.getByTestId('conversation-pending-status')).toBeInTheDocument();
+    expect(screen.queryByTestId('conversation-pending')).toBeNull();
+
+    // 增量追加第二步工具调用并刷新
+    b.data.cycles[0]!.tool_calls = 2;
+    b.data.cycles[0]!.steps.push({
+      at: '2026-12-06T03:10:05Z',
+      phase: 'act',
+      summary: 'read_file ok',
+      tool_call: {
+        tool: 'read_file',
+        ok: true,
+        result_code: 'Ok',
+        args_summary: 'path="D:/temp/report.txt"',
+        result_summary: '420 bytes',
+      },
+    });
+    act(() => {
+      emitJournalAppended(b, 'CYC-LIVE-1');
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('thinking-panel-CYC-LIVE-1')).toHaveTextContent('path="D:/temp/report.txt"');
+    });
+
+    // 周期完成后平滑保持步骤面板展开（不会骤然收起导致页面跳动），且仍可手动点击收起
+    b.data.cycles[0]!.status = 'completed';
+    b.data.cycles[0]!.ended_at = '2026-12-06T03:10:08Z';
+    b.data.cycles[0]!.steps.push({
+      at: '2026-12-06T03:10:07Z',
+      phase: 'reply',
+      summary: '已经查完，最大的是 report.txt。',
+    });
+    act(() => {
+      emitJournalAppended(b, 'CYC-LIVE-1');
+    });
+
+    expect(await screen.findByTestId('conversation-reply-CYC-LIVE-1')).toHaveTextContent('已经查完，最大的是 report.txt。');
+    expect(screen.getByTestId('thinking-panel-CYC-LIVE-1')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByTestId('thinking-toggle-CYC-LIVE-1'));
+    expect(screen.queryByTestId('thinking-panel-CYC-LIVE-1')).toBeNull();
+  });
+
+  it('闹钟左侧显示真实设定时间而非未来唤醒时间，且后续回复排在上一轮闹钟之后', async () => {
+    const b = mock();
+    const alarmAt = '2026-12-06T04:12:00Z'; // +08:00 为 12:12
+    const alarmSetAt = '2026-12-06T03:05:00Z'; // +08:00 为 11:05
+    b.data.overview.next_alarm = {
+      at: alarmAt,
+      set_at: alarmSetAt,
+      cycle_id: 'CYC-ALARM-1',
+      reason: '午休后继续整理',
+    };
+    b.data.cycles = [
+      {
+        cycle_id: 'CYC-AFTER-2',
+        wake_source: 'user_command',
+        wake_detail: '11:33 叫你起来干活',
+        started_at: '2026-12-06T03:33:00Z',
+        ended_at: '2026-12-06T03:33:12Z',
+        status: 'completed',
+        cost_cny: 0.002,
+        tool_calls: 0,
+        alarm_set: null,
+        steps: [{ at: '2026-12-06T03:33:10Z', phase: 'reply', summary: '收到，我现在起来继续干活！' }],
+      },
+      {
+        cycle_id: 'CYC-ALARM-1',
+        wake_source: 'alarm',
+        wake_detail: null,
+        started_at: '2026-12-06T03:04:00Z',
+        ended_at: '2026-12-06T03:05:00Z',
+        status: 'completed',
+        cost_cny: 0.002,
+        tool_calls: 0,
+        alarm_set: {
+          at: alarmAt,
+          set_at: alarmSetAt,
+          cycle_id: 'CYC-ALARM-1',
+          reason: '午休后继续整理',
+        },
+        steps: [{ at: '2026-12-06T03:04:55Z', phase: 'reply', summary: '我先定个闹钟休息一会儿。' }],
+      },
+    ];
+
+    renderWith(<OverviewPage overview={b.data.overview} onOpen={() => undefined} />, b);
+
+    const alarmSection = await screen.findByTestId('alarm-section');
+    const alarmSetTime = screen.getByTestId('alarm-set-time');
+    const firstTurn = screen.getByTestId('conversation-turn-CYC-ALARM-1');
+    const secondTurn = screen.getByTestId('conversation-turn-CYC-AFTER-2');
+
+    // 左侧显示真实设定时间（不是未来唤醒时间 12:12），正文明示下次醒来时间
+    expect(alarmSetTime).toHaveTextContent(formatTime(alarmSetAt).slice(11));
+    expect(alarmSetTime).not.toHaveTextContent(formatTime(alarmAt).slice(11));
+    expect(alarmSection).toHaveTextContent(`下次醒来：${formatTime(alarmAt)}`);
+
+    // DOM 顺序：设定闹钟周期 -> 闹钟卡片 -> 后续唤醒回复（回复在闹钟后面）
+    expect(firstTurn.compareDocumentPosition(alarmSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(alarmSection.compareDocumentPosition(secondTurn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
 });
 
 

@@ -36,6 +36,8 @@ export interface RevealOptions {
   multiline?: boolean;
   /** 路径里全角空格、不换行空格等也标出来（文件名里出现它们通常是为了骗人）；正文里不标。 */
   flagUnusualSpaces?: boolean;
+  /** 多行文本中是否将普通换行（\n / \r\n）渲染为可见的 ↵ 标记（默认 true；公开人设展示等长文可设为 false，仍保留 BiDi/零宽/控制字符转义）。 */
+  showNewlineMarkers?: boolean;
 }
 
 const BIDI = new Set([0x061c, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]);
@@ -117,11 +119,19 @@ export function revealUnsafe(input: string, opts: RevealOptions = {}): RevealRes
     }
     if (kind === 'newline' && opts.multiline) {
       if (cp === 0x0d) continue; // \r：跟着的 \n 会处理；单独的 \r 很少见，直接吞掉也不会造成伪装
-      warnings.add('newline');
-      flush();
-      segments.push({ type: 'marker', codePoint: cp, kind, label: '↵' });
-      segments.push({ type: 'text', text: '\n' });
-      continue;
+      if (opts.showNewlineMarkers === false) {
+        if (cp === 0x0a) {
+          buf += '\n';
+          continue;
+        }
+        // 关闭 ↵ 标记时仅正常渲染标准 \n/\r\n，U+2028/U+2029/U+0085 等异常换行符仍按 ⟦U+XXXX⟧ 可见化
+      } else {
+        warnings.add('newline');
+        flush();
+        segments.push({ type: 'marker', codePoint: cp, kind, label: '↵' });
+        segments.push({ type: 'text', text: '\n' });
+        continue;
+      }
     }
     warnings.add(kind);
     flush();

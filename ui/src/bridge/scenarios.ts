@@ -451,7 +451,7 @@ function baseCycles(now: Date): Cycle[] {
       status: 'completed',
       cost_cny: 0.12,
       tool_calls: 4,
-      alarm_set: { at: iso(minutes(now, 95)), reason: '傍晚整理一下今天的学习笔记' },
+      alarm_set: { at: iso(minutes(now, 95)), set_at: iso(minutes(now, -35)), cycle_id: 'C-0105', reason: '傍晚整理一下今天的学习笔记' },
       steps: [
         { at: iso(minutes(now, -42)), phase: 'wake', summary: '闹钟唤醒' },
         { at: iso(minutes(now, -42)), phase: 'snapshot', summary: '下载目录 37 个文件，桌面 12 个；没有在打游戏' },
@@ -569,7 +569,7 @@ function baseCycles(now: Date): Cycle[] {
       status: 'failed',
       cost_cny: 0.01,
       tool_calls: 1,
-      alarm_set: { at: iso(minutes(now, -840)), reason: '模型接口出错，1 小时后再试' },
+      alarm_set: { at: iso(minutes(now, -840)), set_at: iso(minutes(now, -898)), cycle_id: 'C-0101', reason: '模型接口出错，1 小时后再试' },
       steps: [
         { at: iso(minutes(now, -900)), phase: 'wake', summary: '从睡眠恢复' },
         { at: iso(minutes(now, -899)), phase: 'decide', summary: '模型接口返回 503，降级为规则引擎' },
@@ -680,7 +680,7 @@ function baseOverview(now: Date): Overview {
     generated_at: iso(now),
     life: { state: 'sleeping', game_process: null, safe_mode_reason: null },
     activity_mode: 'full_autonomous',
-    next_alarm: { at: iso(minutes(now, 95)), reason: '傍晚整理一下今天的学习笔记' },
+    next_alarm: { at: iso(minutes(now, 95)), set_at: iso(minutes(now, -35)), cycle_id: 'C-0105', reason: '傍晚整理一下今天的学习笔记' },
     permission: { mode: 'Sandbox', expires_at: null, emergency_stopped: false, integrity_locked: false, lock_reason: null },
     breakers: [],
     spend: baseSpend(),

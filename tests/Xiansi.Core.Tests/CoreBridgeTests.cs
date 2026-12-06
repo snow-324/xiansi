@@ -174,20 +174,72 @@ public sealed class CoreBridgeTests : IDisposable
 
         var lines = outSw.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => Wire.TryParse(l.TrimEnd('\r'))).Where(o => o != null).Select(o => o!).ToList();
 
-        // 1) core_status 包含 next_wake_reason
+        // 1) core_status 包含 next_wake_reason 与 next_wake_set_at / next_wake_cycle_id
         Assert.Contains(lines, m => Wire.Type(m) == Wire.CoreStatus && !string.IsNullOrWhiteSpace(m["next_wake_reason"]?.GetValue<string>()));
+        Assert.Contains(lines, m => Wire.Type(m) == Wire.CoreStatus
+            && !string.IsNullOrWhiteSpace(m["next_wake"]?.GetValue<string>())
+            && !string.IsNullOrWhiteSpace(m["next_wake_set_at"]?.GetValue<string>())
+            && m["next_wake_cycle_id"]?.GetValue<string>() == doneCycle.CycleId);
 
         // 2) journal_appended 推送了完成的周期
         Assert.Contains(lines, m => Wire.Type(m) == Wire.JournalAppended && m["cycle_id"]?.GetValue<string>() == doneCycle.CycleId);
 
-        // 3) core_response 正确响应了 journal.list
+        // 3) core_response 正确响应了 journal.list，且 alarm_set 含 set_at 与 cycle_id
         var jResp = Assert.Single(lines, m => Wire.Type(m) == Wire.CoreResponse && m["id"]?.GetValue<string>() == "req-j1");
         Assert.True(jResp["ok"]!.GetValue<bool>());
         var cyclesArr = jResp["result"]!["cycles"]!.AsArray();
         Assert.Contains(cyclesArr, c => c!["cycle_id"]!.GetValue<string>() == doneCycle.CycleId
             && c["wake_source"]!.GetValue<string>() == "user_command"
-            && c["wake_detail"]!.GetValue<string>() == "删掉旧安装包");
+            && c["wake_detail"]!.GetValue<string>() == "删掉旧安装包"
+            && c["alarm_set"] != null
+            && !string.IsNullOrWhiteSpace(c["alarm_set"]!["set_at"]?.GetValue<string>())
+            && c["alarm_set"]!["cycle_id"]?.GetValue<string>() == doneCycle.CycleId);
         _ = stdinText;
+    }
+
+    [Fact]
+    public async Task CoreRuntime_Start_cancels_stale_recovery_and_superseded_cycle_alarms_and_exposes_status_metadata()
+    {
+        var clock = new ManualTimeProvider(new DateTimeOffset(2026, 12, 6, 3, 0, 0, TimeSpan.Zero));
+        using var db = new CoreDb(Path.Combine(_root, "runtime-clean.db"));
+        var alarms = new AlarmStore(db, clock, AlarmPolicy.Default);
+        var modes = new ModeStore(db, clock);
+        var cycles = new CycleStore(db, clock);
+        using var costStore = new SqliteCostStore(db.Connection, db.SyncLock);
+        var budget = new BudgetController(costStore, clock);
+        var cfgStore = LlmConfigStore.ForCoreDataDir(_root);
+        var llm = new LlmRouter(cfgStore, budget);
+        using var embedder = new OllamaEmbeddingProvider(timeout: TimeSpan.FromMilliseconds(10));
+        var search = new MemorySearchEngine(db, embedder, clock);
+        var coreMem = new CoreMemoryGitStore(Path.Combine(_root, "mem-clean"));
+        var memory = new MemoryStore(db, clock, search, coreMem);
+        var cards = new CardTracker(db, clock);
+        var brain = new BrainDecider(llm, memory, coreMem, cards);
+        var tools = new FakeTools();
+        var power = new FakePower();
+
+        // 模拟遗留数据库状态：旧周期 C-OLD (12:12)、更晚插入的 recovery:、以及真正最新的周期 C-NEW (13:30)
+        var oldAlarm = alarms.Set(TimeSpan.FromMinutes(72), "遗留旧闹钟", cycleId: "C-OLD").Alarm!;
+        clock.Advance(TimeSpan.FromMinutes(5));
+        var recAlarm = alarms.Set(TimeSpan.FromMinutes(10), "recovery: stale restart", cycleId: null).Alarm!;
+        clock.Advance(TimeSpan.FromMinutes(5));
+        var newAlarm = alarms.Set(TimeSpan.FromMinutes(150), "最新周期闹钟", cycleId: "C-NEW").Alarm!;
+
+        using var runtime = new CoreRuntime(db, clock, alarms, modes, cycles,
+            rt => new CycleRunner(cycles, alarms, brain, tools, () => GameVerdict.NotGaming, new NoActiveWork(), clock, abortReason: () => rt.AbortReason),
+            () => GameVerdict.NotGaming);
+
+        runtime.Start("restart", power);
+        await runtime.DrainAsync();
+
+        var only = Assert.Single(alarms.Pending());
+        Assert.Equal(newAlarm.Id, only.Id);
+        Assert.DoesNotContain(alarms.Pending(), a => a.Id == oldAlarm.Id || a.Id == recAlarm.Id);
+
+        var st = runtime.Status;
+        Assert.Equal(newAlarm.Due, st.NextWakeAt);
+        Assert.Equal(newAlarm.SetAt, st.NextWakeSetAt);
+        Assert.Equal("C-NEW", st.NextWakeCycleId);
     }
 
     [Fact]

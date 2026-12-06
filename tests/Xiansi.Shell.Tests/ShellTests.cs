@@ -366,6 +366,25 @@ public sealed class ShellApprovalTests : IDisposable
         await Task.Delay(300, TestContext.Current.CancellationToken);
         Assert.False(_s.Host.View.GuardConnected);
     }
+
+    [Fact]
+    public async Task CoreStatus_updates_next_wake_set_at_and_cycle_id()
+    {
+        _s.Start();
+        _s.Send(Wire.Line(
+            Wire.CoreStatus,
+            ("state", "sleeping"),
+            ("mode", "full_autonomous"),
+            ("next_wake", "2026-12-06T04:12:00.0000000Z"),
+            ("next_wake_reason", "休息后再整理"),
+            ("next_wake_set_at", "2026-12-06T03:05:00.0000000Z"),
+            ("next_wake_cycle_id", "CYC-SHELL-1")));
+
+        Assert.True(await _s.WaitAsync(() => _s.Host.View.NextWakeCycleId == "CYC-SHELL-1"));
+        Assert.Equal("2026-12-06T04:12:00.0000000Z", _s.Host.View.NextWake);
+        Assert.Equal("2026-12-06T03:05:00.0000000Z", _s.Host.View.NextWakeSetAt);
+        Assert.Equal("休息后再整理", _s.Host.View.NextWakeReason);
+    }
 }
 
 /// <summary>界面冒烟自测：窗口放在屏幕外、不激活、不进任务栏；初始化 WebView2 与托盘后自行退出。不对任何窗口做输入。</summary>

@@ -19,7 +19,7 @@ public enum CoreState
     Paused,
 }
 
-public sealed record CoreStatus(CoreState State, ActivityMode Mode, string? GameProcess, DateTimeOffset? NextWakeAt, string? ActiveCycle, int PendingAlarms, bool WakeDeferred, string? PausedCycle, string? NextWakeReason = null);
+public sealed record CoreStatus(CoreState State, ActivityMode Mode, string? GameProcess, DateTimeOffset? NextWakeAt, string? ActiveCycle, int PendingAlarms, bool WakeDeferred, string? PausedCycle, string? NextWakeReason = null, DateTimeOffset? NextWakeSetAt = null, string? NextWakeCycleId = null);
 
 public enum CommandDisposition
 {
@@ -74,6 +74,7 @@ public sealed class CoreRuntime : IDisposable
     private bool _budgetPaused;
     private string? _budgetPauseReason;
     private DateTimeOffset? _recheckAt;
+    private DateTimeOffset? _recheckSetAt;
     private (string Id, string Checkpoint)? _paused;
     private CancellationTokenSource? _cycleCts;
     private string? _abortReason;
@@ -143,6 +144,12 @@ public sealed class CoreRuntime : IDisposable
     {
         _runner = _runnerFactory(this);
         var interrupted = _cycles.MarkInterrupted();
+        if (_alarms.HasNonRecoveryPending())
+        {
+            _alarms.CancelRecoveryPending();
+        }
+
+        _alarms.CancelSupersededCyclePending();
         var rollback = _alarms.DetectRollback(_clock.GetUtcNow());
         var paused = _cycles.PausedCycle();
         lock (_sync)
@@ -150,7 +157,9 @@ public sealed class CoreRuntime : IDisposable
             if (paused is { } p)
             {
                 _paused = (p.CycleId, p.Checkpoint);
-                _recheckAt = _clock.GetUtcNow() + _o.GameRecheck;
+                var now = _clock.GetUtcNow();
+                _recheckSetAt = now;
+                _recheckAt = now + _o.GameRecheck;
             }
 
             if (startReason == "boot")
@@ -210,6 +219,7 @@ public sealed class CoreRuntime : IDisposable
             _commands.Clear();
             _deferred = false;
             _recheckAt = null;
+            _recheckSetAt = null;
             if (_paused is { } p)
             {
                 _cycles.Event(p.Id, "ABORT", "emergency_stop");
@@ -415,7 +425,9 @@ public sealed class CoreRuntime : IDisposable
             {
                 lock (_sync)
                 {
-                    _recheckAt = _clock.GetUtcNow() + _o.GameRecheck;
+                    var now = _clock.GetUtcNow();
+                    _recheckSetAt = now;
+                    _recheckAt = now + _o.GameRecheck;
                 }
 
                 WakeLog("still_yielding", verdict.ToString());
@@ -454,6 +466,7 @@ public sealed class CoreRuntime : IDisposable
                 if (_paused == null)
                 {
                     _recheckAt = null;
+                    _recheckSetAt = null;
                 }
             }
 
@@ -488,7 +501,9 @@ public sealed class CoreRuntime : IDisposable
             lock (_sync)
             {
                 _deferred = true;
-                _recheckAt = _clock.GetUtcNow() + _o.GameRecheck;
+                var now = _clock.GetUtcNow();
+                _recheckSetAt = now;
+                _recheckAt = now + _o.GameRecheck;
             }
 
             WakeLog("deferred", game.ToString(), source);
@@ -509,6 +524,7 @@ public sealed class CoreRuntime : IDisposable
             if (_paused == null)
             {
                 _recheckAt = null;
+                _recheckSetAt = null;
             }
         }
 
@@ -569,13 +585,19 @@ public sealed class CoreRuntime : IDisposable
                 {
                     case CycleStatus.PausedGame:
                         _paused = (o.CycleId, _cycles.PausedCycle()!.Value.Checkpoint);
-                        _recheckAt = _clock.GetUtcNow() + _o.GameRecheck;
+                        var now = _clock.GetUtcNow();
+                        _recheckSetAt = now;
+                        _recheckAt = now + _o.GameRecheck;
                         break;
                     default:
                         if (_paused is { } p && p.Id == o.CycleId)
                         {
                             _paused = null;
-                            _recheckAt = _deferred ? _recheckAt : null;
+                            if (!_deferred)
+                            {
+                                _recheckAt = null;
+                                _recheckSetAt = null;
+                            }
                         }
 
                         break;
@@ -610,19 +632,25 @@ public sealed class CoreRuntime : IDisposable
                 : CoreState.Sleeping;
             DateTimeOffset? next = null;
             string? nextReason = null;
+            DateTimeOffset? nextSetAt = null;
+            string? nextCycleId = null;
             if (ActivityPolicy.Blocks(mode, WakeSource.Alarm) == null && _alarms.NextDue() is { } a)
             {
                 next = a.Due;
                 nextReason = a.Reason;
+                nextSetAt = a.SetAt;
+                nextCycleId = a.CycleId;
             }
 
             if (_recheckAt is { } r && (next == null || r < next))
             {
                 next = r;
                 nextReason = "游戏结束后复查";
+                nextSetAt = _recheckSetAt;
+                nextCycleId = null;
             }
 
-            return new CoreStatus(state, mode, _lastGame.IsGaming ? _lastGame.Process : null, next, _activeCycle, _alarms.Pending().Count, _deferred, _paused?.Id, nextReason);
+            return new CoreStatus(state, mode, _lastGame.IsGaming ? _lastGame.Process : null, next, _activeCycle, _alarms.Pending().Count, _deferred, _paused?.Id, nextReason, nextSetAt, nextCycleId);
         }
     }
 

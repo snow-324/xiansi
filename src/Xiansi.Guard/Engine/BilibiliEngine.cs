@@ -183,21 +183,40 @@ public sealed partial class GuardEngine
         var login = _biliPlatformBrowser.GetLoginStatusAsync(ct).GetAwaiter().GetResult();
         var breaker = _biliBreaker.GetState();
         var isLoggedIn = login.Ok && login.LoggedIn;
+        var loginState = isLoggedIn
+            ? "logged_in"
+            : string.Equals(login.ErrorCode, "login_expired", StringComparison.Ordinal)
+                ? "expired"
+                : "logged_out";
+        var emergencyStopped = IsEmergencyStoppedFast() || LoadMode(null).EmergencyStopped;
+        var (actionsToday, videosUploadedToday) = CountTodayBiliActivity();
+        var lastError = login.Ok
+            ? null
+            : string.IsNullOrWhiteSpace(login.ErrorMessage)
+                ? login.ErrorCode
+                : login.ErrorMessage;
         var body = new JsonObject
         {
             ["enabled"] = true,
             ["logged_in"] = isLoggedIn,
-            ["login_state"] = isLoggedIn ? "logged_in" : "logged_out",
+            ["login_state"] = loginState,
             ["login_check_ok"] = login.Ok,
             ["mid"] = login.Mid,
-            ["uid"] = login.Mid,
+            ["uid"] = login.Mid?.ToString(CultureInfo.InvariantCulture),
             ["username"] = login.Username,
             ["account_name"] = login.Username,
             ["profile_dir"] = login.ProfileDir,
             ["in_cooldown"] = breaker.InCooldown,
             ["cooldown_active"] = breaker.InCooldown,
             ["cooldown_until"] = breaker.CooldownUntil?.ToString("O"),
-            ["cooldown_reason"] = breaker.LastReason,
+            ["cooldown_reason"] = breaker.InCooldown ? breaker.LastReason : null,
+            ["circuit_open"] = breaker.InCooldown,
+            ["circuit_reason"] = breaker.InCooldown ? breaker.LastReason : null,
+            ["emergency_stopped"] = emergencyStopped,
+            ["actions_today"] = actionsToday,
+            ["videos_uploaded_today"] = videosUploadedToday,
+            ["last_error"] = lastError,
+            ["updated_at"] = Now.ToString("O"),
             ["last_risk_reason"] = breaker.LastReason,
             ["last_risk_api_code"] = breaker.LastApiCode,
             ["prepared_drafts_count"] = _preparedBiliDrafts.Count,
@@ -221,13 +240,17 @@ public sealed partial class GuardEngine
             return ToolOutcome.Denied(res.ErrorCode ?? "bili_login_start_failed", res.ErrorMessage);
         }
 
+        var message = string.IsNullOrWhiteSpace(res.SessionHint)
+            ? "已在隔离平台浏览器打开 B 站登录页，请使用小号亲手扫码登录。"
+            : res.SessionHint;
         return ToolOutcome.Ok(new JsonObject
         {
             ["ok"] = true,
             ["started"] = true,
             ["login_state"] = "logging_in",
             ["login_url"] = res.QrUrl,
-            ["message"] = res.SessionHint,
+            ["message"] = message,
+            ["started_at"] = Now.ToString("O"),
             ["qr_url"] = res.QrUrl,
             ["qr_screenshot_path"] = res.QrScreenshotPath,
             ["session_hint"] = res.SessionHint,
@@ -447,9 +470,13 @@ public sealed partial class GuardEngine
         if (approvalMode == BilibiliApprovalMode.Auto)
         {
             var res = _biliPlatformBrowser.PublishDraftAsync(draftId, ct).GetAwaiter().GetResult();
-            return res.Ok
-                ? ToolOutcome.Ok(new JsonObject { ["status"] = "published", ["draft_id"] = draftId, ["bvid"] = res.TargetId, ["resource_url"] = res.ResourceUrl })
-                : ToolOutcome.Denied(res.ErrorCode ?? "bili_publish_failed", res.ErrorMessage);
+            if (!res.Ok)
+            {
+                return ToolOutcome.Denied(res.ErrorCode ?? "bili_publish_failed", res.ErrorMessage);
+            }
+
+            AuditNow("bili_video_published_auto", "guard", new { draft_id = draftId, bvid = res.TargetId, resource_url = res.ResourceUrl });
+            return ToolOutcome.Ok(new JsonObject { ["status"] = "published", ["draft_id"] = draftId, ["bvid"] = res.TargetId, ["resource_url"] = res.ResourceUrl });
         }
 
         var preview = new JsonObject
@@ -469,11 +496,16 @@ public sealed partial class GuardEngine
             ["black_frame_ratio"] = draft.BlackFrameRatio,
         };
 
+        var videoExists = File.Exists(draft.VideoPath);
+        var videoSize = videoExists ? new FileInfo(draft.VideoPath).Length : 0L;
+        var summary = BuildBiliPublishSummaryFromPreview(preview, draft.VideoPath, videoExists, videoSize);
+
         var payload = new JsonObject
         {
             ["method"] = BilibiliPolicy.MethodVideoPublish,
             ["draft_id"] = draft.DraftId,
             ["preview"] = preview.DeepClone(),
+            ["summary"] = summary,
         };
 
         var reason = a.OptStr("reason") ?? $"公开发布 B 站视频投稿：{draft.Title}";
@@ -568,43 +600,126 @@ public sealed partial class GuardEngine
         return card.Id;
     }
 
-    /// <summary>在 _gate 锁外执行已获主人批准的 B 站审批卡片（bili.video.publish / bili.coin）。</summary>
-    private ToolOutcome ApproveBilibiliCardOutsideGate(CardRow initialCard, IReadOnlyDictionary<string, JsonElement>? rawArgs)
+    /// <summary>在 _gate 锁外执行已获主人批准的 B 站审批卡片（cards.confirm 路径）。</summary>
+    private ToolOutcome ApproveBilibiliCardOutsideGate(CardRow initialCard, IReadOnlyDictionary<string, JsonElement>? rawArgs) =>
+        ExecuteBilibiliCardOutsideGateCore(initialCard.Id, "cards.confirm", rawArgs, publishRpcShape: false, expectedDraftId: null);
+
+    /// <summary>在 _gate 锁外处理控制台 <c>bili.video.publish</c> 审批卡片的批准发布或拒绝。</summary>
+    private ToolOutcome ApproveBiliVideoPublishOutsideGate(IReadOnlyDictionary<string, JsonElement>? rawArgs)
+    {
+        var a = new ToolArgs(rawArgs);
+        var cardId = a.OptStr("card_id");
+        var draftId = a.OptStr("draft_id");
+        var action = a.OptStr("action") ?? "approve";
+        var reason = a.OptStr("reason");
+
+        if (cardId == null && draftId == null)
+        {
+            return FinalizeApprovalAudit("bili.video.publish", rawArgs, ToolOutcome.Denied("invalid_args", "card_id or draft_id is required"));
+        }
+
+        if ((cardId != null && (string.IsNullOrWhiteSpace(cardId) || cardId.Any(char.IsControl)))
+            || (draftId != null && (string.IsNullOrWhiteSpace(draftId) || draftId.Any(char.IsControl)))
+            || (reason != null && reason.Any(char.IsControl)))
+        {
+            return FinalizeApprovalAudit("bili.video.publish", rawArgs, ToolOutcome.Denied("invalid_args", "invalid card_id, draft_id or reason"));
+        }
+
+        if (action == "reject")
+        {
+            lock (_gate)
+            {
+                var (card, payloadDraftId, resolveErr) = ResolveBiliPublishCardUnderGate(cardId, draftId);
+                if (resolveErr != null)
+                {
+                    return FinalizeApprovalAudit("bili.video.publish", rawArgs, resolveErr);
+                }
+
+                var step = CardMachine.Next(card!.State, card.Location, card.Action, CardEvent.Reject, card.IsDir, CardKind.Escalation);
+                if (step == null)
+                {
+                    return FinalizeApprovalAudit("bili.video.publish", rawArgs, ToolOutcome.Denied("invalid_transition", card.State.ToString()));
+                }
+
+                var done = card with { State = step.State, Action = step.Action };
+                using var tx = _db.Begin();
+                UpdateCard(tx, done);
+                Decide(tx, done, CardEvent.Reject.ToString(), ShellActor, step.State.ToString());
+                _audit.Append(tx, "bili_card_reject", ShellActor, new { card_id = done.Id, origin = done.Origin, draft_id = payloadDraftId, reason });
+                tx.Commit();
+                _audit.FlushAnchor();
+
+                return FinalizeApprovalAudit("bili.video.publish", rawArgs, ToolOutcome.Ok(new JsonObject
+                {
+                    ["status"] = "rejected",
+                    ["card_state"] = done.State.ToString(),
+                    ["card_id"] = done.Id,
+                    ["draft_id"] = payloadDraftId,
+                    ["message"] = "已拒绝发布，视频保留在草稿箱。",
+                }));
+            }
+        }
+
+        return ExecuteBilibiliCardOutsideGateCore(cardId, "bili.video.publish", rawArgs, publishRpcShape: true, expectedDraftId: draftId);
+    }
+
+    private ToolOutcome ExecuteBilibiliCardOutsideGateCore(
+        string? cardId,
+        string auditMethod,
+        IReadOnlyDictionary<string, JsonElement>? rawArgs,
+        bool publishRpcShape,
+        string? expectedDraftId)
     {
         CardRow executing;
         string origin;
         string payloadJson;
+        string? payloadDraftId = null;
         CancellationToken stopToken;
 
         lock (_gate)
         {
-            var card = LoadCard(initialCard.Id);
-            if (card == null)
+            CardRow? card;
+            if (publishRpcShape)
             {
-                return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied("card_not_found"));
+                var resolved = ResolveBiliPublishCardUnderGate(cardId, expectedDraftId);
+                if (resolved.Error != null)
+                {
+                    return FinalizeApprovalAudit(auditMethod, rawArgs, resolved.Error);
+                }
+
+                card = resolved.Card!;
+                payloadDraftId = resolved.PayloadDraftId;
+            }
+            else
+            {
+                card = cardId != null ? LoadCard(cardId) : null;
+                if (card == null)
+                {
+                    return FinalizeApprovalAudit(auditMethod, rawArgs, ToolOutcome.Denied("card_not_found"));
+                }
             }
 
             var step = CardMachine.Next(card.State, card.Location, card.Action, CardEvent.Confirm, card.IsDir, CardKind.Escalation);
             if (step == null)
             {
-                return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied("invalid_state", card.State.ToString()));
+                return FinalizeApprovalAudit(auditMethod, rawArgs, ToolOutcome.Denied("invalid_transition", card.State.ToString()));
             }
 
             if (IsEmergencyStoppedFast())
             {
-                return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied(ModeMachine.Stopped));
+                return FinalizeApprovalAudit(auditMethod, rawArgs, ToolOutcome.Denied(ModeMachine.Stopped));
             }
 
             var mode = TickMode();
             if (ModeMachine.BlockReason(mode) is { } block)
             {
-                return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied(block));
+                return FinalizeApprovalAudit(auditMethod, rawArgs, ToolOutcome.Denied(block));
             }
 
             var cooldown = _biliBreaker.Check();
             if (cooldown.Blocked)
             {
-                return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Denied(cooldown.Code, "Bilibili risk-control cooldown active"));
+                return FinalizeApprovalAudit(auditMethod, rawArgs, ToolOutcome.Denied(cooldown.Code, "Bilibili risk-control cooldown active"));
             }
 
             origin = card.Origin;
@@ -628,6 +743,7 @@ public sealed partial class GuardEngine
             if (origin == BiliOriginVideoPublish)
             {
                 var draftId = root.GetProperty("draft_id").GetString()!;
+                payloadDraftId ??= draftId;
                 actionResult = _biliPlatformBrowser.PublishDraftAsync(draftId, stopToken).GetAwaiter().GetResult();
             }
             else
@@ -680,21 +796,261 @@ public sealed partial class GuardEngine
                 var denied = ToolOutcome.Denied(actionResult.ErrorCode ?? "bili_exec_failed", actionResult.ErrorMessage);
                 denied.Body["card_id"] = done.Id;
                 denied.Body["status"] = done.State.ToString();
-                return FinalizeApprovalAudit("cards.confirm", rawArgs, denied);
+                if (publishRpcShape)
+                {
+                    denied.Body["draft_id"] = payloadDraftId;
+                }
+
+                return FinalizeApprovalAudit(auditMethod, rawArgs, denied);
+            }
+
+            if (publishRpcShape)
+            {
+                return FinalizeApprovalAudit(auditMethod, rawArgs, ToolOutcome.Ok(new JsonObject
+                {
+                    ["status"] = "published",
+                    ["card_state"] = done.State.ToString(),
+                    ["bvid"] = actionResult.TargetId,
+                    ["target_id"] = actionResult.TargetId,
+                    ["resource_url"] = actionResult.ResourceUrl,
+                    ["draft_id"] = payloadDraftId,
+                    ["card_id"] = done.Id,
+                    ["published_at"] = Now.ToString("O"),
+                    ["message"] = "视频已批准并提交发布。",
+                    ["result"] = resultObj,
+                }));
             }
 
             var body = done.ToJson();
             body["status"] = done.State.ToString();
             body["result"] = resultObj;
-            return FinalizeApprovalAudit("cards.confirm", rawArgs, ToolOutcome.Ok(body));
+            return FinalizeApprovalAudit(auditMethod, rawArgs, ToolOutcome.Ok(body));
         }
+    }
+
+    private (CardRow? Card, string? PayloadDraftId, ToolOutcome? Error) ResolveBiliPublishCardUnderGate(string? cardId, string? expectedDraftId)
+    {
+        CardRow? card;
+        if (cardId != null)
+        {
+            card = LoadCard(cardId);
+        }
+        else
+        {
+            var candidates = LoadCards("kind='escalation' AND origin=$o", ("$o", BiliOriginVideoPublish));
+            card = candidates.FirstOrDefault(c => c.State == CardState.Pending && string.Equals(ExtractDraftIdFromPayload(c.Payload), expectedDraftId, StringComparison.Ordinal))
+                ?? candidates.LastOrDefault(c => string.Equals(ExtractDraftIdFromPayload(c.Payload), expectedDraftId, StringComparison.Ordinal));
+        }
+
+        if (card == null)
+        {
+            return (null, null, ToolOutcome.Denied("card_not_found"));
+        }
+
+        if (card.Kind != CardKind.Escalation || !string.Equals(card.Origin, BiliOriginVideoPublish, StringComparison.Ordinal))
+        {
+            return (null, null, ToolOutcome.Denied("invalid_card_origin", "card is not a bili.video.publish approval card"));
+        }
+
+        var payloadDraftId = ExtractDraftIdFromPayload(card.Payload);
+        if (string.IsNullOrWhiteSpace(payloadDraftId))
+        {
+            return (null, null, ToolOutcome.Denied("invalid_card_payload", "card payload missing draft_id"));
+        }
+
+        if (expectedDraftId != null && !string.Equals(expectedDraftId, payloadDraftId, StringComparison.Ordinal))
+        {
+            return (null, null, ToolOutcome.Denied("draft_id_mismatch", "draft_id does not match card payload"));
+        }
+
+        return (card, payloadDraftId, null);
+    }
+
+    private static string? ExtractDraftIdFromPayload(string? payloadJson)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            return doc.RootElement.TryGetProperty("draft_id", out var dEl) && dEl.ValueKind == JsonValueKind.String
+                ? dEl.GetString()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    internal static JsonObject BuildBiliPublishSummaryFromPreview(JsonObject preview, string? videoPath = null, bool videoExists = false, long videoSize = 0)
+    {
+        var targets = new JsonArray();
+        if (!string.IsNullOrWhiteSpace(videoPath))
+        {
+            targets.Add(new JsonObject
+            {
+                ["arg"] = "video_path",
+                ["path"] = videoPath,
+                ["zone"] = nameof(Zone.Z3Free),
+                ["exists"] = videoExists,
+                ["is_dir"] = false,
+                ["size"] = videoSize,
+            });
+        }
+
+        var duration = preview["duration_seconds"] is JsonValue dv && dv.TryGetValue<double>(out var dur) ? dur : 0;
+        var width = preview["width"] is JsonValue wv && wv.TryGetValue<int>(out var w) ? w : 0;
+        var height = preview["height"] is JsonValue hv && hv.TryGetValue<int>(out var h) ? h : 0;
+        var blackRatio = preview["black_frame_ratio"] is JsonValue bv && bv.TryGetValue<double>(out var br) ? br : 0;
+
+        return new JsonObject
+        {
+            ["tool"] = BilibiliPolicy.MethodVideoPublish,
+            ["targets"] = targets,
+            ["consequences"] = new JsonArray(),
+            ["video_title"] = preview["title"]?.DeepClone(),
+            ["video_description"] = preview["description"]?.DeepClone(),
+            ["video_tags"] = preview["tags"]?.DeepClone() ?? new JsonArray(),
+            ["ai_disclosure_checked"] = preview["ai_disclosure_verified"]?.GetValue<bool>() ?? true,
+            ["ai_disclosure_screenshot"] = preview["ai_disclosure_screenshot"]?.DeepClone(),
+            ["quality_frames"] = preview["sampled_frames"]?.DeepClone() ?? new JsonArray(),
+            ["quality_summary"] = string.Format(CultureInfo.InvariantCulture, "时长 {0:F1}s · {1}x{2} · 黑帧率 {3:P1}", duration, width, height, blackRatio),
+            ["draft_id"] = preview["draft_id"]?.DeepClone(),
+            ["draft_url"] = preview["draft_url"]?.DeepClone(),
+        };
+    }
+
+    private (int ActionsToday, int VideosUploadedToday) CountTodayBiliActivity()
+    {
+        var localNow = Now.ToLocalTime();
+        var localMidnight = new DateTimeOffset(localNow.Date, localNow.Offset);
+        var cutoff = GuardDb.Ts(localMidnight);
+        var rows = _db.Query(
+            "SELECT kind, payload FROM audit WHERE at >= $c AND kind IN ('tool', 'bili_card_confirm_done', 'bili_video_published_auto')",
+            r => (Kind: r.GetString(0), Payload: r.GetString(1)),
+            null,
+            ("$c", cutoff));
+
+        var actions = 0;
+        var uploads = 0;
+        foreach (var (kind, payload) in rows)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(payload);
+                var root = doc.RootElement;
+                if (kind == "bili_video_published_auto")
+                {
+                    uploads++;
+                    continue;
+                }
+
+                if (!root.TryGetProperty("ok", out var okEl) || okEl.ValueKind != JsonValueKind.True)
+                {
+                    continue;
+                }
+
+                if (kind == "tool")
+                {
+                    var tool = root.TryGetProperty("tool", out var tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() : null;
+                    if (tool is BilibiliPolicy.MethodLike or BilibiliPolicy.MethodFollow or BilibiliPolicy.MethodCommentPost or BilibiliPolicy.MethodDynamicPost)
+                    {
+                        actions++;
+                    }
+                }
+                else if (kind == "bili_card_confirm_done")
+                {
+                    var origin = root.TryGetProperty("origin", out var oEl) && oEl.ValueKind == JsonValueKind.String ? oEl.GetString() : null;
+                    if (origin == BiliOriginCoin)
+                    {
+                        actions++;
+                    }
+                    else if (origin == BiliOriginVideoPublish)
+                    {
+                        uploads++;
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        return (actions, uploads);
     }
 
     // ------------------------------------------------------------------ Shell 侧管理方法（与 Brain 工具名严格隔离）
 
+    private ToolOutcome ApproveBiliStatusOutsideGate(string method, IReadOnlyDictionary<string, JsonElement>? rawArgs)
+    {
+        CancellationToken stopToken;
+        lock (_gate)
+        {
+            stopToken = EmergencyStopToken;
+        }
+
+        ToolOutcome outcome;
+        try
+        {
+            outcome = ExecuteBiliStatus(stopToken);
+        }
+        catch (OperationCanceledException)
+        {
+            outcome = ToolOutcome.Denied(IsEmergencyStoppedFast() ? ModeMachine.Stopped : CancellationCode);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or JsonException)
+        {
+            outcome = ToolOutcome.Denied("bili_internal_error", ex.Message);
+        }
+
+        return FinalizeApprovalAudit(method, rawArgs, outcome);
+    }
+
+    private ToolOutcome ApproveBiliLoginStartOutsideGate(string method, IReadOnlyDictionary<string, JsonElement>? rawArgs)
+    {
+        CancellationToken stopToken;
+        lock (_gate)
+        {
+            if (IsEmergencyStoppedFast())
+            {
+                return FinalizeApprovalAudit(method, rawArgs, ToolOutcome.Denied(ModeMachine.Stopped, "紧急停止中，已暂停启动登录浏览器"));
+            }
+
+            var mode = TickMode();
+            if (ModeMachine.BlockReason(mode) is { } block)
+            {
+                return FinalizeApprovalAudit(method, rawArgs, ToolOutcome.Denied(block));
+            }
+
+            stopToken = EmergencyStopToken;
+        }
+
+        ToolOutcome outcome;
+        try
+        {
+            outcome = ExecuteBiliLoginStart(stopToken);
+        }
+        catch (OperationCanceledException)
+        {
+            outcome = ToolOutcome.Denied(IsEmergencyStoppedFast() ? ModeMachine.Stopped : CancellationCode);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or JsonException)
+        {
+            outcome = ToolOutcome.Denied("bili_login_start_failed", ex.Message);
+        }
+
+        return FinalizeApprovalAudit(method, rawArgs, outcome);
+    }
+
     private ToolOutcome ApBiliChannelStatus() => ExecuteBiliStatus(CancellationToken.None);
 
     private ToolOutcome ApBiliChannelLoginStart() => ExecuteBiliLoginStart(CancellationToken.None);
+
+    private ToolOutcome ApBiliVideoPublish(ToolArgs a) => ToolOutcome.Denied("internal_error", "bili.video.publish must run outside gate");
 
     private ToolOutcome ApBiliChannelResetCooldown()
     {

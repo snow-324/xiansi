@@ -98,7 +98,20 @@ public sealed record CardRow
         try
         {
             var root = JsonNode.Parse(payloadJson)?.AsObject();
-            if (root == null || root["summary"] is not JsonObject rawSummary)
+            if (root == null)
+            {
+                return null;
+            }
+
+            var rawSummary = root["summary"] as JsonObject;
+            if (rawSummary == null
+                && string.Equals(root["method"]?.GetValue<string>(), Policy.Bilibili.BilibiliPolicy.MethodVideoPublish, StringComparison.Ordinal)
+                && root["preview"] is JsonObject preview)
+            {
+                rawSummary = GuardEngine.BuildBiliPublishSummaryFromPreview(preview);
+            }
+
+            if (rawSummary == null)
             {
                 return null;
             }

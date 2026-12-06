@@ -2335,7 +2335,7 @@ public static partial class BridgeValidator
 
     private static string? ValidateMemoryStagedList(JsonElement p)
     {
-        if (CheckAllowedKeys(p, "limit", "status") is { } extra)
+        if (CheckAllowedKeys(p, "limit", "status", "platform", "origin") is { } extra)
         {
             return extra;
         }
@@ -2354,6 +2354,23 @@ public static partial class BridgeValidator
                 || stElem.GetString() is not ("pending" or "approved" or "rejected" or "all"))
             {
                 return "status 必须是 pending、approved、rejected 或 all";
+            }
+        }
+
+        if (p.TryGetProperty("platform", out _))
+        {
+            if (!TryGetNonEmptyString(p, "platform", 1, 64, out var plat) || plat.Any(char.IsControl))
+            {
+                return "platform 必须是 1–64 字的无控制字符非空字符串";
+            }
+        }
+
+        if (p.TryGetProperty("origin", out var origElem))
+        {
+            if (origElem.ValueKind != JsonValueKind.String
+                || origElem.GetString() is not ("all" or "external_social" or "local_reflection"))
+            {
+                return "origin 必须是 all、external_social 或 local_reflection";
             }
         }
 

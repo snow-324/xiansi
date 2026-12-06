@@ -508,4 +508,243 @@ public sealed class BilibiliGuardEngineTests
         var ratio = ProcessMediaProbeRunner.ComputeBlackFrameRatio(stderr, 100.0);
         Assert.Equal(0.10, ratio, 4);
     }
+
+    [Fact]
+    public void ConsoleAlignedApproval_Status_And_LoginStart_Expose_FullContract_And_Enforce_Security()
+    {
+        using var g = new BiliGuardFixture();
+        g.Transport.Handler = (action, _, _) => action switch
+        {
+            "login_status" => JsonDocument.Parse("""{"ok":true,"logged_in":true,"mid":10086,"username":"xiansi_bot"}"""),
+            "login_start" => JsonDocument.Parse("""{"ok":true,"qr_url":"https://passport.bilibili.com/login","qr_screenshot_path":"qr.png"}"""),
+            _ => JsonDocument.Parse("""{"ok":true}"""),
+        };
+
+        var st = g.Ap("bili.status");
+        Assert.False(st.IsError, st.Body.ToJsonString());
+        var stObj = st.Body;
+        Assert.True(stObj["enabled"]!.GetValue<bool>());
+        Assert.True(stObj["logged_in"]!.GetValue<bool>());
+        Assert.Equal("logged_in", stObj["login_state"]!.GetValue<string>());
+        Assert.Equal("xiansi_bot", stObj["account_name"]!.GetValue<string>());
+        Assert.Equal("10086", stObj["uid"]!.GetValue<string>());
+        Assert.False(stObj["cooldown_active"]!.GetValue<bool>());
+        Assert.False(stObj["circuit_open"]!.GetValue<bool>());
+        Assert.False(stObj["emergency_stopped"]!.GetValue<bool>());
+        Assert.Null(stObj["cooldown_until"]);
+        Assert.Null(stObj["cooldown_reason"]);
+        Assert.Null(stObj["circuit_reason"]);
+        Assert.Null(stObj["last_error"]);
+        Assert.Equal(0, stObj["actions_today"]!.GetValue<int>());
+        Assert.Equal(0, stObj["videos_uploaded_today"]!.GetValue<int>());
+        Assert.False(string.IsNullOrWhiteSpace(stObj["updated_at"]!.GetValue<string>()));
+
+        // Extra unknown arg is strictly rejected
+        var badStatus = g.Ap("bili.status", ("unexpected", "1"));
+        Assert.True(badStatus.IsError);
+        Assert.Equal("invalid_args", badStatus.Code);
+
+        // Login start returns started_at and fallback non-empty Chinese message
+        var login = g.Ap("bili.login.start");
+        Assert.False(login.IsError, login.Body.ToJsonString());
+        Assert.True(login.Body["started"]!.GetValue<bool>());
+        Assert.Equal("logging_in", login.Body["login_state"]!.GetValue<string>());
+        Assert.False(string.IsNullOrWhiteSpace(login.Body["started_at"]!.GetValue<string>()));
+        Assert.False(string.IsNullOrWhiteSpace(login.Body["message"]!.GetValue<string>()));
+
+        var badLogin = g.Ap("bili.login.start", ("extra", "nope"));
+        Assert.True(badLogin.IsError);
+        Assert.Equal("invalid_args", badLogin.Code);
+
+        // Browser failure surfaces last_error cleanly
+        g.Transport.Handler = (action, _, _) => action switch
+        {
+            "login_status" => JsonDocument.Parse("""{"ok":false,"error_code":"playwright_worker_not_configured","error_message":"worker 未配置"}"""),
+            _ => JsonDocument.Parse("""{"ok":true}"""),
+        };
+        var stErr = g.Ap("bili.status");
+        Assert.False(stErr.IsError);
+        Assert.False(stErr.Body["logged_in"]!.GetValue<bool>());
+        Assert.Equal("worker 未配置", stErr.Body["last_error"]!.GetValue<string>());
+
+        // Emergency stop blocks bili.login.start while bili.status remains readable with emergency_stopped=true
+        var stopRes = g.Ap("emergency.stop");
+        Assert.False(stopRes.IsError);
+        var stStopped = g.Ap("bili.status");
+        Assert.False(stStopped.IsError);
+        Assert.True(stStopped.Body["emergency_stopped"]!.GetValue<bool>());
+
+        var blockedLogin = g.Ap("bili.login.start");
+        Assert.True(blockedLogin.IsError);
+        Assert.Equal("emergency_stopped", blockedLogin.Code);
+
+        Assert.False(g.Ap("emergency.resume").IsError);
+    }
+
+    [Fact]
+    public void ConsoleAlignedApproval_VideoPublish_Approve_And_Reject_Closure_And_Adversarial_Guards()
+    {
+        using var g = new BiliGuardFixture();
+        var evPath = Path.Combine(g.Playground, "ev.png");
+        File.WriteAllBytes(evPath, new byte[] { 1, 2, 3, 4 });
+
+        g.Transport.Handler = (action, _, _) => action switch
+        {
+            "upload_draft" => JsonDocument.Parse(
+                JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    draft_id = "draft_console_1",
+                    draft_url = "https://member.bilibili.com/platform/upload/video/frame?draft=draft_console_1",
+                    ai_disclosure_found = true,
+                    ai_disclosure_checked = true,
+                    ai_disclosure_screenshot_path = evPath,
+                    ai_disclosure_screenshot_bytes = 4096,
+                })),
+            "publish_draft" => JsonDocument.Parse(
+                """{"ok":true,"target_id":"BV1console01","resource_url":"https://www.bilibili.com/video/BV1console01"}"""),
+            _ => JsonDocument.Parse("""{"ok":true}"""),
+        };
+
+        var videoFile = Path.Combine(g.Playground, "demo.mp4");
+        File.WriteAllBytes(videoFile, new byte[] { 0, 0, 0, 1 });
+
+        var draftRes = g.Call(
+            "bili.video.prepare_draft",
+            ("video_path", videoFile),
+            ("title", "测试视频标题"),
+            ("description", "测试视频简介"),
+            ("tags", new[] { "闲思", "测试" }));
+        Assert.False(draftRes.IsError, draftRes.Body.ToJsonString());
+        var draftId = draftRes.Body["draft_id"]!.GetValue<string>();
+
+        g.Clock.Advance(TimeSpan.FromSeconds(10));
+
+        // Brain MCP call creates pending publish approval card in Confirm mode
+        var pubCardRes = g.Call("bili.video.publish", ("draft_id", draftId), ("reason", "待主人批准发布"));
+        Assert.False(pubCardRes.IsError, pubCardRes.Body.ToJsonString());
+        Assert.Equal("pending_approval", pubCardRes.Body["status"]!.GetValue<string>());
+        var cardId = pubCardRes.Body["card_id"]!.GetValue<string>();
+
+        // Verify cards.list / CardRow.ToJson exposes action summary fields directly for Console UI
+        var listRes = g.Ap("cards.list");
+        Assert.False(listRes.IsError);
+        var cardJson = listRes.Body["cards"]!.AsArray()
+            .Select(n => n!.AsObject())
+            .First(c => c["card_id"]!.GetValue<string>() == cardId);
+        Assert.Equal("bili:video_publish", cardJson["origin"]!.GetValue<string>());
+        var actionObj = cardJson["action"]!.AsObject();
+        Assert.Equal("bili.video.publish", actionObj["tool"]!.GetValue<string>());
+        Assert.Equal(draftId, actionObj["draft_id"]!.GetValue<string>());
+        Assert.Equal("测试视频标题", actionObj["video_title"]!.GetValue<string>());
+        Assert.Equal("测试视频简介", actionObj["video_description"]!.GetValue<string>());
+        Assert.True(actionObj["ai_disclosure_checked"]!.GetValue<bool>());
+        Assert.NotNull(actionObj["consequences"]);
+
+        // Adversarial: Brain MCP cannot spoof approval arguments or reset cooldown
+        var spoofBrainApprove = g.Call("bili.video.publish", ("card_id", cardId), ("action", "approve"));
+        Assert.True(spoofBrainApprove.IsError);
+        Assert.Equal("invalid_args", spoofBrainApprove.Code);
+
+        var unknownReset = g.Call("bili.channel.reset_cooldown");
+        Assert.True(unknownReset.IsError);
+        Assert.Equal("unknown_tool", unknownReset.Code);
+
+        // Adversarial: missing IDs / control chars / wrong draft_id / wrong card origin
+        var missingIds = g.Ap("bili.video.publish", ("action", "approve"));
+        Assert.True(missingIds.IsError);
+        Assert.Equal("invalid_args", missingIds.Code);
+
+        var badChars = g.Ap("bili.video.publish", ("card_id", cardId + "\u0007"), ("action", "approve"));
+        Assert.True(badChars.IsError);
+        Assert.Equal("invalid_args", badChars.Code);
+
+        var mismatch = g.Ap("bili.video.publish", ("card_id", cardId), ("draft_id", "DRAFT-WRONG"), ("action", "approve"));
+        Assert.True(mismatch.IsError);
+        Assert.Equal("draft_id_mismatch", mismatch.Code);
+
+        // Create an unrelated bili:coin card to verify invalid_card_origin
+        g.Clock.Advance(TimeSpan.FromSeconds(10));
+        var coinRes = g.Call("bili.coin", ("bvid", "BV1xx411c7mD"), ("count", 1), ("also_like", false));
+        Assert.False(coinRes.IsError, coinRes.Body.ToJsonString());
+        var coinCardId = coinRes.Body["card_id"]!.GetValue<string>();
+        var wrongOrigin = g.Ap("bili.video.publish", ("card_id", coinCardId), ("action", "approve"));
+        Assert.True(wrongOrigin.IsError);
+        Assert.Equal("invalid_card_origin", wrongOrigin.Code);
+
+        // Happy path: approve by card_id + draft_id
+        var approveRes = g.Ap("bili.video.publish", ("card_id", cardId), ("draft_id", draftId), ("action", "approve"));
+        Assert.False(approveRes.IsError, approveRes.Body.ToJsonString());
+        Assert.Equal("published", approveRes.Body["status"]!.GetValue<string>());
+        Assert.Equal("BV1console01", approveRes.Body["bvid"]!.GetValue<string>());
+        Assert.Equal(cardId, approveRes.Body["card_id"]!.GetValue<string>());
+        Assert.Equal(draftId, approveRes.Body["draft_id"]!.GetValue<string>());
+
+        // Replay must fail with invalid_transition
+        var replayRes = g.Ap("bili.video.publish", ("card_id", cardId), ("draft_id", draftId), ("action", "approve"));
+        Assert.True(replayRes.IsError);
+        Assert.Equal("invalid_transition", replayRes.Code);
+
+        // Status reflects videos_uploaded_today == 1
+        var afterStatus = g.Ap("bili.status");
+        Assert.False(afterStatus.IsError);
+        Assert.Equal(1, afterStatus.Body["videos_uploaded_today"]!.GetValue<int>());
+
+        // Second draft -> cooldown & reject by draft_id alone
+        g.Clock.Advance(TimeSpan.FromSeconds(10));
+        var nextUploadCount = 2;
+        g.Transport.Handler = (action, _, _) => action switch
+        {
+            "upload_draft" => JsonDocument.Parse(
+                JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    draft_id = $"draft_console_{nextUploadCount}",
+                    draft_url = $"https://member.bilibili.com/platform/upload/video/frame?draft=draft_console_{nextUploadCount}",
+                    ai_disclosure_found = true,
+                    ai_disclosure_checked = true,
+                    ai_disclosure_screenshot_path = evPath,
+                    ai_disclosure_screenshot_bytes = 4096,
+                })),
+            _ => JsonDocument.Parse("""{"ok":true}"""),
+        };
+
+        var draft2Res = g.Call(
+            "bili.video.prepare_draft",
+            ("video_path", videoFile),
+            ("title", "第二个测试视频"),
+            ("description", "将被拒绝"),
+            ("tags", new[] { "测试" }));
+        Assert.False(draft2Res.IsError, draft2Res.Body.ToJsonString());
+        var draftId2 = draft2Res.Body["draft_id"]!.GetValue<string>();
+
+        g.Clock.Advance(TimeSpan.FromSeconds(10));
+        var pubCard2 = g.Call("bili.video.publish", ("draft_id", draftId2));
+        Assert.False(pubCard2.IsError);
+        var cardId2 = pubCard2.Body["card_id"]!.GetValue<string>();
+
+        // Circuit breaker cooldown blocks publish approval until reset, while bili.status exposes circuit_open/cooldown_active
+        g.Breaker.Trip("geetest slider", -352);
+        var stCooldown = g.Ap("bili.status");
+        Assert.False(stCooldown.IsError);
+        Assert.True(stCooldown.Body["cooldown_active"]!.GetValue<bool>());
+        Assert.True(stCooldown.Body["circuit_open"]!.GetValue<bool>());
+        Assert.Contains("geetest", stCooldown.Body["cooldown_reason"]!.GetValue<string>());
+        Assert.Contains("geetest", stCooldown.Body["circuit_reason"]!.GetValue<string>());
+
+        var cooldownBlocked = g.Ap("bili.video.publish", ("card_id", cardId2), ("action", "approve"));
+        Assert.True(cooldownBlocked.IsError);
+        Assert.Equal("bili_risk_cooldown", cooldownBlocked.Code);
+        g.Breaker.Reset();
+
+        // Reject by draft_id alone succeeds and replay fails with invalid_transition
+        var rejectRes = g.Ap("bili.video.publish", ("draft_id", draftId2), ("action", "reject"), ("reason", "测试拒绝"));
+        Assert.False(rejectRes.IsError, rejectRes.Body.ToJsonString());
+        Assert.Equal("rejected", rejectRes.Body["status"]!.GetValue<string>());
+        Assert.Equal(cardId2, rejectRes.Body["card_id"]!.GetValue<string>());
+
+        var replayReject = g.Ap("bili.video.publish", ("card_id", cardId2), ("action", "reject"));
+        Assert.True(replayReject.IsError);
+        Assert.Equal("invalid_transition", replayReject.Code);
+    }
 }

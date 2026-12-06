@@ -43,4 +43,23 @@ describe('不可信文字可见化（RT-14）', () => {
   it('HTML 只是字符，不做任何处理', () => {
     expect(revealToPlain('<img src=x onerror=alert(1)>')).toBe('<img src=x onerror=alert(1)>');
   });
+
+  it('showNewlineMarkers=false 时多行模式去掉 ↵ 但仍保留其他隐藏/控制字符防护', () => {
+    const plain = '第一行\r\n第二行\n第三行';
+    expect(revealToPlain(plain, { multiline: true, showNewlineMarkers: false })).toBe('第一行\n第二行\n第三行');
+    expect(revealUnsafe(plain, { multiline: true, showNewlineMarkers: false }).warnings).not.toContain('newline');
+
+    const sneaky = '正文\n\u200B零宽\u202E反转\u0007响铃\u2028分节⟦U+202E⟧';
+    expect(
+      revealToPlain(sneaky, {
+        multiline: true,
+        showNewlineMarkers: false,
+      }),
+    ).toBe('正文\n⟦U+200B⟧零宽⟦U+202E⟧反转⟦U+0007⟧响铃⟦U+2028⟧分节⟦U+202E⟧');
+    expect(revealUnsafe(sneaky, { multiline: true, showNewlineMarkers: false }).warnings).toEqual(
+      expect.arrayContaining(['zero_width', 'bidi', 'control', 'newline']),
+    );
+    // 默认 multiline 仍保持 ↵ 标记，不破坏审批卡片单测
+    expect(revealToPlain('a\nb', { multiline: true })).toBe('a↵\nb');
+  });
 });

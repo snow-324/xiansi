@@ -161,6 +161,63 @@ public sealed class AlarmTests : IDisposable
         Assert.Null(_r.Alarms.DetectRollback(_r.Clock.GetUtcNow()));
         Assert.NotNull(_r.Db.GetMeta("last_seen_utc"));
     }
+
+    [Fact]
+    public void Set_with_CycleAndRecovery_cancels_old_cycle_and_recovery_alarms_keeping_standalone()
+    {
+        var manual = _r.Alarms.Set(TimeSpan.FromMinutes(20), "manual_unscoped", cycleId: null).Alarm!;
+        var oldCycle = _r.Alarms.Set(TimeSpan.FromMinutes(15), "old_cycle_1212", cycleId: "C-OLD").Alarm!;
+        _r.Clock.Advance(TimeSpan.FromMinutes(2));
+        var rec = _r.Alarms.Set(TimeSpan.FromMinutes(10), "recovery: restart", cycleId: null).Alarm!;
+        _r.Clock.Advance(TimeSpan.FromMinutes(2));
+
+        // 新周期即使定得更晚，也应替换掉旧周期闹钟和 recovery: 闹钟，同时保留未绑定周期的常规闹钟
+        var latest = _r.Alarms.Set(TimeSpan.FromMinutes(60), "new_cycle_later", cycleId: "C-NEW", AlarmReplaceScope.CycleAndRecovery).Alarm!;
+        Assert.Equal("C-NEW", latest.CycleId);
+
+        var pending = _r.Alarms.Pending();
+        Assert.Equal(2, pending.Count);
+        Assert.Contains(pending, a => a.Id == manual.Id);
+        Assert.Contains(pending, a => a.Id == latest.Id);
+        Assert.DoesNotContain(pending, a => a.Id == oldCycle.Id || a.Id == rec.Id);
+    }
+
+    [Fact]
+    public void CancelSupersededCyclePending_keeps_only_newest_cycle_alarm_even_when_due_later()
+    {
+        var standalone = _r.Alarms.Set(TimeSpan.FromMinutes(10), "standalone", cycleId: null).Alarm!;
+        var older = _r.Alarms.Set(TimeSpan.FromMinutes(15), "older_1212", cycleId: "C-1").Alarm!;
+        _r.Clock.Advance(TimeSpan.FromMinutes(5));
+        var newer = _r.Alarms.Set(TimeSpan.FromMinutes(90), "newer_1335", cycleId: "C-2").Alarm!;
+
+        // 清理前 NextDue 因为按 due_at 排序会误命中更早到期的 older
+        Assert.Equal(older.Id, _r.Alarms.Pending().First(a => a.CycleId != null).Id);
+
+        var cancelled = _r.Alarms.CancelSupersededCyclePending();
+        Assert.Equal(1, cancelled);
+
+        var pending = _r.Alarms.Pending();
+        Assert.Equal(2, pending.Count);
+        Assert.Contains(pending, a => a.Id == standalone.Id);
+        Assert.Contains(pending, a => a.Id == newer.Id);
+        Assert.DoesNotContain(pending, a => a.Id == older.Id);
+    }
+
+    [Fact]
+    public void HasNonRecoveryPending_and_CancelRecoveryPending_manage_recovery_alarms()
+    {
+        var rec = _r.Alarms.Set(TimeSpan.FromMinutes(10), "recovery: fallback", cycleId: null).Alarm!;
+        Assert.False(_r.Alarms.HasNonRecoveryPending());
+
+        var cycleAlarm = _r.Alarms.Set(TimeSpan.FromMinutes(30), "rest", cycleId: "C-9").Alarm!;
+        Assert.True(_r.Alarms.HasNonRecoveryPending());
+
+        Assert.Equal(1, _r.Alarms.CancelRecoveryPending());
+        var only = Assert.Single(_r.Alarms.Pending());
+        Assert.Equal(cycleAlarm.Id, only.Id);
+        Assert.Equal("C-9", only.CycleId);
+        Assert.Contains(_r.Alarms.All(), a => a.Id == rec.Id && a.State == "cancelled");
+    }
 }
 
 public sealed class ActivityModeTests : IDisposable

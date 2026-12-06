@@ -369,6 +369,7 @@ public sealed class CoreHost : IDisposable
             _out.WriteLine(Wire.Line(Wire.CoreStatus,
                 ("state", s.State.ToString().ToLowerInvariant()), ("mode", s.Mode.ToString()), ("game_process", s.GameProcess),
                 ("next_wake", s.NextWakeAt?.ToString("O")), ("next_wake_reason", s.NextWakeReason),
+                ("next_wake_set_at", s.NextWakeSetAt?.ToString("O")), ("next_wake_cycle_id", s.NextWakeCycleId),
                 ("pending_alarms", s.PendingAlarms), ("deferred", s.WakeDeferred), ("paused_cycle", s.PausedCycle)));
             _out.Flush();
         }

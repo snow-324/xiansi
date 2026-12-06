@@ -217,7 +217,9 @@ public sealed partial class CoreRequestHandler
             alarmObj = new JsonObject
             {
                 ["at"] = alarm.At,
+                ["set_at"] = alarm.SetAt,
                 ["reason"] = alarm.Reason,
+                ["cycle_id"] = alarm.CycleId ?? row.CycleId,
             };
         }
 
@@ -268,7 +270,7 @@ public sealed partial class CoreRequestHandler
 
         return normalized.ToUpperInvariant() switch
         {
-            "DECISION" => "decide",
+            "DECISION" or "THOUGHT" => "decide",
             "TOOL" or "LIMIT" or "YIELD" or "RESUME" or "SET_ALARM_TOOL" or "TOOL_DENIED" or "LLM_FALLBACK" => "act",
             "SET_ALARM" or "ALARM_FALLBACK" => "set_alarm",
             _ => "sleep",
@@ -285,6 +287,7 @@ public sealed partial class CoreRequestHandler
 
         var tool = m.Groups["tool"].Value;
         var ok = string.Equals(m.Groups["ok"].Value, "True", StringComparison.OrdinalIgnoreCase);
+        var argsSummary = m.Groups["args"].Success ? m.Groups["args"].Value.Trim() : string.Empty;
         var rest = m.Groups["rest"].Success ? m.Groups["rest"].Value.Trim() : string.Empty;
         var resultCode = ok ? "ok" : "error";
         string? cardId = null;
@@ -314,7 +317,7 @@ public sealed partial class CoreRequestHandler
         var tc = new JsonObject
         {
             ["tool"] = tool,
-            ["args_summary"] = string.Empty,
+            ["args_summary"] = argsSummary,
             ["ok"] = ok,
             ["result_code"] = resultCode,
         };
@@ -1835,7 +1838,19 @@ public sealed partial class CoreRequestHandler
             platform = plStr.Trim();
         }
 
-        var list = _memory.ListStagedPromotions(limit, status, platform);
+        string? origin = null;
+        if (p["origin"] is { } origNode)
+        {
+            if (!TryGetString(origNode, out var origStr)
+                || origStr is not ("all" or "external_social" or "local_reflection"))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "origin 必须是 all、external_social 或 local_reflection");
+            }
+
+            origin = origStr;
+        }
+
+        var list = _memory.ListStagedPromotions(limit, status, platform, origin);
         var items = new JsonArray();
         foreach (var item in list)
         {
@@ -1848,10 +1863,12 @@ public sealed partial class CoreRequestHandler
                 }
             }
 
+            var isSocialOrigin = StagedMemoryFilter.IsExternalSocialOrigin(item.Provenance, item.Platform, item.TargetLayer);
             items.Add(new JsonObject
             {
                 ["id"] = item.Id,
                 ["target_layer"] = item.TargetLayer,
+                ["origin_kind"] = isSocialOrigin ? "external_social" : "local_reflection",
                 ["category"] = item.Category,
                 ["content"] = item.Content,
                 ["raw_tainted_text"] = item.RawTaintedText,
@@ -2207,6 +2224,6 @@ public sealed partial class CoreRequestHandler
     [GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]{0,127}$", RegexOptions.CultureInvariant)]
     private static partial Regex EnvVarRegex();
 
-    [GeneratedRegex(@"^#\d+\s+(?<tool>\S+)\s+ok=(?<ok>True|False)(?:\s+(?<rest>.*))?$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^#\d+\s+(?<tool>\S+)\s+ok=(?<ok>True|False)(?:\s+\[args:(?<args>[^\r\n\]]*)\])?(?:\s+(?<rest>.*))?$", RegexOptions.CultureInvariant)]
     private static partial Regex ToolLogRegex();
 }

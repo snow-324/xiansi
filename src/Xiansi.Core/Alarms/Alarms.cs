@@ -11,7 +11,14 @@ public enum AlarmRejection
     ReasonTooLong,
 }
 
-public sealed record Alarm(long Id, string Reason, DateTimeOffset SetAt, DateTimeOffset Due, TimeSpan Duration, string State);
+public enum AlarmReplaceScope
+{
+    None,
+    CycleAndRecovery,
+    AllPending,
+}
+
+public sealed record Alarm(long Id, string Reason, DateTimeOffset SetAt, DateTimeOffset Due, TimeSpan Duration, string State, string? CycleId = null);
 
 public sealed record AlarmResult(AlarmRejection Rejection, Alarm? Alarm)
 {
@@ -69,7 +76,10 @@ public sealed class AlarmStore
 
     public AlarmPolicy Policy => _policy;
 
-    public AlarmResult Set(TimeSpan delay, string? reason, string? cycleId = null)
+    public AlarmResult Set(TimeSpan delay, string? reason, string? cycleId = null, bool replacePending = false) =>
+        Set(delay, reason, cycleId, replacePending ? AlarmReplaceScope.AllPending : AlarmReplaceScope.None);
+
+    public AlarmResult Set(TimeSpan delay, string? reason, string? cycleId, AlarmReplaceScope replaceScope)
     {
         var rej = _policy.Check(delay, reason);
         if (rej != AlarmRejection.None)
@@ -77,27 +87,61 @@ public sealed class AlarmStore
             return new AlarmResult(rej, null);
         }
 
+        var trimmedReason = reason!.Trim();
         var now = _clock.GetUtcNow();
         var due = now + delay;
-        _db.Exec("INSERT INTO alarms(reason,set_at,due_at,duration_s,state,cycle_id) VALUES($r,$s,$d,$n,'pending',$c)",
-            ("$r", reason!.Trim()), ("$s", CoreDb.Ts(now)), ("$d", CoreDb.Ts(due)), ("$n", delay.TotalSeconds), ("$c", cycleId));
-        var id = (long)_db.Scalar("SELECT last_insert_rowid()")!;
-        return new AlarmResult(AlarmRejection.None, new Alarm(id, reason.Trim(), now, due, delay, "pending"));
+        var id = _db.InTransaction(() =>
+        {
+            if (replaceScope == AlarmReplaceScope.AllPending)
+            {
+                _db.Exec("UPDATE alarms SET state='cancelled' WHERE state='pending'");
+            }
+            else if (replaceScope == AlarmReplaceScope.CycleAndRecovery)
+            {
+                _db.Exec("UPDATE alarms SET state='cancelled' WHERE state='pending' AND (cycle_id IS NOT NULL OR reason LIKE 'recovery:%')");
+            }
+
+            _db.Exec("INSERT INTO alarms(reason,set_at,due_at,duration_s,state,cycle_id) VALUES($r,$s,$d,$n,'pending',$c)",
+                ("$r", trimmedReason), ("$s", CoreDb.Ts(now)), ("$d", CoreDb.Ts(due)), ("$n", delay.TotalSeconds), ("$c", cycleId));
+            return (long)_db.Scalar("SELECT last_insert_rowid()")!;
+        });
+        return new AlarmResult(AlarmRejection.None, new Alarm(id, trimmedReason, now, due, delay, "pending", cycleId));
+    }
+
+    public bool HasNonRecoveryPending() =>
+        _db.Scalar("SELECT 1 FROM alarms WHERE state='pending' AND reason NOT LIKE 'recovery:%' LIMIT 1") != null;
+
+    public int CancelRecoveryPending() =>
+        _db.Exec("UPDATE alarms SET state='cancelled' WHERE state='pending' AND reason LIKE 'recovery:%'");
+
+    /// <summary>清理历史遗留的旧待触发周期闹钟，只保留最新一条已绑定周期的待触发闹钟。</summary>
+    public int CancelSupersededCyclePending()
+    {
+        return _db.InTransaction(() =>
+        {
+            var latestId = _db.Scalar("SELECT id FROM alarms WHERE state='pending' AND cycle_id IS NOT NULL ORDER BY set_at DESC, id DESC LIMIT 1");
+            if (latestId is null)
+            {
+                return 0;
+            }
+
+            return _db.Exec("UPDATE alarms SET state='cancelled' WHERE state='pending' AND cycle_id IS NOT NULL AND id<>$keep", ("$keep", latestId));
+        });
     }
 
     public IReadOnlyList<Alarm> Pending() =>
-        _db.Query("SELECT id,reason,set_at,due_at,duration_s,state FROM alarms WHERE state='pending' ORDER BY due_at, id", Map);
+        _db.Query("SELECT id,reason,set_at,due_at,duration_s,state,cycle_id FROM alarms WHERE state='pending' ORDER BY due_at, id", Map);
 
     public Alarm? NextDue() => Pending().FirstOrDefault();
 
-    public IReadOnlyList<Alarm> All() => _db.Query("SELECT id,reason,set_at,due_at,duration_s,state FROM alarms ORDER BY id", Map);
+    public IReadOnlyList<Alarm> All() => _db.Query("SELECT id,reason,set_at,due_at,duration_s,state,cycle_id FROM alarms ORDER BY id", Map);
 
     /// <summary>取出所有已到期的闹钟并标记为已触发（原子）。</summary>
     public IReadOnlyList<Alarm> TakeDue(DateTimeOffset now)
     {
         return _db.InTransaction(() =>
         {
-            var due = _db.Query("SELECT id,reason,set_at,due_at,duration_s,state FROM alarms WHERE state='pending' AND due_at<=$n ORDER BY due_at, id", Map, ("$n", CoreDb.Ts(now)));
+            var due = _db.Query("SELECT id,reason,set_at,due_at,duration_s,state,cycle_id FROM alarms WHERE state='pending' AND due_at<=$n ORDER BY due_at, id", Map, ("$n", CoreDb.Ts(now)));
             foreach (var a in due)
             {
                 _db.Exec("UPDATE alarms SET state='fired', fired_at=$f WHERE id=$i", ("$f", CoreDb.Ts(now)), ("$i", a.Id));
@@ -147,5 +191,12 @@ public sealed class AlarmStore
     }
 
     private static Alarm Map(Microsoft.Data.Sqlite.SqliteDataReader r) =>
-        new(r.GetInt64(0), r.GetString(1), CoreDb.ParseTs(r.GetString(2)), CoreDb.ParseTs(r.GetString(3)), TimeSpan.FromSeconds(r.GetDouble(4)), r.GetString(5));
+        new(
+            r.GetInt64(0),
+            r.GetString(1),
+            CoreDb.ParseTs(r.GetString(2)),
+            CoreDb.ParseTs(r.GetString(3)),
+            TimeSpan.FromSeconds(r.GetDouble(4)),
+            r.GetString(5),
+            r.IsDBNull(6) ? null : r.GetString(6));
 }

@@ -101,6 +101,7 @@ public sealed class ConsoleBridge : IDisposable
         "cards.restore",
         "batches.confirm_all",
         "batches.reject_all",
+        "bili.video.publish",
     };
 
     private static readonly HashSet<string> OverviewMutationMethods = new(StringComparer.Ordinal)
@@ -113,6 +114,7 @@ public sealed class ConsoleBridge : IDisposable
         "cards.restore",
         "batches.confirm_all",
         "batches.reject_all",
+        "bili.video.publish",
         "alerts.ack",
         "breakers.reset",
         "witness.set",
@@ -631,6 +633,8 @@ public sealed class ConsoleBridge : IDisposable
             {
                 ["at"] = view.NextWake,
                 ["reason"] = view.NextWakeReason ?? string.Empty,
+                ["set_at"] = view.NextWakeSetAt,
+                ["cycle_id"] = view.NextWakeCycleId,
             };
         }
 
@@ -868,7 +872,7 @@ public sealed class ConsoleBridge : IDisposable
                 }
             }
         }
-        else if (reqParams["card_id"]?.GetValue<string>() is { } cid)
+        else if ((reqParams["card_id"]?.GetValue<string>() ?? guardResult["card_id"]?.GetValue<string>()) is { } cid)
         {
             ids.Add(cid);
             batchId = guardResult["batch_id"]?.GetValue<string>();

@@ -49,8 +49,10 @@ const useStyles = makeStyles({
 
 export interface UntrustedTextProps {
   text: string;
-  /** 多行（理由、写入内容）：换行显示为 ↵ 后真正换行。默认单行（路径、文件名）。 */
+  /** 多行（理由、写入内容）：默认换行显示为 ↵ 后真正换行。单行（路径、文件名）默认将换行转义为 ⟦U+000A⟧。 */
   multiline?: boolean;
+  /** 多行模式下是否展示黄色 ↵ 换行标记（默认 true；长文阅读区可设为 false）。 */
+  showNewlineMarkers?: boolean;
   /** 路径：等宽字体，并且把全角空格、不换行空格也标出来。 */
   path?: boolean;
   /** 在文字下面列出告警（默认 true）。 */
@@ -67,7 +69,11 @@ export interface UntrustedTextProps {
  */
 export function UntrustedText(props: UntrustedTextProps) {
   const s = useStyles();
-  const { segments, warnings } = revealUnsafe(props.text, { multiline: props.multiline, flagUnusualSpaces: props.path });
+  const { segments, warnings } = revealUnsafe(props.text, {
+    multiline: props.multiline,
+    flagUnusualSpaces: props.path,
+    showNewlineMarkers: props.showNewlineMarkers,
+  });
   const guard = (props.guardWarnings ?? []).filter((w) => !warnings.some((k) => GUARD_TO_LOCAL[w] === k));
   const showWarnings = props.showWarnings !== false && (warnings.length > 0 || guard.length > 0);
   return (

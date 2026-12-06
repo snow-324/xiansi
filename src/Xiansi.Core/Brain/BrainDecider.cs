@@ -205,7 +205,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                 var cardRes = await SafeInvokeAsync(toolInvoker, "card_status", cardArgs, ct).ConfigureAwait(false);
                 toolCalls++;
                 setToolCalls(toolCalls);
-                logEvent("TOOL", $"#{toolCalls} card_status ok={cardRes.Ok} {Trim(cardRes.Summary)}");
+                logEvent("TOOL", FormatToolEvent(toolCalls, "card_status", cardRes.Ok, cardArgs, cardRes.Summary));
                 if (cardRes.Ok)
                 {
                     taint.ObserveToolResult("card_status", cardRes.Summary);
@@ -307,8 +307,13 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
 
                 if (!string.IsNullOrWhiteSpace(call.Response.Text))
                 {
-                    replySb.AppendLine(call.Response.Text.Trim());
-                    transcript.Add(new JsonObject { ["kind"] = "assistant_text", ["turn"] = turn, ["text"] = call.Response.Text.Trim() });
+                    var text = call.Response.Text.Trim();
+                    replySb.AppendLine(text);
+                    transcript.Add(new JsonObject { ["kind"] = "assistant_text", ["turn"] = turn, ["text"] = text });
+                    if (calls.Count > 0)
+                    {
+                        logEvent("THOUGHT", Trim(text));
+                    }
                 }
 
                 if (calls.Count == 0)
@@ -325,7 +330,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                     // 1) Core 自带定闹钟工具（不计入 Guard 工具上限，保证周期末也能定闹钟）
                     if (string.Equals(fc.Name, BrainToolCatalog.SetAlarmToolName, StringComparison.Ordinal))
                     {
-                        var alarmOut = HandleSetAlarmTool(fc, alarmPolicy, ref modelAlarmDelay, ref modelAlarmReason);
+                        var alarmOut = HandleSetAlarmTool(fc, alarmPolicy, clock, ref modelAlarmDelay, ref modelAlarmReason);
                         logEvent("SET_ALARM_TOOL", alarmOut);
                         transcript.Add(TranscriptEntry("set_alarm", fc.Name, modelAlarmDelay != null, alarmOut));
                         resultContents.Add(new FunctionResultContent(fc.CallId, alarmOut));
@@ -389,7 +394,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                     }
                     toolCalls++;
                     setToolCalls(toolCalls);
-                    logEvent("TOOL", $"#{toolCalls} {fc.Name} ok={rawRes.Ok} {Trim(rawRes.Summary)}");
+                    logEvent("TOOL", FormatToolEvent(toolCalls, fc.Name, rawRes.Ok, argsObj, rawRes.Summary));
 
                     // 6) 对 B 站只读工具强制打标 tainted=true，先记污点与非阻塞卡片，再经隐私过滤器脱敏后才回喂给云端模型
                     var effectiveSummary = BiliChannelHelper.EnsureBiliReadResultTainted(fc.Name, rawRes.Summary);
@@ -829,7 +834,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         return list;
     }
 
-    private string HandleSetAlarmTool(FunctionCallContent fc, AlarmPolicy policy, ref TimeSpan? delayOut, ref string? reasonOut)
+    private static string HandleSetAlarmTool(FunctionCallContent fc, AlarmPolicy policy, TimeProvider clock, ref TimeSpan? delayOut, ref string? reasonOut)
     {
         double minutes = 0;
         string? reason = null;
@@ -846,6 +851,30 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
             }
         }
 
+        if (!double.IsFinite(minutes) || minutes < policy.MinDelay.TotalMinutes)
+        {
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["code"] = "alarm_rejected",
+                ["rejection"] = AlarmRejection.TooShort.ToString(),
+                ["min_minutes"] = policy.MinDelay.TotalMinutes,
+                ["max_minutes"] = policy.MaxDelay.TotalMinutes,
+            }.ToJsonString(RelaxedJsonOptions);
+        }
+
+        if (minutes > policy.MaxDelay.TotalMinutes)
+        {
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["code"] = "alarm_rejected",
+                ["rejection"] = AlarmRejection.TooLong.ToString(),
+                ["min_minutes"] = policy.MinDelay.TotalMinutes,
+                ["max_minutes"] = policy.MaxDelay.TotalMinutes,
+            }.ToJsonString(RelaxedJsonOptions);
+        }
+
         var delay = TimeSpan.FromMinutes(minutes);
         var rej = policy.Check(delay, reason);
         if (rej != AlarmRejection.None)
@@ -860,6 +889,8 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
             }.ToJsonString(RelaxedJsonOptions);
         }
 
+        var nowLocal = clock.GetUtcNow().ToLocalTime();
+        var dueLocal = nowLocal + delay;
         delayOut = delay;
         reasonOut = reason!.Trim();
         return new JsonObject
@@ -867,6 +898,8 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
             ["ok"] = true,
             ["delay_minutes"] = minutes,
             ["reason"] = reasonOut,
+            ["set_at_local"] = nowLocal.ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture),
+            ["due_at_local"] = dueLocal.ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture),
         }.ToJsonString(RelaxedJsonOptions);
     }
 
@@ -1066,6 +1099,44 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
         DayOfWeek.Saturday => "星期六",
         _ => dayOfWeek.ToString(),
     };
+
+    private static string FormatToolEvent(int toolCallIndex, string toolName, bool ok, JsonObject? argsObj, string resultSummary)
+    {
+        var argsSummary = SummarizeToolArgs(argsObj);
+        var argsPart = string.IsNullOrEmpty(argsSummary) ? string.Empty : $" [args:{argsSummary}]";
+        return $"#{toolCallIndex} {toolName} ok={ok}{argsPart} {Trim(resultSummary)}";
+    }
+
+    private static string SummarizeToolArgs(JsonObject? argsObj)
+    {
+        if (argsObj == null || argsObj.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var keys = new[] { "path", "source", "destination", "url", "command", "working_dir", "card_id", "name", "title", "bvid", "host_mid", "draft_id", "target_id", "session_id", "profile", "mode" };
+        var parts = new List<string>();
+        foreach (var k in keys)
+        {
+            if (argsObj[k] is JsonValue v)
+            {
+                var raw = v.TryGetValue<string>(out var str) ? str : v.ToJsonString(RelaxedJsonOptions);
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    var safe = raw.Replace('\r', ' ').Replace('\n', ' ').Replace(']', ' ').Trim();
+                    parts.Add($"{k}={safe}");
+                }
+            }
+        }
+
+        if (parts.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var joined = string.Join(" ", parts);
+        return joined.Length <= 120 ? joined : joined[..120] + "…";
+    }
 
     private static string Trim(string s) => s.Length <= 200 ? s : s[..200] + "…";
 }

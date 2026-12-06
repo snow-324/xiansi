@@ -18,6 +18,7 @@ import { useBridge, useBridgeEvent } from '../bridge/react';
 import { Section } from '../components/Section';
 import { cleanReplyText, extractCycleReply } from '../conversation';
 import { CYCLE_STATUS_LABELS, formatTime, PHASE_LABELS, toolLabel, WAKE_SOURCE_LABELS, yuan } from '../format';
+import { SafeMarkdown } from '../text/SafeMarkdown';
 import { UntrustedText } from '../text/UntrustedText';
 
 const useStyles = makeStyles({
@@ -200,15 +201,7 @@ function CycleDetail({ c }: { c: Cycle }) {
                     </Badge>
                   </div>
                   <div className={s.replyParagraphs}>
-                    {displaySummary
-                      .replace(/\r\n/g, '\n')
-                      .split('\n')
-                      .filter((line) => line.trim().length > 0)
-                      .map((line, lineIdx) => (
-                        <p key={lineIdx} className={s.replyParagraph}>
-                          <UntrustedText text={line} />
-                        </p>
-                      ))}
+                    <SafeMarkdown text={displaySummary} />
                   </div>
                 </div>
               ) : (
@@ -242,7 +235,9 @@ function CycleDetail({ c }: { c: Cycle }) {
         定下的闹钟：
         {c.alarm_set ? (
           <>
-            {formatTime(c.alarm_set.at)}，理由：<UntrustedText text={c.alarm_set.reason} />
+            {formatTime(c.alarm_set.at)}
+            {c.alarm_set.set_at ? `（设定于 ${formatTime(c.alarm_set.set_at)}）` : ''}，理由：
+            <UntrustedText text={c.alarm_set.reason} />
           </>
         ) : (
           '没有'

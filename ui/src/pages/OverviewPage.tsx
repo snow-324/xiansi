@@ -35,6 +35,7 @@ import { KeyValues } from '../components/Section';
 import { PermissionModePanel } from '../components/PermissionModePanel';
 import {
   buildActivityTimeline,
+  buildTimelineEntries,
   cleanReplyText,
   describeCycleProgress,
   findMatchingTurnForPending,
@@ -53,6 +54,7 @@ import {
   WAKE_SOURCE_LABELS,
   yuan,
 } from '../format';
+import { SafeMarkdown } from '../text/SafeMarkdown';
 import { UntrustedText } from '../text/UntrustedText';
 import { formatLastActionText, isUiaUnsupportedSurface, resolveFrameImageSrc } from './VirtualDesktopPanel';
 import type { PageName } from '../App';
@@ -340,17 +342,21 @@ const useStyles = makeStyles({
     color: tokens.colorNeutralForeground3,
     fontVariantNumeric: 'tabular-nums',
   },
-  // 直接融入动态末尾的「睡觉留闹钟」条目
+  // 直接融入动态时间线的「睡觉留闹钟」条目
   alarmEntry: {
     display: 'grid',
     gridTemplateColumns: '56px minmax(0, 1fr)',
     columnGap: '20px',
     paddingTop: '18px',
     paddingBottom: '18px',
+    borderBottom: `1px solid ${tokens.colorNeutralStroke3}`,
     '@media (max-width: 520px)': {
       gridTemplateColumns: 'minmax(0, 1fr)',
       rowGap: '6px',
     },
+  },
+  alarmEntryLast: {
+    borderBottom: 'none',
   },
   alarmLead: {
     display: 'inline-flex',
@@ -1125,6 +1131,20 @@ function UntrustedParagraphs({ text }: { text: string }) {
   );
 }
 
+function isNearScrollBottom(anchor: HTMLElement | null): boolean {
+  if (!anchor || typeof window === 'undefined') return true;
+  let parent = anchor.parentElement;
+  while (parent) {
+    const style = window.getComputedStyle(parent);
+    const overflowY = style.overflowY;
+    if ((overflowY === 'auto' || overflowY === 'scroll') && parent.scrollHeight > parent.clientHeight + 2) {
+      return parent.scrollHeight - parent.scrollTop - parent.clientHeight <= 160;
+    }
+    parent = parent.parentElement;
+  }
+  return true;
+}
+
 function ChronicleSection({
   overview,
   pendingCommand,
@@ -1141,6 +1161,7 @@ function ChronicleSection({
   const [cycles, setCycles] = useState<Cycle[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [expandedCycles, setExpandedCycles] = useState<Record<string, boolean>>({});
+  const seenRunningIdsRef = useRef<Set<string>>(new Set());
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const hasInitialScrolledRef = useRef(false);
   const lastFeedSignatureRef = useRef<string | null>(null);
@@ -1169,6 +1190,14 @@ function ChronicleSection({
 
   const turns = useMemo(() => buildActivityTimeline(cycles ?? []), [cycles]);
 
+  useEffect(() => {
+    for (const t of turns) {
+      if (t.status === 'running') {
+        seenRunningIdsRef.current.add(t.cycleId);
+      }
+    }
+  }, [turns]);
+
   const matchedPendingTurn = useMemo(
     () => findMatchingTurnForPending(turns, pendingCommand),
     [turns, pendingCommand],
@@ -1184,9 +1213,10 @@ function ChronicleSection({
     }
   }, [pendingMatched, pendingCommand?.commandId, onPendingResolved]);
 
-  const showPendingEntry = pendingCommand != null && !pendingMatched;
+  const showPendingEntry = pendingCommand != null && matchedPendingTurn === null;
   const hasRunningCycle = (cycles ?? []).some((c) => c.status === 'running');
-  const shouldPollJournal = showPendingEntry || hasRunningCycle;
+  const shouldPollJournal =
+    showPendingEntry || hasRunningCycle || pendingCommand != null || overview.life.state === 'awake';
 
   useEffect(() => {
     if (!shouldPollJournal) return;
@@ -1210,12 +1240,10 @@ function ChronicleSection({
       : (activeRunningTurn ? describeCycleProgress(activeRunningTurn.steps, toolLabel) : null) ??
         '已收到指令，闲思正在思考并整理回复…';
 
-  const visibleTurns = useMemo(() => {
-    if (showPendingEntry && matchedPendingTurn?.status === 'running') {
-      return turns.filter((t) => t.cycleId !== matchedPendingTurn.cycleId);
-    }
-    return turns;
-  }, [turns, showPendingEntry, matchedPendingTurn]);
+  const visibleTurns = turns;
+  const coreUp = overview.connections.core;
+  const alarm = overview.next_alarm;
+  const timelineItems = useMemo(() => buildTimelineEntries(visibleTurns, alarm), [visibleTurns, alarm]);
 
   const latestTurn = visibleTurns.length > 0 ? visibleTurns[visibleTurns.length - 1]! : null;
   const feedSignature = cycles
@@ -1226,6 +1254,7 @@ function ChronicleSection({
         latestTurn?.steps.length ?? 0,
         latestTurn?.replyText ?? '',
         showPendingEntry ? `${pendingCommand?.commandId ?? ''}:${pendingCommand?.phase ?? ''}:${pendingProgressText}` : '',
+        alarm ? `${alarm.cycle_id ?? ''}:${alarm.set_at ?? ''}:${alarm.at}` : '',
       ].join('|')
     : null;
 
@@ -1239,16 +1268,18 @@ function ChronicleSection({
     }
     if (feedSignature !== lastFeedSignatureRef.current) {
       lastFeedSignatureRef.current = feedSignature;
-      bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
+      if (isNearScrollBottom(bottomRef.current) || showPendingEntry) {
+        bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
+      }
     }
-  }, [cycles, feedSignature]);
+  }, [cycles, feedSignature, showPendingEntry]);
 
   const toggleThinking = (cycleId: string) => {
-    setExpandedCycles((prev) => ({ ...prev, [cycleId]: !prev[cycleId] }));
+    setExpandedCycles((prev) => {
+      const current = prev[cycleId] ?? seenRunningIdsRef.current.has(cycleId);
+      return { ...prev, [cycleId]: !current };
+    });
   };
-
-  const coreUp = overview.connections.core;
-  const alarm = overview.next_alarm;
 
   return (
     <section className={s.chronicleSection} data-testid="conversation-section">
@@ -1273,11 +1304,47 @@ function ChronicleSection({
             </div>
           )}
 
-          {visibleTurns.map((turn) => {
+          {timelineItems.map((item, idx) => {
+            if (item.kind === 'alarm') {
+              const alarmStamp = item.stampSource ? formatTime(item.stampSource).slice(11) : '—';
+              const isLast = idx === timelineItems.length - 1 && !showPendingEntry;
+              return (
+                <article
+                  key="active-alarm"
+                  className={mergeClasses(s.alarmEntry, isLast && s.alarmEntryLast)}
+                  data-testid="alarm-section"
+                  aria-label="下次唤醒闹钟"
+                >
+                  <time className={s.entryTime} data-testid="alarm-set-time">
+                    {alarmStamp}
+                  </time>
+                  <div className={s.entryBody}>
+                    <div className={s.alarmLead}>
+                      <Clock16Regular />
+                      <span>留好闹钟，准备休息</span>
+                    </div>
+                    <div className={s.alarmReason}>
+                      <UntrustedText text={item.alarm.reason} multiline />
+                    </div>
+                    <div className={s.alarmClock}>下次醒来：{formatTime(item.alarm.at)}</div>
+                  </div>
+                </article>
+              );
+            }
+
+            const turn = item.turn;
             const stamp = (turn.replyAt ? formatTime(turn.replyAt) : formatTime(turn.startedAt)).slice(11);
-            const isOpen = Boolean(expandedCycles[turn.cycleId]);
+            const defaultOpen = turn.status === 'running' || seenRunningIdsRef.current.has(turn.cycleId);
+            const isOpen = expandedCycles[turn.cycleId] ?? defaultOpen;
             const runningProgress =
               turn.status === 'running' ? describeCycleProgress(turn.steps, toolLabel) ?? '闲思正在处理中…' : null;
+            const isMatchedPendingRunning =
+              turn.status === 'running' && matchedPendingTurn?.cycleId === turn.cycleId;
+            const displayToolCalls = Math.max(
+              turn.toolCalls,
+              turn.steps.filter((st) => st.tool_call != null).length,
+            );
+
             return (
               <article key={turn.cycleId} className={s.timelineEntry} data-testid={`conversation-turn-${turn.cycleId}`}>
                 <time className={s.entryTime}>{stamp}</time>
@@ -1299,9 +1366,12 @@ function ChronicleSection({
 
                   <div className={s.replyProse} data-testid={`conversation-reply-${turn.cycleId}`}>
                     {turn.replyText ? (
-                      <UntrustedParagraphs text={turn.replyText} />
+                      <SafeMarkdown text={turn.replyText} />
                     ) : turn.status === 'running' ? (
-                      <span className={s.thinkingRow}>
+                      <span
+                        className={s.thinkingRow}
+                        data-testid={isMatchedPendingRunning ? 'conversation-pending-status' : undefined}
+                      >
                         <Spinner size="extra-tiny" />
                         <span>
                           <UntrustedText text={runningProgress ?? '闲思正在处理中…'} />
@@ -1330,7 +1400,7 @@ function ChronicleSection({
                         {isOpen ? <ChevronDown12Regular /> : <ChevronRight12Regular />}
                         <span>
                           思考过程 · {turn.steps.length} 步
-                          {turn.toolCalls > 0 ? ` · ${turn.toolCalls} 次工具` : ''}
+                          {displayToolCalls > 0 ? ` · ${displayToolCalls} 次工具` : ''}
                           {turn.status !== 'completed' ? ` · ${CYCLE_STATUS_LABELS[turn.status]}` : ''}
                         </span>
                       </button>
@@ -1338,10 +1408,10 @@ function ChronicleSection({
                       {isOpen && (
                         <div className={s.thinkingPanel} data-testid={`thinking-panel-${turn.cycleId}`}>
                           <ol className={s.thinkingStepList}>
-                            {turn.steps.map((st, idx) => {
+                            {turn.steps.map((st, stepIdx) => {
                               const cleaned = st.phase === 'reply' ? cleanReplyText(st.summary) || st.summary : st.summary;
                               return (
-                                <li key={idx} className={s.thinkingStep}>
+                                <li key={stepIdx} className={s.thinkingStep}>
                                   <div className={s.thinkingStepHead}>
                                     <span className={s.thinkingStepTime}>{formatTime(st.at).slice(11)}</span>
                                     <span className={s.thinkingPhase}>{PHASE_LABELS[st.phase] ?? st.phase}</span>
@@ -1352,7 +1422,12 @@ function ChronicleSection({
                                   {st.tool_call && (
                                     <div className={s.thinkingToolBox}>
                                       <strong>{toolLabel(st.tool_call.tool)}</strong>（{st.tool_call.tool}）{' '}
-                                      <UntrustedText text={st.tool_call.args_summary} path /> →{' '}
+                                      {st.tool_call.args_summary && (
+                                        <>
+                                          <UntrustedText text={st.tool_call.args_summary} path />{' '}
+                                        </>
+                                      )}
+                                      →{' '}
                                       <span className={st.tool_call.ok ? s.thinkingToolOk : s.thinkingToolErr}>
                                         {st.tool_call.result_code}
                                       </span>
@@ -1407,22 +1482,20 @@ function ChronicleSection({
             </article>
           )}
 
-          {/* 睡觉前留下的闹钟：自然写进动态最后一条 */}
-          <article className={s.alarmEntry} data-testid="alarm-section" aria-label="下次唤醒闹钟">
-            <time className={s.entryTime}>{alarm ? formatTime(alarm.at).slice(11) : '—'}</time>
-            <div className={s.entryBody}>
-              <div className={s.alarmLead}>
-                <Clock16Regular />
-                <span>{alarm ? '留好闹钟，准备休息' : '下次唤醒'}</span>
-              </div>
-              {alarm ? (
-                <>
-                  <div className={s.alarmReason}>
-                    <UntrustedText text={alarm.reason} multiline />
-                  </div>
-                  <div className={s.alarmClock}>下次醒来：{formatTime(alarm.at)}</div>
-                </>
-              ) : (
+          {!alarm && (
+            <article
+              className={mergeClasses(s.alarmEntry, s.alarmEntryLast)}
+              data-testid="alarm-section"
+              aria-label="下次唤醒闹钟"
+            >
+              <time className={s.entryTime} data-testid="alarm-set-time">
+                —
+              </time>
+              <div className={s.entryBody}>
+                <div className={s.alarmLead}>
+                  <Clock16Regular />
+                  <span>下次唤醒</span>
+                </div>
                 <Text size={200} className={s.hint}>
                   {overview.life.state === 'awake'
                     ? '正醒着，这个周期结束时会定下下一个闹钟。'
@@ -1432,9 +1505,9 @@ function ChronicleSection({
                         ? '花费触顶，自主唤醒已暂停。'
                         : '当前没有设定闹钟。'}
                 </Text>
-              )}
-            </div>
-          </article>
+              </div>
+            </article>
+          )}
 
           <div ref={bottomRef} />
         </div>

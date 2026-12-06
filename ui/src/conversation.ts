@@ -74,6 +74,11 @@ export function extractCycleReply(cycle: Cycle): ExtractedReply | null {
     };
   }
 
+  // 运行中尚未产生正式 reply 前，绝不拿中间 decide 思考步骤冒充最终回复正文
+  if (cycle.status === 'running') {
+    return null;
+  }
+
   for (let i = cycle.steps.length - 1; i >= 0; i -= 1) {
     const st = cycle.steps[i]!;
     if (!FALLBACK_REPLY_PHASES.has(st.phase)) continue;
@@ -228,4 +233,60 @@ export function describeCycleProgress(
     return `正在执行：${label}…`;
   }
   return PHASE_PROGRESS_LABELS[last.phase] ?? '闲思正在思考并处理中…';
+}
+
+export interface TimelineAlarmInfo {
+  at: string;
+  reason: string;
+  set_at?: string | null;
+  cycle_id?: string | null;
+}
+
+export type TimelineItem =
+  | { kind: 'turn'; turn: ConversationTurn }
+  | { kind: 'alarm'; alarm: TimelineAlarmInfo; stampSource: string | null };
+
+/**
+ * 将时间正序的动态列表与当前活跃闹钟按「归属周期 / 真实设定时间 set_at」排入统一时间线：
+ * - 若 `nextAlarm` 关联到时间线中某个周期 `cycle_id`，紧随该周期之后插入（左侧时间取 `set_at` 或该周期时间，绝不使用未来唤醒时间 `at`）；
+ * - 若未命中 `cycle_id` 但有有效 `set_at`，按 `set_at` 与各周期开始时间插入对应位置，确保后续主人唤醒的回复出现在上一轮闹钟之后；
+ * - 若既无命中的 `cycle_id` 也无 `set_at`，放在当前周期列表末尾。
+ */
+export function buildTimelineEntries(
+  turns: readonly ConversationTurn[],
+  nextAlarm: TimelineAlarmInfo | null | undefined,
+): TimelineItem[] {
+  const items: TimelineItem[] = turns.map((turn) => ({ kind: 'turn', turn }));
+  if (!nextAlarm) {
+    return items;
+  }
+
+  if (nextAlarm.cycle_id) {
+    const ownerIdx = turns.findIndex((t) => t.cycleId === nextAlarm.cycle_id);
+    if (ownerIdx >= 0) {
+      const owner = turns[ownerIdx]!;
+      const stampSource = nextAlarm.set_at || owner.endedAt || owner.replyAt || owner.startedAt;
+      items.splice(ownerIdx + 1, 0, { kind: 'alarm', alarm: nextAlarm, stampSource });
+      return items;
+    }
+  }
+
+  if (nextAlarm.set_at) {
+    const setMs = Date.parse(nextAlarm.set_at);
+    if (!Number.isNaN(setMs)) {
+      let insertAt = items.length;
+      for (let i = 0; i < turns.length; i += 1) {
+        const turnMs = Date.parse(turns[i]!.startedAt);
+        if (!Number.isNaN(turnMs) && turnMs > setMs) {
+          insertAt = i;
+          break;
+        }
+      }
+      items.splice(insertAt, 0, { kind: 'alarm', alarm: nextAlarm, stampSource: nextAlarm.set_at });
+      return items;
+    }
+  }
+
+  items.push({ kind: 'alarm', alarm: nextAlarm, stampSource: nextAlarm.set_at ?? null });
+  return items;
 }

@@ -469,7 +469,7 @@ export interface Overview {
     safe_mode_reason: string | null;
   };
   activity_mode: ActivityMode;
-  next_alarm: { at: IsoTime; reason: string } | null;
+  next_alarm: { at: IsoTime; reason: string; set_at?: IsoTime | null; cycle_id?: string | null } | null;
   permission: PermissionStatus;
   breakers: BreakerStatus[];
   spend: SpendStatus;
@@ -539,7 +539,7 @@ export interface Cycle {
   ended_at: IsoTime | null;
   status: CycleStatus;
   steps: CycleStep[];
-  alarm_set: { at: IsoTime; reason: string } | null;
+  alarm_set: { at: IsoTime; reason: string; set_at?: IsoTime | null; cycle_id?: string | null } | null;
   cost_cny: number;
   tool_calls: number;
 }
@@ -918,7 +918,12 @@ export interface MethodMap {
   };
   /** [Core] `memory.staged.list`：列出待审核外部受污染记忆升格队列。 */
   'memory.staged.list': {
-    params: { limit?: number; status?: 'pending' | 'approved' | 'rejected' | 'all' };
+    params: {
+      limit?: number;
+      status?: 'pending' | 'approved' | 'rejected' | 'all';
+      platform?: string;
+      origin?: 'all' | 'external_social' | 'local_reflection';
+    };
     result: MemoryStagedListResult;
   };
   /** [Core] `memory.staged.approve`：反社工单条人工审核批准升格（禁止批量批准）。 */
@@ -987,7 +992,8 @@ export interface StagedMemoryOrigin {
 
 export interface StagedMemoryItem {
   id: string;
-  target_layer: MemoryLayer;
+  target_layer: MemoryLayer | 'social_memory' | 'lesson' | 'core_memory' | (string & {});
+  origin_kind?: 'external_social' | 'local_reflection';
   /** 提炼文本（强制纯文本转义渲染，严禁渲染 Markdown/HTML）。 */
   content: string;
   /** 兼容 ADR-047 §2.3 的证据摘录字段。 */
