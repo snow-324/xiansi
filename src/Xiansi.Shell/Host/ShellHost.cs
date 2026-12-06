@@ -524,10 +524,18 @@ public sealed class ShellHost
         }
         catch (OperationCanceledException)
         {
-            // 单次请求超时/取消时旧管道可能残留未读完的滞后响应帧：
-            // 立即释放旧管道实例，保留 GuardReady 凭据供后续请求透明重连，绝不把管道永久拖成 guard_unavailable。
-            await ResetBrokenApprovalClientAsync(client).ConfigureAwait(false);
-            _log($"guard_call_timeout method={method}");
+            if (client.IsDesynced)
+            {
+                // 仅当本次请求已真正写入/读取管道并在中途超时失步时，才释放旧管道以防滞后帧错位；
+                // 若只是排队等待前一个慢请求（如 bili.status）释放锁时超时，绝不砍断正在正常运行的管道。
+                await ResetBrokenApprovalClientAsync(client).ConfigureAwait(false);
+                _log($"guard_call_timeout method={method}");
+            }
+            else
+            {
+                _log($"guard_call_queue_timeout method={method}");
+            }
+
             return new GuardPipeCallResult(false, null, "timeout", "Guard 请求超时");
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)

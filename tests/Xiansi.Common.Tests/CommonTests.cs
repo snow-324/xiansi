@@ -217,4 +217,91 @@ public sealed class PipeServerVerifierTests
         await Assert.ThrowsAnyAsync<Exception>(() =>
             PipeServerVerifier.ConnectVerifiedAsync(Name(), 1, TimeSpan.FromMilliseconds(300), TestContext.Current.CancellationToken));
     }
+
+    [Fact]
+    public async Task Queued_call_timeout_does_not_desync_active_slow_call_while_inflight_timeout_marks_desynced()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var name = Name();
+        await using var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        // 服务端协程：先接连接并逐字节读握手行（NamedPipeClientStream.FlushAsync 会等待对端消费握手行），
+        // 再处理第 1 个慢请求（250ms 后返回）与第 2 个在途请求（故意不回以触发在途超时）
+        var firstRequestReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var serverTask = Task.Run(async () =>
+        {
+            await server.WaitForConnectionAsync(ct);
+
+            var helloBytes = new List<byte>();
+            var one = new byte[1];
+            while (true)
+            {
+                var r = await server.ReadAsync(one, ct);
+                Assert.Equal(1, r);
+                if (one[0] == (byte)'\n')
+                {
+                    break;
+                }
+
+                helloBytes.Add(one[0]);
+            }
+
+            var hello = System.Text.Encoding.UTF8.GetString([.. helloBytes]);
+            Assert.Equal("XIANSI/1 TEST-TOKEN-0123456789", hello);
+
+            // 请求 1（慢请求）
+            var lenBuf = new byte[4];
+            await server.ReadExactlyAsync(lenBuf, ct);
+            var n = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(lenBuf);
+            var body = new byte[n];
+            await server.ReadExactlyAsync(body, ct);
+            var req1 = System.Text.Json.Nodes.JsonNode.Parse(body)!.AsObject();
+            var id1 = req1["id"]!.GetValue<long>();
+            firstRequestReceived.TrySetResult(true);
+
+            await Task.Delay(250, ct);
+
+            var replyBytes = System.Text.Encoding.UTF8.GetBytes(
+                new System.Text.Json.Nodes.JsonObject
+                {
+                    ["id"] = id1,
+                    ["result"] = new System.Text.Json.Nodes.JsonObject { ["ok"] = true, ["slow"] = true },
+                }.ToJsonString());
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(lenBuf, replyBytes.Length);
+            await server.WriteAsync(lenBuf, ct);
+            await server.WriteAsync(replyBytes, ct);
+            await server.FlushAsync(ct);
+
+            // 请求 2（读完后故意不回，模拟服务端卡死触发在途超时）
+            await server.ReadExactlyAsync(lenBuf, ct);
+            var n2 = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(lenBuf);
+            var body2 = new byte[n2];
+            await server.ReadExactlyAsync(body2, ct);
+        }, ct);
+
+        await using var client = await ApprovalPipeClient.ConnectAsync(
+            name, Environment.ProcessId, "TEST-TOKEN-0123456789", TimeSpan.FromSeconds(5), ct);
+
+        // 1) 发起慢请求（3s 充足超时），待服务端收到请求 1（确认已占锁并写出）后并发发起短超时排队请求
+        var slowTask = client.CallAsync("bili.status", null, ct);
+        await firstRequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+
+        using var shortQueueCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(40));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.CallAsync("status", null, shortQueueCts.Token));
+
+        // 排队等待锁时超时绝不污染流状态，慢请求仍可正常拿到结果
+        Assert.False(client.IsDesynced);
+        Assert.True(client.IsConnected);
+
+        var slowRes = await slowTask.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        Assert.True(slowRes["ok"]?.GetValue<bool>());
+        Assert.True(slowRes["slow"]?.GetValue<bool>());
+
+        // 2) 真正写入管道后在途超时：必须标记 IsDesynced=true & IsConnected=false
+        using var inflightCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(80));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.CallAsync("status", null, inflightCts.Token));
+        Assert.True(client.IsDesynced);
+        Assert.False(client.IsConnected);
+
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(3), ct);
+    }
 }

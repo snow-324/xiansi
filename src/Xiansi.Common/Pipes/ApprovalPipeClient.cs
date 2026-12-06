@@ -17,10 +17,13 @@ public sealed class ApprovalPipeClient : IAsyncDisposable
     private readonly NamedPipeClientStream _pipe;
     private readonly SemaphoreSlim _lock = new(1, 1);
     private long _nextId;
+    private volatile bool _streamDesynced;
 
     private ApprovalPipeClient(NamedPipeClientStream pipe) => _pipe = pipe;
 
-    public bool IsConnected => _pipe.IsConnected;
+    public bool IsDesynced => _streamDesynced;
+
+    public bool IsConnected => !_streamDesynced && _pipe.IsConnected;
 
     public static async Task<ApprovalPipeClient> ConnectAsync(string pipeName, int guardPid, string token, TimeSpan timeout, CancellationToken ct)
     {
@@ -41,9 +44,16 @@ public sealed class ApprovalPipeClient : IAsyncDisposable
     /// <summary>调用一个审批方法，返回 <c>result</c> 对象（例如 <c>{"ok":true,…}</c>）。连接被 Guard 断开时抛 <see cref="IOException"/>。</summary>
     public async Task<JsonObject> CallAsync(string method, JsonObject? args, CancellationToken ct)
     {
+        // 在拿锁排队阶段被取消不会触碰底层管道流，绝不把正在正常执行的慢请求标记为失步。
         await _lock.WaitAsync(ct).ConfigureAwait(false);
+        var touchedPipe = false;
         try
         {
+            if (_streamDesynced)
+            {
+                throw new IOException("approval pipe stream desynced");
+            }
+
             var id = ++_nextId;
             var req = new JsonObject { ["id"] = id, ["method"] = method };
             if (args != null)
@@ -54,6 +64,7 @@ public sealed class ApprovalPipeClient : IAsyncDisposable
             var body = Encoding.UTF8.GetBytes(req.ToJsonString());
             var len = new byte[4];
             BinaryPrimitives.WriteInt32LittleEndian(len, body.Length);
+            touchedPipe = true;
             await _pipe.WriteAsync(len, ct).ConfigureAwait(false);
             await _pipe.WriteAsync(body, ct).ConfigureAwait(false);
             await _pipe.FlushAsync(ct).ConfigureAwait(false);
@@ -62,6 +73,7 @@ public sealed class ApprovalPipeClient : IAsyncDisposable
             var n = BinaryPrimitives.ReadInt32LittleEndian(len);
             if (n <= 0 || n > MaxFrame)
             {
+                _streamDesynced = true;
                 throw new IOException("bad approval frame length from server");
             }
 
@@ -70,10 +82,21 @@ public sealed class ApprovalPipeClient : IAsyncDisposable
             var reply = JsonNode.Parse(buf) as JsonObject ?? throw new IOException("approval reply is not an object");
             if (reply["id"]?.GetValue<long>() != id)
             {
+                _streamDesynced = true;
                 throw new IOException("approval reply id mismatch");
             }
 
             return reply["result"] as JsonObject ?? throw new IOException("approval reply has no result");
+        }
+        catch (OperationCanceledException) when (touchedPipe)
+        {
+            _streamDesynced = true;
+            throw;
+        }
+        catch (IOException)
+        {
+            _streamDesynced = true;
+            throw;
         }
         finally
         {
