@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -45,6 +47,7 @@ public sealed partial class CoreRequestHandler
     private readonly Func<string?>? _activeGameProvider;
     private readonly TimeProvider _clock;
     private readonly Func<bool, HttpMessageHandler>? _httpHandlerFactory;
+    private readonly ConcurrentDictionary<string, string> _translateCache = new(StringComparer.Ordinal);
 
     public CoreRequestHandler(
         CycleStore cycles,
@@ -116,6 +119,7 @@ public sealed partial class CoreRequestHandler
                 "persona.public.set" => HandlePersonaPublicSet(p),
                 "games.list" => HandleGamesList(p),
                 "games.set" => HandleGamesSet(p),
+                "translate.text" => HandleTranslateText(p),
                 _ => CoreRequestOutcome.Failure("unknown_method", method),
             };
         }
@@ -2661,6 +2665,318 @@ public sealed partial class CoreRequestHandler
         }
 
         return false;
+    }
+
+    // ------------------------------------------------------------------ translate.text
+
+    private const int TranslateMaxLength = 8000;
+    private const int TranslateChunkMaxChars = 1200;
+    private const int TranslateCacheMaxEntries = 256;
+
+    private CoreRequestOutcome HandleTranslateText(JsonObject p)
+    {
+        foreach (var kv in p)
+        {
+            if (kv.Key is not ("text" or "target_lang"))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", $"不支持的参数字段: {kv.Key}");
+            }
+        }
+
+        if (!TryGetString(p["text"], out var rawText)
+            || string.IsNullOrWhiteSpace(rawText)
+            || rawText.Length > TranslateMaxLength
+            || rawText.Contains('\0'))
+        {
+            return CoreRequestOutcome.Failure("invalid_params", "text 必须是 1–8000 字的非空字符串");
+        }
+
+        var targetLang = "zh-CN";
+        if (p["target_lang"] is { } langNode)
+        {
+            if (!TryGetString(langNode, out var langStr) || !string.Equals(langStr, "zh-CN", StringComparison.Ordinal))
+            {
+                return CoreRequestOutcome.Failure("invalid_params", "target_lang 目前仅支持 zh-CN");
+            }
+
+            targetLang = langStr;
+        }
+
+        // 1) 外发前强制先经 PrivacyFilter.RedactSecrets 脱敏，防止 API Key / 令牌 / 证件号外泄
+        var (sanitized, redactions) = PrivacyFilter.RedactSecrets(rawText);
+
+        // 2) 已是中文为主或无须翻译的纯符号文本直接原样返回，免发外网请求
+        if (IsPredominantlyChineseOrNonTranslatable(sanitized))
+        {
+            return CoreRequestOutcome.Success(new JsonObject
+            {
+                ["ok"] = true,
+                ["translated"] = sanitized,
+                ["source_lang"] = "zh-CN",
+                ["target_lang"] = targetLang,
+                ["skipped"] = true,
+                ["cached"] = false,
+                ["redacted"] = redactions > 0,
+                ["fallback"] = false,
+                ["message"] = null,
+            });
+        }
+
+        // 3) 内存缓存命中直接返回
+        var cacheKey = $"{targetLang}\0{sanitized}";
+        if (_translateCache.TryGetValue(cacheKey, out var cachedText))
+        {
+            return CoreRequestOutcome.Success(new JsonObject
+            {
+                ["ok"] = true,
+                ["translated"] = cachedText,
+                ["source_lang"] = "auto",
+                ["target_lang"] = targetLang,
+                ["skipped"] = false,
+                ["cached"] = true,
+                ["redacted"] = redactions > 0,
+                ["fallback"] = false,
+                ["message"] = null,
+            });
+        }
+
+        // 4) 分段调用 Google 免登录翻译接口（继承本机系统代理、禁止自动重定向、8 秒超时）
+        try
+        {
+            using var handler = _httpHandlerFactory?.Invoke(true)
+                ?? new SocketsHttpHandler { UseProxy = true, AllowAutoRedirect = false };
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
+
+            var chunks = SplitIntoTranslateChunks(sanitized, TranslateChunkMaxChars);
+            var translatedParts = new List<string>(chunks.Count);
+            string? detectedLang = null;
+
+            foreach (var chunk in chunks)
+            {
+                if (string.IsNullOrWhiteSpace(chunk))
+                {
+                    translatedParts.Add(chunk);
+                    continue;
+                }
+
+                var url = $"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={Uri.EscapeDataString(targetLang)}&dt=t&q={Uri.EscapeDataString(chunk)}";
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                using var resp = http.SendAsync(req).GetAwaiter().GetResult();
+                if (!resp.IsSuccessStatusCode)
+                {
+                    return TranslateFallbackResult(targetLang, redactions > 0, $"翻译服务暂不可用（HTTP {(int)resp.StatusCode}）");
+                }
+
+                var body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                if (!TryParseGoogleTranslateResponse(body, out var piece, out var srcLang))
+                {
+                    return TranslateFallbackResult(targetLang, redactions > 0, "翻译结果格式异常，已保留原文");
+                }
+
+                translatedParts.Add(piece);
+                detectedLang ??= srcLang;
+            }
+
+            var translated = string.Join("\n\n", translatedParts);
+            if (_translateCache.Count >= TranslateCacheMaxEntries)
+            {
+                _translateCache.Clear();
+            }
+
+            _translateCache[cacheKey] = translated;
+
+            return CoreRequestOutcome.Success(new JsonObject
+            {
+                ["ok"] = true,
+                ["translated"] = translated,
+                ["source_lang"] = detectedLang ?? "auto",
+                ["target_lang"] = targetLang,
+                ["skipped"] = false,
+                ["cached"] = false,
+                ["redacted"] = redactions > 0,
+                ["fallback"] = false,
+                ["message"] = null,
+            });
+        }
+        catch (TaskCanceledException)
+        {
+            return TranslateFallbackResult(targetLang, redactions > 0, "翻译请求超时，已保留原文");
+        }
+        catch (HttpRequestException)
+        {
+            return TranslateFallbackResult(targetLang, redactions > 0, "翻译网络不可达，已保留原文");
+        }
+        catch (Exception)
+        {
+            return TranslateFallbackResult(targetLang, redactions > 0, "翻译暂不可用，已保留原文");
+        }
+    }
+
+    private static CoreRequestOutcome TranslateFallbackResult(string targetLang, bool redacted, string message) =>
+        CoreRequestOutcome.Success(new JsonObject
+        {
+            ["ok"] = false,
+            ["fallback"] = true,
+            ["translated"] = null,
+            ["source_lang"] = null,
+            ["target_lang"] = targetLang,
+            ["skipped"] = false,
+            ["cached"] = false,
+            ["redacted"] = redacted,
+            ["message"] = message,
+        });
+
+    internal static bool IsPredominantlyChineseOrNonTranslatable(string text)
+    {
+        var cjk = 0;
+        var nonCjkLetters = 0;
+        foreach (var ch in text)
+        {
+            if ((ch >= '\u4E00' && ch <= '\u9FFF') || (ch >= '\u3400' && ch <= '\u4DBF'))
+            {
+                cjk++;
+            }
+            else if (char.IsLetter(ch))
+            {
+                nonCjkLetters++;
+            }
+        }
+
+        if (nonCjkLetters == 0)
+        {
+            return true;
+        }
+
+        if (cjk == 0)
+        {
+            return false;
+        }
+
+        return (double)cjk / (cjk + nonCjkLetters) >= 0.35;
+    }
+
+    private static List<string> SplitIntoTranslateChunks(string text, int maxChars)
+    {
+        var normalized = text.Replace("\r\n", "\n");
+        var paragraphs = normalized.Split("\n\n");
+        var chunks = new List<string>();
+        var current = new StringBuilder();
+
+        foreach (var para in paragraphs)
+        {
+            if (para.Length > maxChars)
+            {
+                if (current.Length > 0)
+                {
+                    chunks.Add(current.ToString());
+                    current.Clear();
+                }
+
+                // 超长单段按单行或固定长度切分
+                var lines = para.Split('\n');
+                var lineBuf = new StringBuilder();
+                foreach (var line in lines)
+                {
+                    if (line.Length > maxChars)
+                    {
+                        if (lineBuf.Length > 0)
+                        {
+                            chunks.Add(lineBuf.ToString());
+                            lineBuf.Clear();
+                        }
+
+                        for (var i = 0; i < line.Length; i += maxChars)
+                        {
+                            chunks.Add(line.Substring(i, Math.Min(maxChars, line.Length - i)));
+                        }
+                    }
+                    else
+                    {
+                        if (lineBuf.Length > 0 && lineBuf.Length + 1 + line.Length > maxChars)
+                        {
+                            chunks.Add(lineBuf.ToString());
+                            lineBuf.Clear();
+                        }
+
+                        if (lineBuf.Length > 0)
+                        {
+                            lineBuf.Append('\n');
+                        }
+
+                        lineBuf.Append(line);
+                    }
+                }
+
+                if (lineBuf.Length > 0)
+                {
+                    chunks.Add(lineBuf.ToString());
+                }
+
+                continue;
+            }
+
+            if (current.Length > 0 && current.Length + 2 + para.Length > maxChars)
+            {
+                chunks.Add(current.ToString());
+                current.Clear();
+            }
+
+            if (current.Length > 0)
+            {
+                current.Append("\n\n");
+            }
+
+            current.Append(para);
+        }
+
+        if (current.Length > 0)
+        {
+            chunks.Add(current.ToString());
+        }
+
+        return chunks;
+    }
+
+    private static bool TryParseGoogleTranslateResponse(string body, out string translated, out string? sourceLang)
+    {
+        translated = string.Empty;
+        sourceLang = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() < 1)
+            {
+                return false;
+            }
+
+            var sentences = root[0];
+            if (sentences.ValueKind != JsonValueKind.Array)
+            {
+                return false;
+            }
+
+            var sb = new StringBuilder();
+            foreach (var item in sentences.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Array && item.GetArrayLength() >= 1 && item[0].ValueKind == JsonValueKind.String)
+                {
+                    sb.Append(item[0].GetString());
+                }
+            }
+
+            if (root.GetArrayLength() >= 3 && root[2].ValueKind == JsonValueKind.String)
+            {
+                sourceLang = root[2].GetString();
+            }
+
+            translated = sb.ToString();
+            return translated.Length > 0;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     [GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]{0,127}$", RegexOptions.CultureInvariant)]

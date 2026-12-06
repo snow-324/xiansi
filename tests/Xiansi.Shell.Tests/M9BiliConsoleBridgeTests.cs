@@ -17,7 +17,7 @@ public sealed class M9BiliConsoleBridgeTests
     [Fact]
     public void Whitelist_contains_all_8_m9_bili_methods_with_exact_counts()
     {
-        Assert.Equal(75, BridgeValidator.MethodNames.Count);
+        Assert.Equal(76, BridgeValidator.MethodNames.Count);
         Assert.Equal(41, BridgeValidator.GuardMethods.Count);
 
         foreach (var g in new[] { "bili.status", "bili.login.start", "bili.video.publish" })
@@ -378,5 +378,51 @@ public sealed class M9BiliConsoleBridgeTests
         var batchApproveReply = JsonNode.Parse((await bridge.HandleMessageAsync(GoodOrigin, batchApproveReq, ct))!)!.AsObject();
         Assert.False(batchApproveReply["ok"]!.GetValue<bool>());
         Assert.Equal("invalid_params", batchApproveReply["error"]!["code"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Bilibili_guard_methods_use_extended_35s_timeout_while_regular_methods_stay_12s()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(35), ConsoleBridge.GetGuardRequestTimeout("bili.status"));
+        Assert.Equal(TimeSpan.FromSeconds(35), ConsoleBridge.GetGuardRequestTimeout("bili.login.start"));
+        Assert.Equal(TimeSpan.FromSeconds(35), ConsoleBridge.GetGuardRequestTimeout("bili.video.publish"));
+        Assert.Equal(TimeSpan.FromSeconds(12), ConsoleBridge.GetGuardRequestTimeout("status"));
+        Assert.Equal(TimeSpan.FromSeconds(12), ConsoleBridge.GetGuardRequestTimeout("mode.get"));
+    }
+
+    [Fact]
+    public async Task Guard_timeout_returns_timeout_error_and_does_not_block_next_request()
+    {
+        var callCount = 0;
+        var backend = new FakeBridgeBackend
+        {
+            GuardHandler = (method, _) =>
+            {
+                callCount++;
+                if (callCount == 1 && method == "bili.status")
+                {
+                    return new GuardPipeCallResult(false, null, "timeout", "Guard 请求超时");
+                }
+
+                return new GuardPipeCallResult(true, new JsonObject
+                {
+                    ["ok"] = true,
+                    ["logged_in"] = false,
+                });
+            },
+        };
+
+        using var bridge = new ConsoleBridge(backend, elevatedConfirmLauncher: new FakeElevatedConfirmLauncher());
+        var ct = TestContext.Current.CancellationToken;
+
+        var firstReq = """{"v":1,"kind":"request","id":1,"method":"bili.status","params":{}}""";
+        var firstReply = JsonNode.Parse((await bridge.HandleMessageAsync(GoodOrigin, firstReq, ct))!)!.AsObject();
+        Assert.False(firstReply["ok"]!.GetValue<bool>());
+        Assert.Equal("timeout", firstReply["error"]!["code"]!.GetValue<string>());
+
+        var secondReq = """{"v":1,"kind":"request","id":2,"method":"bili.status","params":{}}""";
+        var secondReply = JsonNode.Parse((await bridge.HandleMessageAsync(GoodOrigin, secondReq, ct))!)!.AsObject();
+        Assert.True(secondReply["ok"]!.GetValue<bool>());
+        Assert.False(secondReply["result"]!["logged_in"]!.GetValue<bool>());
     }
 }

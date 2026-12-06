@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Xiansi.Guard.Bilibili;
+using Xiansi.Guard.Browser;
 using Xiansi.Guard.Policy.Bilibili;
 using Xunit;
 
@@ -275,6 +276,246 @@ public sealed class BilibiliPlatformBrowserTransportTests : IDisposable
         Assert.Contains("real_browser_profile_forbidden", source, StringComparison.Ordinal);
         Assert.Contains("bili_host_not_allowed", source, StringComparison.Ordinal);
         Assert.Contains("ai_disclosure_control_missing", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ChromiumLocator_PrefersChromeOverEdge_AndPlaywrightChromiumBeforeEdgeFallback()
+    {
+        const string pf = @"C:\Program Files";
+        const string pf86 = @"C:\Program Files (x86)";
+        const string localApp = @"C:\Users\Owner\AppData\Local";
+        const string chromeExe = @"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        const string pwRoot = @"C:\Users\Owner\AppData\Local\ms-playwright";
+        const string pwRevDir = @"C:\Users\Owner\AppData\Local\ms-playwright\chromium-1148";
+        const string pwExe = @"C:\Users\Owner\AppData\Local\ms-playwright\chromium-1148\chrome-win\chrome.exe";
+        const string edgeExe = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+
+        // 1) Chrome 与 Edge 同时存在时，必须优先选用 Chrome（杜绝 Windows Edge 微软账号静默签入）
+        var bothPresent = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { chromeExe, edgeExe, pwExe };
+        var picked1 = ChromiumLocator.FindPlatformBrowser(
+            preferredPath: null,
+            fileExists: bothPresent.Contains,
+            directoryExists: d => string.Equals(d, pwRoot, StringComparison.OrdinalIgnoreCase),
+            enumeratePlaywrightChromiumDirs: _ => [pwRevDir],
+            programFiles: pf,
+            programFilesX86: pf86,
+            localAppData: localApp,
+            playwrightBrowsersPath: null);
+        Assert.Equal(chromeExe, picked1);
+
+        // 2) 无 Chrome 但存在 Playwright Chromium 与 Edge 时，优先 Playwright Chromium
+        var pwAndEdge = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { pwExe, edgeExe };
+        var picked2 = ChromiumLocator.FindPlatformBrowser(
+            preferredPath: null,
+            fileExists: pwAndEdge.Contains,
+            directoryExists: d => string.Equals(d, pwRoot, StringComparison.OrdinalIgnoreCase),
+            enumeratePlaywrightChromiumDirs: _ => [pwRevDir],
+            programFiles: pf,
+            programFilesX86: pf86,
+            localAppData: localApp,
+            playwrightBrowsersPath: null);
+        Assert.Equal(pwExe, picked2);
+
+        // 3) 仅当无 Chrome 与 Playwright Chromium 时，才回退到 Edge
+        var onlyEdge = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { edgeExe };
+        var picked3 = ChromiumLocator.FindPlatformBrowser(
+            preferredPath: null,
+            fileExists: onlyEdge.Contains,
+            directoryExists: _ => false,
+            enumeratePlaywrightChromiumDirs: _ => [],
+            programFiles: pf,
+            programFilesX86: pf86,
+            localAppData: localApp,
+            playwrightBrowsersPath: null);
+        Assert.Equal(edgeExe, picked3);
+    }
+
+    [Fact]
+    public async Task WorkerScript_EdgeFallbackIsolationArgsAndPreferences_DisableAutoSignInWithoutNoSandbox()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var workerPath = ChromiumPlaywrightTransport.ResolveWorkerScriptPath();
+        Assert.NotNull(workerPath);
+
+        var profileDir = Path.Combine(_tempDir, "iso_prefs_profile");
+        var defaultDir = Path.Combine(profileDir, "Default");
+        var networkDir = Path.Combine(defaultDir, "Network");
+        Directory.CreateDirectory(networkDir);
+        var cookieFile = Path.Combine(networkDir, "Cookies");
+        File.WriteAllText(cookieFile, "keep-bili-cookies", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(defaultDir, "Preferences"), """{"custom_keep":"yes"}""", Encoding.UTF8);
+
+        var probeScript = Path.Combine(_tempDir, "probe-isolation.mjs");
+        var workerUrl = new Uri(Path.GetFullPath(workerPath!)).AbsoluteUri;
+        File.WriteAllText(
+            probeScript,
+            $$"""
+            import fs from 'node:fs';
+            import { buildLaunchArgs, ensureIsolatedProfilePreferences } from {{JsonSerializer.Serialize(workerUrl)}};
+            const profileDir = {{JsonSerializer.Serialize(profileDir)}};
+            const headedArgs = buildLaunchArgs(profileDir, true, 'https://passport.bilibili.com/login');
+            const prefsPath = ensureIsolatedProfilePreferences(profileDir);
+            const prefs = JSON.parse(fs.readFileSync(prefsPath, 'utf8'));
+            let realBlocked = false;
+            try {
+              ensureIsolatedProfilePreferences('C:\\Users\\Owner\\AppData\\Local\\Microsoft\\Edge\\User Data');
+            } catch (e) {
+              realBlocked = String(e.message || e).includes('real_browser_profile_forbidden');
+            }
+            process.stdout.write(JSON.stringify({ headedArgs, prefs, realBlocked }) + '\n');
+            """,
+            Encoding.UTF8);
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = "node",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        psi.ArgumentList.Add(probeScript);
+        using var proc = Process.Start(psi)!;
+        var stdout = await proc.StandardOutput.ReadToEndAsync(ct);
+        var stderr = await proc.StandardError.ReadToEndAsync(ct);
+        await proc.WaitForExitAsync(ct);
+        Assert.True(proc.ExitCode == 0, $"Node probe failed: {stderr}");
+
+        using var doc = JsonDocument.Parse(stdout);
+        var root = doc.RootElement;
+        var args = root.GetProperty("headedArgs").EnumerateArray().Select(x => x.GetString()!).ToList();
+
+        // 必含禁自动签入、禁云同步、禁密码管理器参数，且绝不含 --no-sandbox
+        Assert.Contains("--disable-sync", args);
+        Assert.Contains("--disable-component-update", args);
+        Assert.Contains("--no-first-run", args);
+        Assert.Contains("--no-default-browser-check", args);
+        Assert.Contains("--password-store=basic", args);
+        Assert.DoesNotContain(args, a => a.Contains("--no-sandbox", StringComparison.OrdinalIgnoreCase));
+
+        var disableFeaturesArg = Assert.Single(args, a => a.StartsWith("--disable-features=", StringComparison.Ordinal));
+        foreach (var feat in new[]
+        {
+            "msEdgeAutoSignIn",
+            "msImplicitSignIn",
+            "msExplicitSignIn",
+            "msAccountConsistency",
+            "msEdgeSync",
+            "EdgeAutoSignIn",
+            "SigninIntercept",
+            "AutofillServerCommunication",
+        })
+        {
+            Assert.Contains(feat, disableFeaturesArg, StringComparison.Ordinal);
+        }
+
+        // Default\Preferences 明确禁用自动登录与云同步，且保留已有偏好与 B 站 Cookie 文件
+        var prefs = root.GetProperty("prefs");
+        Assert.False(prefs.GetProperty("signin").GetProperty("allowed").GetBoolean());
+        Assert.False(prefs.GetProperty("signin").GetProperty("allowed_on_next_startup").GetBoolean());
+        Assert.False(prefs.GetProperty("browser").GetProperty("signin").GetProperty("allowed").GetBoolean());
+        Assert.True(prefs.GetProperty("sync").GetProperty("disabled").GetBoolean());
+        Assert.Equal("yes", prefs.GetProperty("custom_keep").GetString());
+        Assert.Equal("keep-bili-cookies", File.ReadAllText(cookieFile, Encoding.UTF8));
+
+        // 对抗：向真实 Edge Profile 写入 Preferences 必须被拒绝
+        Assert.True(root.GetProperty("realBlocked").GetBoolean());
+    }
+
+    [Fact]
+    public async Task LoginStatus_OnEmptyProfile_ReturnsLoggedOutInMillisecondsWithoutSpawningBrowser()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var spawnedSentinel = Path.Combine(_tempDir, "worker-was-spawned.txt");
+        var stubWorker = Path.Combine(_tempDir, "should-not-run.mjs");
+        File.WriteAllText(
+            stubWorker,
+            $$"""
+            import fs from 'node:fs';
+            fs.writeFileSync({{JsonSerializer.Serialize(spawnedSentinel)}}, 'spawned', 'utf8');
+            process.stdout.write(JSON.stringify({ ok: true, logged_in: true, mid: 1, username: 'oops' }) + '\n');
+            """,
+            Encoding.UTF8);
+
+        var emptyProfile = Path.Combine(_tempDir, "brand_new_empty_profile");
+        var transport = new ChromiumPlaywrightTransport(workerScriptPath: stubWorker);
+        var breaker = new BilibiliCircuitBreaker();
+        var browser = new ChromiumBilibiliPlatformBrowser(emptyProfile, breaker, transport);
+
+        var sw = Stopwatch.StartNew();
+        var status = await browser.GetLoginStatusAsync(ct);
+        sw.Stop();
+
+        Assert.True(status.Ok);
+        Assert.False(status.LoggedIn);
+        Assert.False(File.Exists(spawnedSentinel), "Empty profile login_status must not spawn worker/browser");
+        Assert.True(sw.ElapsedMilliseconds < 2000, $"Expected millisecond fast-path, got {sw.ElapsedMilliseconds}ms");
+
+        // 也验证直接调用真实 worker 脚本时，空 Profile 同样零启浏览器毫秒返回
+        var realWorkerPath = ChromiumPlaywrightTransport.ResolveWorkerScriptPath()!;
+        var rawReq = JsonSerializer.Serialize(new
+        {
+            action = "login_status",
+            target_url = "https://www.bilibili.com/",
+            profile_dir = emptyProfile,
+            browser_executable = "nonexistent-browser.exe",
+            allow_loopback_for_test = false,
+            payload = new { },
+        });
+        using var doc = await RunNodeWorkerRawAsync(realWorkerPath, rawReq, ct);
+        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+        Assert.False(doc.RootElement.GetProperty("logged_in").GetBoolean());
+        Assert.True(doc.RootElement.GetProperty("fast_path").GetBoolean());
+    }
+
+    [Fact]
+    public async Task LoginStatus_WithPersistedCookies_CallsWorkerAndUsesShortCacheUntilInvalidated()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var countFile = Path.Combine(_tempDir, "call-count.txt");
+        var stubWorker = Path.Combine(_tempDir, "cookie-status-stub.mjs");
+        File.WriteAllText(
+            stubWorker,
+            $$"""
+            import fs from 'node:fs';
+            const countFile = {{JsonSerializer.Serialize(countFile)}};
+            const prev = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8').trim()) || 0 : 0;
+            const next = prev + 1;
+            fs.writeFileSync(countFile, String(next), 'utf8');
+            process.stdout.write(JSON.stringify({ ok: true, logged_in: true, mid: 2026, username: '小号' + next }) + '\n');
+            """,
+            Encoding.UTF8);
+
+        var profileWithCookies = Path.Combine(_tempDir, "profile_with_cookies");
+        var networkDir = Path.Combine(profileWithCookies, "Default", "Network");
+        Directory.CreateDirectory(networkDir);
+        File.WriteAllText(Path.Combine(networkDir, "Cookies"), "sqlite-stub", Encoding.UTF8);
+
+        var transport = new ChromiumPlaywrightTransport(
+            workerScriptPath: stubWorker,
+            statusCacheTtl: TimeSpan.FromSeconds(10));
+        var breaker = new BilibiliCircuitBreaker();
+        var browser = new ChromiumBilibiliPlatformBrowser(profileWithCookies, breaker, transport);
+
+        var first = await browser.GetLoginStatusAsync(ct);
+        Assert.True(first.Ok);
+        Assert.True(first.LoggedIn);
+        Assert.Equal("小号1", first.Username);
+
+        // 短缓存期内再次查询不重复冷启动浏览器
+        var second = await browser.GetLoginStatusAsync(ct);
+        Assert.True(second.Ok);
+        Assert.Equal("小号1", second.Username);
+        Assert.Equal("1", File.ReadAllText(countFile, Encoding.UTF8).Trim());
+
+        // KillActive 后缓存失效，重新查询会刷新
+        browser.KillActive();
+        var third = await browser.GetLoginStatusAsync(ct);
+        Assert.True(third.Ok);
+        Assert.Equal("小号2", third.Username);
+        Assert.Equal("2", File.ReadAllText(countFile, Encoding.UTF8).Trim());
     }
 
     private static async Task<JsonDocument> RunNodeWorkerRawAsync(string workerPath, string reqJson, CancellationToken ct)

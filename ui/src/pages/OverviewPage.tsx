@@ -60,6 +60,7 @@ import {
 } from '../format';
 import { SafeMarkdown } from '../text/SafeMarkdown';
 import { UntrustedText } from '../text/UntrustedText';
+import { isPredominantlyChinese, useReasoningAutoTranslate } from '../preferences';
 import { formatLastActionText, isUiaUnsupportedSurface, resolveFrameImageSrc } from './VirtualDesktopPanel';
 import type { PageName } from '../App';
 
@@ -292,14 +293,22 @@ const useStyles = makeStyles({
     flexDirection: 'column',
     gap: '6px',
   },
+  p2SummaryLine: {
+    fontSize: '12px',
+    lineHeight: '18px',
+    color: tokens.colorNeutralForeground3,
+    fontVariantNumeric: 'tabular-nums',
+  },
   p2ReasoningBox: {
-    borderRadius: '8px',
-    backgroundColor: tokens.colorNeutralBackground2,
-    border: `1px solid ${tokens.colorNeutralStroke3}`,
-    padding: '6px 10px',
     display: 'flex',
     flexDirection: 'column',
     gap: '4px',
+  },
+  p2ReasoningHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    flexWrap: 'wrap',
   },
   p2ReasoningToggle: {
     alignSelf: 'flex-start',
@@ -308,7 +317,7 @@ const useStyles = makeStyles({
     gap: '5px',
     border: 'none',
     backgroundColor: 'transparent',
-    padding: 0,
+    padding: '2px 0',
     fontSize: '12px',
     lineHeight: '18px',
     fontFamily: 'inherit',
@@ -319,7 +328,30 @@ const useStyles = makeStyles({
       color: tokens.colorNeutralForeground1,
     },
   },
+  p2ReasoningAction: {
+    border: 'none',
+    backgroundColor: 'transparent',
+    padding: '1px 4px',
+    borderRadius: tokens.borderRadiusSmall,
+    fontSize: '11px',
+    lineHeight: '16px',
+    fontFamily: 'inherit',
+    color: tokens.colorBrandForeground1,
+    cursor: 'pointer',
+    ':hover': {
+      backgroundColor: tokens.colorNeutralBackground2Hover,
+    },
+  },
+  p2ReasoningMeta: {
+    fontSize: '11px',
+    lineHeight: '16px',
+    color: tokens.colorNeutralForeground4,
+  },
   p2ReasoningText: {
+    borderRadius: '8px',
+    backgroundColor: tokens.colorNeutralBackground2,
+    border: `1px solid ${tokens.colorNeutralStroke3}`,
+    padding: '8px 10px',
     fontSize: '12px',
     lineHeight: '1.65',
     color: tokens.colorNeutralForeground3,
@@ -1221,31 +1253,121 @@ function isNearScrollBottom(anchor: HTMLElement | null): boolean {
 
 function P2ReasoningBlock({
   item,
-  defaultOpen,
 }: {
   item: Extract<ProcessItem, { kind: 'reasoning' }>;
-  defaultOpen: boolean;
 }) {
   const s = useStyles();
-  const [open, setOpen] = useState(defaultOpen);
+  const bridge = useBridge();
+  const [autoTranslate] = useReasoningAutoTranslate();
+  // 所有思考块无论运行中或已完成，一律默认折叠，仅在用户手动点击后展开
+  const [open, setOpen] = useState(false);
+  const [translatedText, setTranslatedText] = useState<string | null>(null);
+  const [translatedForText, setTranslatedForText] = useState<string | null>(null);
+  const [translating, setTranslating] = useState(false);
+  const [translateNote, setTranslateNote] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<'translated' | 'original'>('translated');
+  const inFlightTextRef = useRef<string | null>(null);
+
+  const needsTranslate = useMemo(() => !isPredominantlyChinese(item.text), [item.text]);
+
+  const runTranslate = useCallback(
+    async (textToTranslate: string, isCancelled?: () => boolean) => {
+      if (inFlightTextRef.current === textToTranslate) return;
+      inFlightTextRef.current = textToTranslate;
+      setTranslating(true);
+      setTranslateNote(null);
+      try {
+        const res = await bridge.call('translate.text', { text: textToTranslate, target_lang: 'zh-CN' });
+        if (isCancelled?.()) return;
+        setTranslatedForText(textToTranslate);
+        if (res.ok && res.translated && !res.skipped) {
+          setTranslatedText(res.translated);
+          setViewMode('translated');
+          setTranslateNote(null);
+        } else if (res.ok && res.skipped) {
+          setTranslatedText(null);
+          setTranslateNote(null);
+        } else {
+          setTranslatedText(null);
+          setTranslateNote(res.message || '翻译暂不可用，已显示原文');
+        }
+      } catch {
+        if (isCancelled?.()) return;
+        setTranslatedForText(textToTranslate);
+        setTranslatedText(null);
+        setTranslateNote('翻译暂不可用，已显示原文');
+      } finally {
+        if (inFlightTextRef.current === textToTranslate) {
+          inFlightTextRef.current = null;
+        }
+        if (!isCancelled?.()) {
+          setTranslating(false);
+        }
+      }
+    },
+    [bridge],
+  );
+
   useEffect(() => {
-    if (item.streaming) setOpen(true);
-  }, [item.streaming]);
+    if (!open || !autoTranslate || !needsTranslate || item.streaming) return;
+    if (translatedForText === item.text) return;
+    let cancelled = false;
+    void runTranslate(item.text, () => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, autoTranslate, needsTranslate, item.streaming, item.text, translatedForText, runTranslate]);
+
+  const hasTranslation = Boolean(translatedText && translatedForText === item.text);
+  const displayText = hasTranslation && viewMode === 'translated' ? translatedText! : item.text;
 
   return (
     <div className={s.p2ReasoningBox} data-testid={`process-reasoning-${item.id}`}>
-      <button
-        type="button"
-        className={s.p2ReasoningToggle}
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        {open ? <ChevronDown12Regular /> : <ChevronRight12Regular />}
-        <span>{item.streaming ? '正在思考…' : '思考'}</span>
-      </button>
+      <div className={s.p2ReasoningHeader}>
+        <button
+          type="button"
+          className={s.p2ReasoningToggle}
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          data-testid={`process-reasoning-toggle-${item.id}`}
+        >
+          {open ? <ChevronDown12Regular /> : <ChevronRight12Regular />}
+          <span>{item.streaming ? '正在思考…' : '思考'}</span>
+        </button>
+        {open && translating && (
+          <span className={s.p2ReasoningMeta} data-testid={`reasoning-translating-${item.id}`}>
+            正在翻译…
+          </span>
+        )}
+        {open && !translating && hasTranslation && (
+          <button
+            type="button"
+            className={s.p2ReasoningAction}
+            onClick={() => setViewMode((m) => (m === 'translated' ? 'original' : 'translated'))}
+            data-testid={`reasoning-translate-toggle-${item.id}`}
+          >
+            {viewMode === 'translated' ? '查看原文' : '查看译文'}
+          </button>
+        )}
+        {open && !translating && !hasTranslation && translateNote && (
+          <span className={s.p2ReasoningMeta} data-testid={`reasoning-translate-note-${item.id}`}>
+            {translateNote}
+          </span>
+        )}
+        {open && !translating && !hasTranslation && !translateNote && needsTranslate && !autoTranslate && !item.streaming && (
+          <button
+            type="button"
+            className={s.p2ReasoningAction}
+            onClick={() => void runTranslate(item.text)}
+            data-testid={`reasoning-translate-manual-${item.id}`}
+          >
+            翻译为中文
+          </button>
+        )}
+      </div>
       {open && (
-        <div className={s.p2ReasoningText}>
-          <UntrustedText text={item.text} multiline />
+        <div className={s.p2ReasoningText} data-testid={`process-reasoning-body-${item.id}`}>
+          <UntrustedText text={displayText} multiline showNewlineMarkers={false} showWarnings={false} />
         </div>
       )}
     </div>
@@ -1347,7 +1469,6 @@ function ChronicleSection({
   const bridge = useBridge();
   const [cycles, setCycles] = useState<Cycle[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [expandedCycles, setExpandedCycles] = useState<Record<string, boolean>>({});
   const [streamByCycle, setStreamByCycle] = useState<Record<string, LiveCycleStreamState>>({});
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const hasInitialScrolledRef = useRef(false);
@@ -1462,10 +1583,6 @@ function ChronicleSection({
     }
   }, [cycles, feedSignature, showPendingEntry]);
 
-  const toggleThinking = (cycleId: string, currentlyOpen: boolean) => {
-    setExpandedCycles((prev) => ({ ...prev, [cycleId]: !currentlyOpen }));
-  };
-
   return (
     <section className={s.chronicleSection} data-testid="conversation-section">
       <div className={s.sectionHead}>
@@ -1524,8 +1641,6 @@ function ChronicleSection({
             const liveReplyText = turn.status === 'running' ? extractLiveStreamingReply(liveStream) : null;
             const effectiveReplyText = turn.replyText ?? liveReplyText;
             const hasProcess = processItems.length > 0;
-            // P2：运行中默认展开，完成后自动折叠为顶部清爽一行摘要（用户可随时手动展开/收起）
-            const isOpen = expandedCycles[turn.cycleId] ?? (turn.status === 'running');
             const summaryLine = formatProcessSummaryLine(turn, processItems);
             const runningProgress =
               turn.status === 'running' ? describeCycleProgress(turn.steps, toolLabel) ?? '闲思正在处理中…' : null;
@@ -1551,56 +1666,40 @@ function ChronicleSection({
                     </div>
                   ) : null}
 
-                  {/* P2 严格「上过程、下回复」：过程区永远在最终回复上面 */}
+                  {/* P2 严格「上过程、下回复」：交错时间流始终可见，不再用外层总折叠盖子吞掉中间工具行与阶段短句 */}
                   {hasProcess && (
                     <div className={s.p2BlockWrap} data-testid={`process-section-${turn.cycleId}`}>
-                      <button
-                        type="button"
-                        className={mergeClasses(s.thinkingToggle, isOpen && s.thinkingToggleOpen)}
-                        aria-expanded={isOpen}
-                        onClick={() => toggleThinking(turn.cycleId, isOpen)}
-                        data-testid={`thinking-toggle-${turn.cycleId}`}
-                      >
-                        {isOpen ? <ChevronDown12Regular /> : <ChevronRight12Regular />}
-                        <span>{summaryLine}</span>
-                      </button>
-
-                      {isOpen && (
-                        <div className={s.thinkingPanel} data-testid={`thinking-panel-${turn.cycleId}`}>
-                          {processItems.map((pItem) => {
-                            if (pItem.kind === 'reasoning') {
-                              return (
-                                <P2ReasoningBlock
-                                  key={pItem.id}
-                                  item={pItem}
-                                  defaultOpen={Boolean(pItem.streaming)}
-                                />
-                              );
-                            }
-                            if (pItem.kind === 'thought') {
-                              return (
-                                <div
-                                  key={pItem.id}
-                                  className={s.p2ThoughtProse}
-                                  data-testid={`process-thought-${pItem.id}`}
-                                >
-                                  <UntrustedText text={pItem.text} multiline />
-                                </div>
-                              );
-                            }
-                            return <P2ToolGroupBlock key={pItem.id} group={pItem} />;
-                          })}
-                          <div className={s.thinkingFootnote}>
-                            周期 {turn.cycleId} · 花费 {yuan(turn.costCny)}
-                            {turn.alarmSet && (
-                              <>
-                                {' · 定闹钟 '}
-                                {formatTime(turn.alarmSet.at)}（<UntrustedText text={turn.alarmSet.reason} />）
-                              </>
-                            )}
-                          </div>
+                      <div className={s.p2SummaryLine} data-testid={`process-summary-${turn.cycleId}`}>
+                        {summaryLine}
+                      </div>
+                      <div className={s.thinkingPanel} data-testid={`thinking-panel-${turn.cycleId}`}>
+                        {processItems.map((pItem) => {
+                          if (pItem.kind === 'reasoning') {
+                            return <P2ReasoningBlock key={pItem.id} item={pItem} />;
+                          }
+                          if (pItem.kind === 'thought') {
+                            return (
+                              <div
+                                key={pItem.id}
+                                className={s.p2ThoughtProse}
+                                data-testid={`process-thought-${pItem.id}`}
+                              >
+                                <SafeMarkdown text={pItem.text} />
+                              </div>
+                            );
+                          }
+                          return <P2ToolGroupBlock key={pItem.id} group={pItem} />;
+                        })}
+                        <div className={s.thinkingFootnote}>
+                          周期 {turn.cycleId} · 花费 {yuan(turn.costCny)}
+                          {turn.alarmSet && (
+                            <>
+                              {' · 定闹钟 '}
+                              {formatTime(turn.alarmSet.at)}（<UntrustedText text={turn.alarmSet.reason} />）
+                            </>
+                          )}
                         </div>
-                      )}
+                      </div>
                     </div>
                   )}
 

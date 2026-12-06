@@ -56,10 +56,14 @@ public interface IBilibiliBrowserTransport
 public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
 {
     public const string WorkerFileName = "bili-platform-worker.mjs";
+    private static readonly TimeSpan DefaultStatusCacheTtl = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan LoginStatusTimeoutCap = TimeSpan.FromSeconds(22);
+    private static readonly TimeSpan LoginStartTimeoutCap = TimeSpan.FromSeconds(30);
 
     private readonly string? _preferredBrowserExe;
     private readonly string? _workerScriptPath;
     private readonly TimeSpan _timeout;
+    private readonly TimeSpan _statusCacheTtl;
     private readonly bool _allowLoopbackForTest;
     private readonly object _procLock = new();
     private Process? _activeProc;
@@ -67,18 +71,21 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
     private Process? _interactiveLoginProc;
     private JobObjectProcessHost? _interactiveLoginJob;
     private string? _interactiveLoginWsUrl;
+    private (DateTimeOffset CachedAtUtc, string ProfileDir, string JsonPayload)? _cachedLoginStatus;
 
     public ChromiumPlaywrightTransport(
         string? preferredBrowserExe = null,
         string? workerScriptPath = null,
         TimeSpan? timeout = null,
-        bool allowLoopbackForTest = false)
+        bool allowLoopbackForTest = false,
+        TimeSpan? statusCacheTtl = null)
     {
         _preferredBrowserExe = preferredBrowserExe;
         _workerScriptPath = workerScriptPath is null
             ? ResolveWorkerScriptPath()
             : ResolveWorkerScriptPath(workerScriptPath);
         _timeout = timeout ?? TimeSpan.FromSeconds(90);
+        _statusCacheTtl = statusCacheTtl ?? DefaultStatusCacheTtl;
         _allowLoopbackForTest = allowLoopbackForTest;
     }
 
@@ -159,6 +166,31 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
         return false;
     }
 
+    /// <summary>检查隔离 Profile 目录下是否已存在持久化 Cookie 数据库（空 Profile 无需冷启动浏览器）。</summary>
+    public static bool HasPersistedCookieDatabase(string? profileDir)
+    {
+        if (string.IsNullOrWhiteSpace(profileDir) || !Directory.Exists(profileDir))
+        {
+            return false;
+        }
+
+        string[] cookiePaths =
+        [
+            Path.Combine(profileDir, "Default", "Network", "Cookies"),
+            Path.Combine(profileDir, "Default", "Cookies"),
+        ];
+
+        foreach (var path in cookiePaths)
+        {
+            if (File.Exists(path))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public async Task<JsonDocument> ExecuteAsync(string profileDir, string action, string targetUrl, object payload, CancellationToken ct = default)
     {
         if (IsRealBrowserProfileDirectory(profileDir))
@@ -172,10 +204,10 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
             return ErrorJson(urlCheck.Code, $"目标 URL 未通过 B 站白名单校验: {urlCheck.Code}");
         }
 
-        var browserExe = ChromiumLocator.FindInstalledBrowser(_preferredBrowserExe);
+        var browserExe = ChromiumLocator.FindPlatformBrowser(_preferredBrowserExe);
         if (browserExe == null)
         {
-            return ErrorJson("browser_not_found", "未检测到系统已安装的 Microsoft Edge 或 Google Chrome");
+            return ErrorJson("browser_not_found", "未检测到系统已安装的 Google Chrome、Playwright Chromium 或 Microsoft Edge");
         }
 
         if (string.IsNullOrWhiteSpace(_workerScriptPath) || !File.Exists(_workerScriptPath))
@@ -183,17 +215,25 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
             return ErrorJson("playwright_worker_not_configured", "Playwright 平台浏览器执行脚本未配置");
         }
 
-        Directory.CreateDirectory(profileDir);
+        var isLoginStatus = string.Equals(action, "login_status", StringComparison.Ordinal);
+        var isLoginStart = string.Equals(action, "login_start", StringComparison.Ordinal);
+        var normalizedProfile = Path.GetFullPath(profileDir);
 
         string? activeLoginWs = null;
-        if (string.Equals(action, "login_start", StringComparison.Ordinal))
+        if (isLoginStart)
         {
             KillInteractiveLogin();
+            InvalidateStatusCache();
         }
         else
         {
             lock (_procLock)
             {
+                if (!isLoginStatus)
+                {
+                    _cachedLoginStatus = null;
+                }
+
                 if (_interactiveLoginProc is { HasExited: false } && !string.IsNullOrWhiteSpace(_interactiveLoginWsUrl))
                 {
                     activeLoginWs = _interactiveLoginWsUrl;
@@ -205,11 +245,42 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
             }
         }
 
+        // 轻量化 login_status 快速路径：无活跃交互登录窗口且隔离 Profile 尚未建立 Cookie 库时，毫秒级返回未登录，绝不冷启动浏览器
+        if (isLoginStatus && activeLoginWs == null && !_allowLoopbackForTest)
+        {
+            if (!HasPersistedCookieDatabase(normalizedProfile))
+            {
+                return JsonDocument.Parse(JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    logged_in = false,
+                    mid = (long?)null,
+                    username = (string?)null,
+                    fast_path = true,
+                }));
+            }
+
+            if (_statusCacheTtl > TimeSpan.Zero)
+            {
+                lock (_procLock)
+                {
+                    if (_cachedLoginStatus is { } cached
+                        && string.Equals(cached.ProfileDir, normalizedProfile, StringComparison.OrdinalIgnoreCase)
+                        && (DateTimeOffset.UtcNow - cached.CachedAtUtc) < _statusCacheTtl)
+                    {
+                        return JsonDocument.Parse(cached.JsonPayload);
+                    }
+                }
+            }
+        }
+
+        Directory.CreateDirectory(normalizedProfile);
+
         var reqJson = JsonSerializer.Serialize(new
         {
             action,
             target_url = urlCheck.NormalizedUrl,
-            profile_dir = profileDir,
+            profile_dir = normalizedProfile,
             browser_executable = browserExe,
             allow_loopback_for_test = _allowLoopbackForTest,
             cdp_ws_url = activeLoginWs,
@@ -255,10 +326,15 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
             await proc.StandardInput.WriteLineAsync(reqJson).ConfigureAwait(false);
             proc.StandardInput.Close();
 
+            var effectiveTimeout = isLoginStatus
+                ? (_timeout < LoginStatusTimeoutCap ? _timeout : LoginStatusTimeoutCap)
+                : isLoginStart
+                    ? (_timeout < LoginStartTimeoutCap ? _timeout : LoginStartTimeoutCap)
+                    : _timeout;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(_timeout);
+            timeoutCts.CancelAfter(effectiveTimeout);
 
-            if (string.Equals(action, "login_start", StringComparison.Ordinal))
+            if (isLoginStart)
             {
                 var firstLine = await proc.StandardOutput.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(firstLine))
@@ -316,7 +392,20 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
                 return ErrorJson("playwright_worker_failed", string.IsNullOrWhiteSpace(stderr) ? $"exit={proc.ExitCode}" : stderr.Trim());
             }
 
-            return JsonDocument.Parse(stdout);
+            var parsed = JsonDocument.Parse(stdout);
+            if (isLoginStatus
+                && activeLoginWs == null
+                && _statusCacheTtl > TimeSpan.Zero
+                && parsed.RootElement.TryGetProperty("ok", out var okStatusEl)
+                && okStatusEl.ValueKind == JsonValueKind.True)
+            {
+                lock (_procLock)
+                {
+                    _cachedLoginStatus = (DateTimeOffset.UtcNow, normalizedProfile, stdout);
+                }
+            }
+
+            return parsed;
         }
         catch (OperationCanceledException)
         {
@@ -351,9 +440,18 @@ public sealed class ChromiumPlaywrightTransport : IBilibiliBrowserTransport
     {
         lock (_procLock)
         {
+            _cachedLoginStatus = null;
             try { _activeJob?.KillTree(); } catch { }
             try { if (_activeProc is { HasExited: false }) _activeProc.Kill(entireProcessTree: true); } catch { }
             CleanupInteractiveLoginLocked();
+        }
+    }
+
+    private void InvalidateStatusCache()
+    {
+        lock (_procLock)
+        {
+            _cachedLoginStatus = null;
         }
     }
 

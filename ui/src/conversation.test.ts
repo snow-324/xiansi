@@ -343,4 +343,20 @@ describe('conversation 纯函数逻辑', () => {
     if (items[0]?.kind === 'reasoning') expect(items[0].text).toBe('第一步查文件');
     if (items[1]?.kind === 'thought') expect(items[1].text).toBe('我先看看。');
   });
+
+  it('extractCycleReply 存在多条 reply 步骤时只取最后一轮面向主人的总结正文，不重复拼接', () => {
+    const cycle = makeCycle({
+      steps: [
+        { at: '2026-12-06T04:00:01Z', phase: 'decide', step_kind: 'thought', summary: '我先去读一下手册。' },
+        { at: '2026-12-06T04:00:02Z', phase: 'reply', summary: '中间过渡段。' },
+        { at: '2026-12-06T04:00:05Z', phase: 'reply', summary: '最终总结：已完成全部检查。' },
+      ],
+    });
+    const res = extractCycleReply(cycle);
+    expect(res).toEqual({
+      text: '最终总结：已完成全部检查。',
+      at: '2026-12-06T04:00:05Z',
+      isReplyPhase: true,
+    });
+  });
 });

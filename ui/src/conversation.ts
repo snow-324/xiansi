@@ -68,7 +68,7 @@ export function extractCycleReply(cycle: Cycle): ExtractedReply | null {
   if (replySteps.length > 0) {
     const last = replySteps[replySteps.length - 1]!;
     return {
-      text: replySteps.map((st) => st.text).join('\n\n'),
+      text: last.text,
       at: last.at,
       isReplyPhase: true,
     };

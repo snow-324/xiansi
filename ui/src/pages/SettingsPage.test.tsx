@@ -274,5 +274,23 @@ describe('模型配置升级：获取模型列表、思考强度与可选单价'
     await userEvent.click(within(form).getByTestId('check-balance-btn'));
     expect(await within(form).findByTestId('gateway-balance-unsupported')).toHaveTextContent('该网关未提供余额接口');
   });
+
+  it('提供「思考过程机器翻译（Google）」开关与隐私说明，并持久化到 localStorage', async () => {
+    window.localStorage.removeItem('xiansi.reasoningAutoTranslate');
+    const b = mock();
+    renderWith(<SettingsPage overview={b.data.overview} />, b);
+
+    const sw = await screen.findByTestId('reasoning-translate-switch');
+    expect(sw).toBeChecked();
+    expect(screen.getByTestId('reasoning-translate-privacy-note')).toHaveTextContent('Google 翻译');
+
+    await userEvent.click(sw);
+    expect(sw).not.toBeChecked();
+    expect(window.localStorage.getItem('xiansi.reasoningAutoTranslate')).toBe('false');
+
+    await userEvent.click(sw);
+    expect(sw).toBeChecked();
+    expect(window.localStorage.getItem('xiansi.reasoningAutoTranslate')).toBe('true');
+  });
 });
 

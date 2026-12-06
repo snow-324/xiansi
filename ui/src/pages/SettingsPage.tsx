@@ -35,6 +35,7 @@ import { BackendError } from '../components/BackendError';
 import { KeyValues, Section } from '../components/Section';
 import { formatTime, THINKING_EFFORT_LABELS, THRESHOLD_LABELS, TIER_LABELS, yuan } from '../format';
 import { UntrustedText } from '../text/UntrustedText';
+import { useReasoningAutoTranslate } from '../preferences';
 import { checkBaseUrl } from '../validation/baseUrl';
 import { AutoRulesSettings } from './AutoRulesSettings';
 import { GamesSettings } from './GamesSettings';
@@ -154,6 +155,7 @@ export function SettingsPage({ overview }: { overview: Overview | null }) {
 
       <div id="sec-models" className={s.anchorGroup}>
         <ModelSettingsSection />
+        <ReasoningTranslateSettings />
       </div>
 
       <div id="sec-spend" className={s.anchorGroup}>
@@ -955,6 +957,26 @@ export function TierForm({ tier, config, onSaved }: { tier: ModelTierName; confi
       </div>
       <BackendError error={err} />
     </div>
+  );
+}
+
+// ============================================================================ 思考过程机器翻译（Google）
+
+function ReasoningTranslateSettings() {
+  const s = useStyles();
+  const [enabled, setEnabled] = useReasoningAutoTranslate();
+  return (
+    <Section title="思考过程翻译" subtitle="按需将非中文推理链译为中文，不改动模型系统提示词">
+      <Switch
+        checked={enabled}
+        onChange={(_, d) => setEnabled(d.checked)}
+        label="思考过程机器翻译（Google）"
+        data-testid="reasoning-translate-switch"
+      />
+      <Text size={200} className={s.hint} data-testid="reasoning-translate-privacy-note">
+        隐私说明：开启后，当你手动展开非中文的「思考」块时，脱敏后的推理内容会发送至 Google 翻译以显示中文译文；可随时关闭此开关，关闭后仅显示原文。
+      </Text>
+    </Section>
   );
 }
 

@@ -291,7 +291,8 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
             var chatOptions = new ChatOptions { Tools = [.. _tools] };
             logStep(CycleState.Act, "llm_tool_loop");
 
-            var replySb = new StringBuilder();
+            string? finalTurnReply = null;
+            string? lastAssistantText = null;
             for (var turn = 0; turn < _options.MaxLlmTurnsPerCycle; turn++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -309,7 +310,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                     usedFallback = true;
                     fallbackReason = call.ErrorCode ?? "llm_failed";
                     logEvent("LLM_FALLBACK", $"{fallbackReason}: {call.ErrorMessage}");
-                    replySb.AppendLine(BuildRuleEngineReply(ctx, guardMode, activeProjects.Count, recalled.Count));
+                    finalTurnReply ??= BuildRuleEngineReply(ctx, guardMode, activeProjects.Count, recalled.Count);
                     break;
                 }
 
@@ -333,11 +334,16 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                 if (!string.IsNullOrWhiteSpace(call.Response.Text))
                 {
                     var text = call.Response.Text.Trim();
-                    replySb.AppendLine(text);
+                    lastAssistantText = text;
                     transcript.Add(new JsonObject { ["kind"] = "assistant_text", ["turn"] = turn, ["text"] = text });
                     if (calls.Count > 0)
                     {
+                        // 调工具前的阶段性短句只记入 THOUGHT 过程流，绝不重复拼接到最终回复正文
                         logEvent("THOUGHT", Trim(text));
+                    }
+                    else
+                    {
+                        finalTurnReply = text;
                     }
                 }
 
@@ -399,7 +405,7 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                             ClampAlarm(modelAlarmDelay ?? _options.DefaultAlarmDelay, alarmPolicy),
                             modelAlarmReason ?? "yielded_to_game",
                             "yielded_to_game",
-                            replySb.ToString().Trim(),
+                            finalTurnReply ?? lastAssistantText ?? string.Empty,
                             usedFallback,
                             fallbackReason,
                             taint.IsTainted,
@@ -456,7 +462,11 @@ public sealed class BrainDecider : IDecider, IBrainCycleExecutor
                 }
             }
 
-            finalReply = replySb.Length > 0 ? replySb.ToString().Trim() : BuildRuleEngineReply(ctx, guardMode, activeProjects.Count, recalled.Count);
+            finalReply = !string.IsNullOrWhiteSpace(finalTurnReply)
+                ? finalTurnReply
+                : (!string.IsNullOrWhiteSpace(lastAssistantText)
+                    ? lastAssistantText
+                    : BuildRuleEngineReply(ctx, guardMode, activeProjects.Count, recalled.Count));
         }
 
         if (!string.IsNullOrWhiteSpace(finalReply))

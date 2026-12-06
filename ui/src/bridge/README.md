@@ -134,6 +134,7 @@
 | `memory.staged.reject` | M9 Phase 1 新增。丢弃待审核外部受污染记忆条目 |
 | `persona.public.get` | M9 Phase 1 新增。读取公开人设文件 `PUBLIC_PERSONA.md` |
 | `persona.public.set` | M9 Phase 1 新增。保存公开人设文件 `PUBLIC_PERSONA.md` |
+| `translate.text` | 只读按需翻译接口（Core）：先脱敏再调用 Google 翻译将非中文思考过程译为中文（`target_lang?: "zh-CN"`），失败优雅降级 |
 | `games.list` | M8-3 新增。不带参数；查询内置游戏数量、自定义让路进程清单与当前活跃游戏 |
 | `games.set` | M8-3 新增。保存自定义 `.exe` 游戏进程清单（拒绝系统进程、路径与通配符） |
 | `bili.status` | M9 Phase 1 新增（Guard）。查询 B 站小号登录状态、风控冷却状态与今日互动计数 |

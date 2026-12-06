@@ -17,7 +17,9 @@ import {
   type SpendStatus,
   type SpendThresholdName,
   type ThinkingEffort,
+  type TranslateTextResult,
 } from './contract';
+import { isPredominantlyChinese } from '../preferences';
 import { buildScenario, emptyReviewer, emptyWitness, type MockData, type ScenarioName } from './scenarios';
 
 /**
@@ -46,6 +48,8 @@ export class MockBridge implements Bridge {
   readonly kind = 'mock' as const;
   /** 记录每一次调用（测试用来断言发出了什么）。 */
   readonly calls: MockCall[] = [];
+  /** 测试可注入自定义翻译响应，模拟成功/缓存/降级失败。 */
+  translateResponder?: (text: string, targetLang: string) => TranslateTextResult;
   data: MockData;
   scenario: ScenarioName;
   private readonly handlers = new Map<string, Set<Handler>>();
@@ -1485,6 +1489,47 @@ export class MockBridge implements Bridge {
           updated_at: nowIso,
           sha256: this.data.publicPersona.sha256 ?? null,
           bytes: new TextEncoder().encode(p.content).length,
+        };
+      }
+      case 'translate.text': {
+        this.coreReady();
+        const allowedKeys = new Set(['text', 'target_lang']);
+        for (const k of Object.keys(p)) {
+          if (!allowedKeys.has(k)) this.fail('invalid_params', `unexpected param ${k}`);
+        }
+        if (typeof p.text !== 'string' || p.text.trim().length === 0 || p.text.length > 8000 || p.text.includes('\0')) {
+          this.fail('invalid_params', 'text must be 1..8000 non-empty string');
+        }
+        const targetLang = p.target_lang === undefined ? 'zh-CN' : p.target_lang;
+        if (targetLang !== 'zh-CN') {
+          this.fail('invalid_params', 'target_lang only supports zh-CN');
+        }
+        if (this.translateResponder) {
+          return this.translateResponder(p.text, targetLang);
+        }
+        if (isPredominantlyChinese(p.text)) {
+          return {
+            ok: true,
+            translated: p.text,
+            source_lang: 'zh-CN',
+            target_lang: targetLang,
+            skipped: true,
+            cached: false,
+            redacted: false,
+            fallback: false,
+            message: null,
+          };
+        }
+        return {
+          ok: true,
+          translated: `【译文】${p.text}`,
+          source_lang: 'en',
+          target_lang: targetLang,
+          skipped: false,
+          cached: false,
+          redacted: false,
+          fallback: false,
+          message: null,
         };
       }
       case '__unused_reviewer_set_tail' as MethodName: {

@@ -121,6 +121,7 @@ public static partial class BridgeValidator
         "bili.video.publish",
         "persona.public.get",
         "persona.public.set",
+        "translate.text",
     };
 
     public static readonly IReadOnlySet<string> GuardMethods = new HashSet<string>(StringComparer.Ordinal)
@@ -500,6 +501,7 @@ public static partial class BridgeValidator
         "memory.staged.approve" => ValidateMemoryStagedApprove(p),
         "memory.staged.reject" => ValidateMemoryStagedReject(p),
         "persona.public.set" => ValidatePersonaPublicSet(p),
+        "translate.text" => ValidateTranslateText(p),
 
         "audit.list" => ValidateAuditList(p),
         "rules.set_enabled" => ValidateRulesSetEnabled(p),
@@ -2661,6 +2663,46 @@ public static partial class BridgeValidator
             if (reason.Length > 200 || reason.Any(char.IsControl))
             {
                 return "reason 不得含控制字符且不超过 200 字";
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ValidateTranslateText(JsonElement p)
+    {
+        if (CheckAllowedKeys(p, "text", "target_lang") is { } extra)
+        {
+            return extra;
+        }
+
+        if (!p.TryGetProperty("text", out var textElem) || textElem.ValueKind != JsonValueKind.String)
+        {
+            return "text 必须是字符串";
+        }
+
+        var text = textElem.GetString()!;
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 8000)
+        {
+            return "text 必须是 1–8000 字的非空字符串";
+        }
+
+        if (text.Contains('\0'))
+        {
+            return "text 不得包含 NUL 控制字符";
+        }
+
+        if (p.TryGetProperty("target_lang", out var langElem))
+        {
+            if (langElem.ValueKind != JsonValueKind.String)
+            {
+                return "target_lang 必须是字符串";
+            }
+
+            var lang = langElem.GetString()!;
+            if (!string.Equals(lang, "zh-CN", StringComparison.Ordinal))
+            {
+                return "target_lang 目前仅支持 zh-CN";
             }
         }
 

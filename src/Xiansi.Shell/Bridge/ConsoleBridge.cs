@@ -85,7 +85,19 @@ public sealed class ShellBridgeBackend : IBridgeBackend
 public sealed class ConsoleBridge : IDisposable
 {
     private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan BilibiliRequestTimeout = TimeSpan.FromSeconds(35);
     private static readonly TimeSpan ElevatedConfirmTimeout = TimeSpan.FromSeconds(125);
+
+    private static readonly HashSet<string> ExtendedTimeoutGuardMethods = new(StringComparer.Ordinal)
+    {
+        "bili.status",
+        "bili.login.start",
+        "bili.video.publish",
+    };
+
+    /// <summary>返回转发到 Guard 审批管道时的单次请求超时（B 站平台浏览器相关方法给 35 秒，避免冷启动误杀）。</summary>
+    internal static TimeSpan GetGuardRequestTimeout(string method) =>
+        ExtendedTimeoutGuardMethods.Contains(method) ? BilibiliRequestTimeout : DefaultRequestTimeout;
 
     private static readonly HashSet<string> ElevatedConfirmationMethods = new(StringComparer.Ordinal)
     {
@@ -322,6 +334,7 @@ public sealed class ConsoleBridge : IDisposable
             case "persona.public.set":
             case "games.list":
             case "games.set":
+            case "translate.text":
                 return await ForwardToCoreAsync(req, ct).ConfigureAwait(false);
 
             default:
@@ -331,9 +344,19 @@ public sealed class ConsoleBridge : IDisposable
 
     private async Task<string> ForwardToGuardAsync(ValidatedBridgeRequest req, CancellationToken ct)
     {
+        var requestTimeout = GetGuardRequestTimeout(req.Method);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(DefaultRequestTimeout);
-        var call = await _backend.CallGuardAsync(req.Method, req.Params.Count > 0 ? req.Params : null, cts.Token).ConfigureAwait(false);
+        cts.CancelAfter(requestTimeout);
+        GuardPipeCallResult call;
+        try
+        {
+            call = await _backend.CallGuardAsync(req.Method, req.Params.Count > 0 ? req.Params : null, cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return FormatError(req.Id, "timeout", "Guard 请求超时");
+        }
+
         if (!call.Connected || call.Body == null)
         {
             return FormatError(req.Id, call.ErrorCode ?? "guard_unavailable", call.ErrorMessage);
@@ -358,8 +381,17 @@ public sealed class ConsoleBridge : IDisposable
                         var retryParams = (JsonObject)req.Params.DeepClone();
                         retryParams["action_id"] = actionId;
                         using var retryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        retryCts.CancelAfter(DefaultRequestTimeout);
-                        var retryCall = await _backend.CallGuardAsync(req.Method, retryParams, retryCts.Token).ConfigureAwait(false);
+                        retryCts.CancelAfter(requestTimeout);
+                        GuardPipeCallResult retryCall;
+                        try
+                        {
+                            retryCall = await _backend.CallGuardAsync(req.Method, retryParams, retryCts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                        {
+                            return FormatError(req.Id, "timeout", "Guard 请求超时");
+                        }
+
                         if (!retryCall.Connected || retryCall.Body == null)
                         {
                             return FormatError(req.Id, retryCall.ErrorCode ?? "guard_unavailable", retryCall.ErrorMessage);

@@ -89,8 +89,12 @@ public sealed class ShellHost
     private readonly object _outLock = new();
     private readonly object _viewLock = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonObject>> _corePending = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _approvalConnectLock = new(1, 1);
     private long _nextCoreReqId;
     private ApprovalPipeClient? _approval;
+    private string? _approvalPipeName;
+    private int _approvalGuardPid;
+    private string? _approvalToken;
     private string? _relaunchExe;
     private IReadOnlyList<string> _relaunchArgs = [];
     private int _supervisorPid;
@@ -297,15 +301,22 @@ public sealed class ShellHost
         }
 
         await DropApprovalAsync().ConfigureAwait(false);
+        await _approvalConnectLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            _approvalPipeName = pipe;
+            _approvalGuardPid = pid;
+            _approvalToken = token;
             _approval = await ApprovalPipeClient.ConnectAsync(pipe, pid, token, TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false);
             Update(v => v with { GuardConnected = true });
             _log($"approval_connected guard_pid={pid}");
         }
         catch (PipeImpostorException ex)
         {
-            // 同用户的进程抢建了同名管道实例冒充 Guard：令牌没有写出，直接告警
+            // 同用户的进程抢建了同名管道实例冒充 Guard：令牌没有写出，直接告警且不保留重连凭据
+            _approvalPipeName = null;
+            _approvalGuardPid = 0;
+            _approvalToken = null;
             Update(v => v with { GuardConnected = false, SecurityAlert = ex.Message });
             _log("SECURITY impostor: " + ex.Message);
             Raise("安全警告：审批管道的对端不是 Guard，已拒绝连接。");
@@ -315,17 +326,112 @@ public sealed class ShellHost
             Update(v => v with { GuardConnected = false });
             _log("approval_connect_failed " + ex.GetType().Name);
         }
+        finally
+        {
+            _approvalConnectLock.Release();
+        }
     }
 
     private async Task DropApprovalAsync()
     {
-        var a = Interlocked.Exchange(ref _approval, null);
-        if (a != null)
+        await _approvalConnectLock.WaitAsync().ConfigureAwait(false);
+        try
         {
-            await a.DisposeAsync().ConfigureAwait(false);
+            _approvalPipeName = null;
+            _approvalGuardPid = 0;
+            _approvalToken = null;
+            var a = Interlocked.Exchange(ref _approval, null);
+            if (a != null)
+            {
+                try { await a.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+        }
+        finally
+        {
+            _approvalConnectLock.Release();
         }
 
         Update(v => v with { GuardConnected = false });
+    }
+
+    private async Task ResetBrokenApprovalClientAsync(ApprovalPipeClient? broken)
+    {
+        if (broken == null)
+        {
+            return;
+        }
+
+        if (ReferenceEquals(Interlocked.CompareExchange(ref _approval, null, broken), broken))
+        {
+            try { await broken.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// 获取可用审批管道客户端；若因单次请求超时/取消主动关闭了旧管道实例，
+    /// 则基于当前存活的 GuardReady 凭据透明重建并核验 Guard PID，避免单次超时永久拖断管道。
+    /// </summary>
+    private async Task<ApprovalPipeClient?> EnsureApprovalClientAsync(CancellationToken ct)
+    {
+        var current = _approval;
+        if (current is { IsConnected: true })
+        {
+            return current;
+        }
+
+        if (_approvalPipeName == null || _approvalToken == null || _approvalGuardPid <= 0)
+        {
+            return null;
+        }
+
+        await _approvalConnectLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            current = _approval;
+            if (current is { IsConnected: true })
+            {
+                return current;
+            }
+
+            if (_approvalPipeName == null || _approvalToken == null || _approvalGuardPid <= 0)
+            {
+                return null;
+            }
+
+            var stale = Interlocked.Exchange(ref _approval, null);
+            if (stale != null)
+            {
+                try { await stale.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+
+            var reconnected = await ApprovalPipeClient
+                .ConnectAsync(_approvalPipeName, _approvalGuardPid, _approvalToken, TimeSpan.FromSeconds(3), ct)
+                .ConfigureAwait(false);
+            _approval = reconnected;
+            Update(v => v with { GuardConnected = true });
+            _log($"approval_reconnected guard_pid={_approvalGuardPid}");
+            return reconnected;
+        }
+        catch (PipeImpostorException ex)
+        {
+            _approvalPipeName = null;
+            _approvalGuardPid = 0;
+            _approvalToken = null;
+            Update(v => v with { GuardConnected = false, SecurityAlert = ex.Message });
+            _log("SECURITY impostor: " + ex.Message);
+            Raise("安全警告：审批管道的对端不是 Guard，已拒绝连接。");
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException)
+        {
+            Update(v => v with { GuardConnected = false });
+            _log("approval_reconnect_failed " + ex.GetType().Name);
+            return null;
+        }
+        finally
+        {
+            _approvalConnectLock.Release();
+        }
     }
 
     // ------------------------------------------------------------------ 用户动作
@@ -341,7 +447,17 @@ public sealed class ShellHost
         var coreNotified = TrySend(Wire.Line(Wire.EmergencyStop));
         var guardOk = false;
         string detail;
-        var client = _approval;
+        using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        ApprovalPipeClient? client = null;
+        try
+        {
+            client = await EnsureApprovalClientAsync(stopCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            client = null;
+        }
+
         if (client == null)
         {
             detail = "approval pipe not connected";
@@ -350,13 +466,13 @@ public sealed class ShellHost
         {
             try
             {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                var r = await client.CallAsync("emergency.stop", null, cts.Token).ConfigureAwait(false);
+                var r = await client.CallAsync("emergency.stop", null, stopCts.Token).ConfigureAwait(false);
                 guardOk = r["ok"]?.GetValue<bool>() == true;
                 detail = r.ToJsonString();
             }
             catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException)
             {
+                await ResetBrokenApprovalClientAsync(client).ConfigureAwait(false);
                 detail = ex.GetType().Name + ": " + ex.Message;
             }
         }
@@ -386,7 +502,16 @@ public sealed class ShellHost
     /// <summary>调用 Guard 审批管道方法（参数原样转发，结果原样返回）。</summary>
     public async Task<GuardPipeCallResult> CallGuardAsync(string method, JsonObject? args, CancellationToken ct)
     {
-        var client = _approval;
+        ApprovalPipeClient? client;
+        try
+        {
+            client = await EnsureApprovalClientAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return new GuardPipeCallResult(false, null, "timeout", "Guard 请求超时");
+        }
+
         if (client == null)
         {
             return new GuardPipeCallResult(false, null, "guard_unavailable", "Guard 未连接");
@@ -397,13 +522,31 @@ public sealed class ShellHost
             var body = await client.CallAsync(method, args, ct).ConfigureAwait(false);
             return new GuardPipeCallResult(true, body);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
+            // 单次请求超时/取消时旧管道可能残留未读完的滞后响应帧：
+            // 立即释放旧管道实例，保留 GuardReady 凭据供后续请求透明重连，绝不把管道永久拖成 guard_unavailable。
+            await ResetBrokenApprovalClientAsync(client).ConfigureAwait(false);
+            _log($"guard_call_timeout method={method}");
             return new GuardPipeCallResult(false, null, "timeout", "Guard 请求超时");
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
         {
-            Update(v => v with { GuardConnected = false });
+            await ResetBrokenApprovalClientAsync(client).ConfigureAwait(false);
+            try
+            {
+                using var reconCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                var recovered = await EnsureApprovalClientAsync(reconCts.Token).ConfigureAwait(false);
+                if (recovered == null)
+                {
+                    Update(v => v with { GuardConnected = false });
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                Update(v => v with { GuardConnected = false });
+            }
+
             return new GuardPipeCallResult(false, null, "guard_unavailable", "Guard 审批管道连接已断开");
         }
     }
@@ -515,7 +658,17 @@ public sealed class ShellHost
         var coreNotified = TrySend(Wire.Line(Wire.Resume));
         var guardOk = false;
         string detail;
-        var client = _approval;
+        using var resumeCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        ApprovalPipeClient? client = null;
+        try
+        {
+            client = await EnsureApprovalClientAsync(resumeCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            client = null;
+        }
+
         if (client == null)
         {
             detail = "approval pipe not connected";
@@ -524,13 +677,13 @@ public sealed class ShellHost
         {
             try
             {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                var r = await client.CallAsync("emergency.resume", null, cts.Token).ConfigureAwait(false);
+                var r = await client.CallAsync("emergency.resume", null, resumeCts.Token).ConfigureAwait(false);
                 guardOk = r["ok"]?.GetValue<bool>() == true;
                 detail = r.ToJsonString();
             }
             catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException)
             {
+                await ResetBrokenApprovalClientAsync(client).ConfigureAwait(false);
                 detail = ex.GetType().Name + ": " + ex.Message;
             }
         }

@@ -178,20 +178,18 @@ describe('总览页顶部「对话与回复」区', () => {
     expect(screen.queryByTestId('vd-inline-popover')).toBeNull();
   });
 
-  it('每条动态内可折叠展开 P2 过程摘要与合并工具调用，按需展开单条详情并对不可信内容做 UntrustedText 隔离', async () => {
+  it('每条动态内始终可见 P2 交错过程流与合并工具调用，按需展开单条详情并对不可信内容做 UntrustedText 隔离', async () => {
     const b = mock();
     const { container } = renderWith(<OverviewPage overview={b.data.overview} onOpen={() => undefined} />, b);
 
-    const toggle = await screen.findByTestId('thinking-toggle-C-0105');
-    expect(screen.queryByTestId('thinking-panel-C-0105')).toBeNull();
+    const panel = await screen.findByTestId('thinking-panel-C-0105');
+    expect(screen.getByTestId('process-summary-C-0105')).toBeInTheDocument();
 
     // 严格「上过程、下回复」：过程区 DOM 永远位于回复正文之前
     const processSection = screen.getByTestId('process-section-C-0105');
     const replySection = screen.getByTestId('conversation-reply-C-0105');
     expect(processSection.compareDocumentPosition(replySection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    await userEvent.click(toggle);
-    const panel = screen.getByTestId('thinking-panel-C-0105');
     expect(panel).toHaveTextContent('申请删除');
     // 点开合并的工具组 -> 再点单条工具才看完整参数与卡片号
     const groupToggle = within(panel).getByRole('button', { name: /列出|申请删除/ });
@@ -203,8 +201,9 @@ describe('总览页顶部「对话与回复」区', () => {
     expect(panel).toHaveTextContent('D-4W8T');
     expect(container.querySelector('script')).toBeNull();
 
-    await userEvent.click(toggle);
-    expect(screen.queryByTestId('thinking-panel-C-0105')).toBeNull();
+    // 再次点击合并工具组可收起工具列表
+    await userEvent.click(groupToggle);
+    expect(panel.querySelector('ul')).toBeNull();
   });
 
   it('回归-1：初次加载动态、切回总览页以及新消息到达时自动滚动到动态流最底部', async () => {
@@ -448,7 +447,7 @@ describe('总览页顶部「对话与回复」区', () => {
     expect(reply).toHaveTextContent('<b>字面HTML</b>');
   });
 
-  it('P2：running 周期实时默认展开过程区（上过程、下回复），完成后自动折叠为顶部一行摘要且支持按需展开', async () => {
+  it('P2：running 与完成后均保持交错过程流可见（不再外层总折叠吞掉），思考块默认折叠且不重复进最终回复', async () => {
     const b = mock();
     b.data.overview.next_alarm = null;
     b.data.cycles = [
@@ -468,7 +467,7 @@ describe('总览页顶部「对话与回复」区', () => {
           { at: '2026-12-06T03:10:01Z', phase: 'recall', summary: 'recalled=5 active_projects=1' },
           { at: '2026-12-06T03:10:01Z', phase: 'decide', summary: 'mode=llm' },
           { at: '2026-12-06T03:10:01Z', phase: 'act', summary: 'llm_tool_loop' },
-          { at: '2026-12-06T03:10:02Z', phase: 'decide', step_kind: 'thought', summary: '先列目录看看占用。' },
+          { at: '2026-12-06T03:10:02Z', phase: 'decide', step_kind: 'thought', summary: '先列目录看看 `index.html` 与占用。\n第二行说明。' },
           {
             at: '2026-12-06T03:10:03Z',
             phase: 'act',
@@ -494,9 +493,12 @@ describe('总览页顶部「对话与回复」区', () => {
       b,
     );
 
-    // 运行中直接原地展开 P2 过程面板，且隐藏所有内部机器调试行
+    // 运行中直接原地展示 P2 过程面板，中间短句经 SafeMarkdown 渲染行内代码且无黄色 ↵ / ⚠️ 含换行
     const panel = await screen.findByTestId('thinking-panel-CYC-LIVE-1');
-    expect(panel).toHaveTextContent('先列目录看看占用。');
+    expect(panel).toHaveTextContent('先列目录看看');
+    expect(panel.querySelector('code')).toHaveTextContent('index.html');
+    expect(panel).not.toHaveTextContent('↵');
+    expect(panel).not.toHaveTextContent('含换行');
     expect(panel).toHaveTextContent('列出 temp');
     expect(panel).not.toHaveTextContent('source=Boot');
     expect(panel).not.toHaveTextContent('mode=llm');
@@ -533,7 +535,7 @@ describe('总览页顶部「对话与回复」区', () => {
       expect(screen.getByTestId('thinking-panel-CYC-LIVE-1')).toHaveTextContent('读取 report.txt，列出 1 个目录');
     });
 
-    // 周期完成后顶部自动折叠为清爽一行摘要，点击后可手动展开查看详情
+    // 周期完成后不再用外层总折叠盖子吞掉中间流：工具行与中间短句保持交错可见，且不重复拼进最终回复
     b.data.cycles[0]!.status = 'completed';
     b.data.cycles[0]!.ended_at = '2026-12-06T03:10:08Z';
     b.data.cycles[0]!.steps.push({
@@ -545,12 +547,131 @@ describe('总览页顶部「对话与回复」区', () => {
       emitJournalAppended(b, 'CYC-LIVE-1');
     });
 
-    expect(await screen.findByTestId('conversation-reply-CYC-LIVE-1')).toHaveTextContent('已经查完，最大的是 report.txt。');
-    expect(screen.queryByTestId('thinking-panel-CYC-LIVE-1')).toBeNull();
-    expect(screen.getByTestId('thinking-toggle-CYC-LIVE-1')).toHaveTextContent('已用时 8 秒 · 思考 1 次 · 调用 2 次工具');
-
-    await userEvent.click(screen.getByTestId('thinking-toggle-CYC-LIVE-1'));
+    const finalReply = await screen.findByTestId('conversation-reply-CYC-LIVE-1');
+    expect(finalReply).toHaveTextContent('已经查完，最大的是 report.txt。');
+    expect(finalReply).not.toHaveTextContent('先列目录看看');
     expect(screen.getByTestId('thinking-panel-CYC-LIVE-1')).toBeInTheDocument();
+    expect(screen.getByTestId('thinking-panel-CYC-LIVE-1')).toHaveTextContent('读取 report.txt，列出 1 个目录');
+    expect(screen.getByTestId('process-summary-CYC-LIVE-1')).toHaveTextContent('已用时 8 秒 · 思考 1 次 · 调用 2 次工具');
+  });
+
+  it('思考块无论运行中或已完成均默认全折叠，展开后零 ↵/零含换行警告，且支持英文按需翻译「查看原文/查看译文」与失败降级', async () => {
+    window.localStorage.removeItem('xiansi.reasoningAutoTranslate');
+    const b = mock();
+    b.data.overview.next_alarm = null;
+    b.translateResponder = (text) => ({
+      ok: true,
+      translated: '第一步：检查本地目录。\n第二步：汇总结果。',
+      source_lang: 'en',
+      target_lang: 'zh-CN',
+      skipped: false,
+      cached: false,
+      redacted: false,
+      fallback: false,
+      message: null,
+    });
+    b.data.cycles = [
+      {
+        cycle_id: 'CYC-REASON-1',
+        wake_source: 'user_command',
+        wake_detail: '检查一下项目状态',
+        started_at: '2026-12-06T05:00:00Z',
+        ended_at: '2026-12-06T05:00:06Z',
+        status: 'completed',
+        cost_cny: 0.002,
+        tool_calls: 0,
+        alarm_set: null,
+        steps: [
+          {
+            at: '2026-12-06T05:00:01Z',
+            phase: 'decide',
+            step_kind: 'reasoning',
+            summary: 'Step 1: inspect local folder.\nStep 2: summarize findings.',
+          },
+          {
+            at: '2026-12-06T05:00:05Z',
+            phase: 'reply',
+            summary: '检查完毕，一切正常。',
+          },
+        ],
+      },
+    ];
+
+    renderWith(<OverviewPage overview={b.data.overview} onOpen={() => undefined} />, b);
+
+    const toggle = await screen.findByTestId('process-reasoning-toggle-step-r-0');
+    // 默认折叠，未点击前不展示正文也不发起翻译请求
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('process-reasoning-body-step-r-0')).toBeNull();
+    expect(callsOf(b, 'translate.text')).toHaveLength(0);
+
+    // 手动点击展开 -> 自动调用 translate.text，展示译文 + 「查看原文」按钮，且无黄色 ↵ 与 ⚠️ 含换行
+    await userEvent.click(toggle);
+    const body = await screen.findByTestId('process-reasoning-body-step-r-0');
+    await waitFor(() => {
+      expect(body).toHaveTextContent('第一步：检查本地目录。');
+    });
+    expect(body).not.toHaveTextContent('↵');
+    expect(body).not.toHaveTextContent('含换行');
+    expect(callsOf(b, 'translate.text')).toHaveLength(1);
+
+    const langBtn = await screen.findByTestId('reasoning-translate-toggle-step-r-0');
+    expect(langBtn).toHaveTextContent('查看原文');
+
+    // 切换为原文
+    await userEvent.click(langBtn);
+    expect(body).toHaveTextContent('Step 1: inspect local folder.');
+    expect(langBtn).toHaveTextContent('查看译文');
+
+    // 再切回译文
+    await userEvent.click(langBtn);
+    expect(body).toHaveTextContent('第一步：检查本地目录。');
+    expect(langBtn).toHaveTextContent('查看原文');
+  });
+
+  it('思考块翻译失败降级时直接显示原文并给弱提示，不弹红框；同时仍保留零宽字符危险转义', async () => {
+    window.localStorage.removeItem('xiansi.reasoningAutoTranslate');
+    const b = mock();
+    b.data.overview.next_alarm = null;
+    b.translateResponder = () => ({
+      ok: false,
+      fallback: true,
+      translated: null,
+      target_lang: 'zh-CN',
+      message: '翻译服务暂不可用（HTTP 429）',
+    });
+    b.data.cycles = [
+      {
+        cycle_id: 'CYC-REASON-FAIL',
+        wake_source: 'user_command',
+        wake_detail: 'test fallback',
+        started_at: '2026-12-06T05:10:00Z',
+        ended_at: '2026-12-06T05:10:03Z',
+        status: 'completed',
+        cost_cny: 0.001,
+        tool_calls: 0,
+        alarm_set: null,
+        steps: [
+          {
+            at: '2026-12-06T05:10:01Z',
+            phase: 'decide',
+            step_kind: 'reasoning',
+            summary: 'Check hidden\u200Bchar\nnext line.',
+          },
+          { at: '2026-12-06T05:10:02Z', phase: 'reply', summary: 'Done.' },
+        ],
+      },
+    ];
+
+    renderWith(<OverviewPage overview={b.data.overview} onOpen={() => undefined} />, b);
+    await userEvent.click(await screen.findByTestId('process-reasoning-toggle-step-r-0'));
+
+    const note = await screen.findByTestId('reasoning-translate-note-step-r-0');
+    expect(note).toHaveTextContent('翻译服务暂不可用（HTTP 429）');
+    const body = screen.getByTestId('process-reasoning-body-step-r-0');
+    expect(body).toHaveTextContent('Check hidden⟦U+200B⟧char');
+    expect(body).not.toHaveTextContent('↵');
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('P2 实时流式推送（cycle.stream）：穿插展示思考链、阶段短语、合并工具与最下方逐字 SafeMarkdown 回复', async () => {

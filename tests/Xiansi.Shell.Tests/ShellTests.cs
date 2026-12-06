@@ -385,6 +385,132 @@ public sealed class ShellApprovalTests : IDisposable
         Assert.Equal("2026-12-06T03:05:00.0000000Z", _s.Host.View.NextWakeSetAt);
         Assert.Equal("休息后再整理", _s.Host.View.NextWakeReason);
     }
+
+    [Fact]
+    public async Task Single_guard_call_timeout_does_not_poison_pipe_and_subsequent_calls_reconnect_cleanly()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var pipeName = "xiansi.shell.timeout.test." + Guid.NewGuid().ToString("N")[..8];
+        const string token = "TESTTOKEN0123456789TESTTOKEN0123456789";
+
+        using var serverCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var slowFirstDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptedCount = 0;
+
+        // 模拟真实 Guard 审批管道：首次请求刻意卡顿 2.5s 触发调用方超时，后续连接立即响应
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                var server = new NamedPipeServerStream(
+                    pipeName,
+                    PipeDirection.InOut,
+                    NamedPipeServerStream.MaxAllowedServerInstances,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous);
+                try
+                {
+                    await server.WaitForConnectionAsync(serverCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    server.Dispose();
+                    break;
+                }
+
+                var connIdx = Interlocked.Increment(ref acceptedCount);
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using var s = server;
+                        // 读握手行
+                        var lineBuf = new List<byte>();
+                        var one = new byte[1];
+                        while (await s.ReadAsync(one, serverCts.Token).ConfigureAwait(false) == 1)
+                        {
+                            if (one[0] == (byte)'\n') break;
+                            lineBuf.Add(one[0]);
+                        }
+
+                        var lenBuf = new byte[4];
+                        while (!serverCts.IsCancellationRequested)
+                        {
+                            var read = 0;
+                            while (read < 4)
+                            {
+                                var r = await s.ReadAsync(lenBuf.AsMemory(read), serverCts.Token).ConfigureAwait(false);
+                                if (r == 0) return;
+                                read += r;
+                            }
+
+                            var bodyLen = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(lenBuf);
+                            var bodyBuf = new byte[bodyLen];
+                            read = 0;
+                            while (read < bodyLen)
+                            {
+                                var r = await s.ReadAsync(bodyBuf.AsMemory(read), serverCts.Token).ConfigureAwait(false);
+                                if (r == 0) return;
+                                read += r;
+                            }
+
+                            var req = JsonNode.Parse(bodyBuf)!.AsObject();
+                            var id = req["id"]!.GetValue<long>();
+                            var method = req["method"]!.GetValue<string>();
+
+                            if (connIdx == 1 && method == "bili.status")
+                            {
+                                await Task.Delay(2500, serverCts.Token).ConfigureAwait(false);
+                                slowFirstDone.TrySetResult();
+                            }
+
+                            var reply = new JsonObject
+                            {
+                                ["id"] = id,
+                                ["result"] = new JsonObject { ["ok"] = true, ["echo"] = method },
+                            };
+                            var replyBytes = Encoding.UTF8.GetBytes(reply.ToJsonString());
+                            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(lenBuf, replyBytes.Length);
+                            await s.WriteAsync(lenBuf, serverCts.Token).ConfigureAwait(false);
+                            await s.WriteAsync(replyBytes, serverCts.Token).ConfigureAwait(false);
+                            await s.FlushAsync(serverCts.Token).ConfigureAwait(false);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }, serverCts.Token);
+            }
+        }, serverCts.Token);
+
+        try
+        {
+            _s.Start();
+            Ready(Environment.ProcessId, pipeName, token);
+            Assert.True(await _s.WaitAsync(() => _s.Host.View.GuardConnected));
+
+            // 1) 单次慢请求在 150ms 超时：应返回 timeout，而不是 guard_unavailable
+            using var shortCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            shortCts.CancelAfter(TimeSpan.FromMilliseconds(150));
+            var timedOut = await _s.Host.CallGuardAsync("bili.status", null, shortCts.Token);
+            Assert.False(timedOut.Connected);
+            Assert.Equal("timeout", timedOut.ErrorCode);
+
+            // 2) 紧接着的正常请求必须自动重连管道并成功返回，绝不永久变成 guard_unavailable
+            var recovered = await _s.Host.CallGuardAsync("status", null, ct);
+            Assert.True(recovered.Connected, $"Expected transparent reconnect, got {recovered.ErrorCode}: {recovered.ErrorMessage}");
+            Assert.NotNull(recovered.Body);
+            Assert.True(recovered.Body!["ok"]!.GetValue<bool>());
+            Assert.Equal("status", recovered.Body["echo"]!.GetValue<string>());
+            Assert.True(_s.Host.View.GuardConnected);
+            Assert.True(Volatile.Read(ref acceptedCount) >= 2);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            try { await serverTask.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None); } catch { }
+        }
+    }
 }
 
 /// <summary>界面冒烟自测：窗口放在屏幕外、不激活、不进任务栏；初始化 WebView2 与托盘后自行退出。不对任何窗口做输入。</summary>

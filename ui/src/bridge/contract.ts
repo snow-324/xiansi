@@ -1000,6 +1000,28 @@ export interface MethodMap {
     params: { content: string; reason?: string };
     result: PublicPersonaSetResult;
   };
+  /** [Core] `translate.text`：对展开的非中文思考过程做脱敏后按需机器翻译（Google 翻译，失败优雅降级）。 */
+  'translate.text': {
+    params: TranslateTextParams;
+    result: TranslateTextResult;
+  };
+}
+
+export interface TranslateTextParams {
+  text: string;
+  target_lang?: 'zh-CN';
+}
+
+export interface TranslateTextResult {
+  ok: boolean;
+  translated?: string | null;
+  source_lang?: string | null;
+  target_lang?: string;
+  skipped?: boolean;
+  cached?: boolean;
+  redacted?: boolean;
+  fallback?: boolean;
+  message?: string | null;
 }
 
 export interface BiliStatus {
@@ -1377,10 +1399,11 @@ export const METHOD_NAMES = [
   'bili.video.publish',
   'persona.public.get',
   'persona.public.set',
+  'translate.text',
 ] as const satisfies readonly MethodName[];
 
-/** 方法总数（新增 `models.balance` 只读余额查询，74 → 75）。 */
-export const METHOD_COUNT = 75;
+/** 方法总数（新增 `translate.text` 只读按需翻译接口，75 → 76）。 */
+export const METHOD_COUNT = 76;
 
 /** 编译期检查：`MethodMap` 里的每个方法都列进了 `METHOD_NAMES`（漏列一个，这一行就过不了类型检查）。 */
 export const METHOD_TABLE_COMPLETE: Exclude<MethodName, (typeof METHOD_NAMES)[number]> extends never ? true : false = true;

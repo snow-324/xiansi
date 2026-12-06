@@ -13,6 +13,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const ALLOWED_NAV_HOSTS = new Set([
   'bilibili.com',
@@ -76,7 +77,7 @@ function isAllowedDocumentUrl(rawUrl, allowLoopback) {
   return host === 'bilibili.com' || host.endsWith('.bilibili.com');
 }
 
-function isRealBrowserProfileDir(profileDir) {
+export function isRealBrowserProfileDir(profileDir) {
   if (!profileDir || typeof profileDir !== 'string') return true;
   const resolved = path.resolve(profileDir).replace(/\//g, '\\').toLowerCase();
   const forbiddenSegments = [
@@ -87,6 +88,21 @@ function isRealBrowserProfileDir(profileDir) {
     '\\chromium\\user data',
   ];
   return forbiddenSegments.some((seg) => resolved.includes(seg));
+}
+
+export function hasPersistedCookieDatabase(profileDir) {
+  if (!profileDir || typeof profileDir !== 'string') return false;
+  const candidates = [
+    path.join(profileDir, 'Default', 'Network', 'Cookies'),
+    path.join(profileDir, 'Default', 'Cookies'),
+  ];
+  return candidates.some((p) => {
+    try {
+      return fs.existsSync(p);
+    } catch {
+      return false;
+    }
+  });
 }
 
 function isLoopbackWsUrl(wsUrl) {
@@ -207,15 +223,33 @@ class CdpClient {
   }
 }
 
-function buildLaunchArgs(profileDir, headed, startUrl) {
+export const DISABLED_ISOLATION_FEATURES = [
+  'msEdgeAutoSignIn',
+  'msImplicitSignIn',
+  'msExplicitSignIn',
+  'msAccountConsistency',
+  'msEdgeSync',
+  'EdgeAutoSignIn',
+  'SigninIntercept',
+  'AutofillServerCommunication',
+  'SyncPromo',
+].join(',');
+
+export function buildLaunchArgs(profileDir, headed, startUrl) {
   const args = [
     `--user-data-dir=${profileDir}`,
     '--remote-debugging-port=0',
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-sync',
+    `--disable-features=${DISABLED_ISOLATION_FEATURES}`,
+    '--disable-component-update',
+    '--password-store=basic',
     '--disable-background-networking',
     '--disable-extensions',
+    '--disable-default-apps',
+    '--no-service-autorun',
+    '--deny-permission-prompts',
     '--window-size=1280,840',
   ];
   if (!headed) {
@@ -225,7 +259,60 @@ function buildLaunchArgs(profileDir, headed, startUrl) {
   return args;
 }
 
-function launchChromium(executablePath, profileDir, headed, startUrl, timeoutMs = 20000) {
+/**
+ * 在隔离 Profile 的 Default\Preferences 中显式禁用账号自动签入、云同步与密码管理器；
+ * 仅合并隔离偏好字段，不触碰 B 站自身 Cookie 持久化文件。
+ */
+export function ensureIsolatedProfilePreferences(profileDir) {
+  if (isRealBrowserProfileDir(profileDir)) {
+    throw new Error('real_browser_profile_forbidden');
+  }
+  const defaultDir = path.join(profileDir, 'Default');
+  fs.mkdirSync(defaultDir, { recursive: true });
+  const prefsPath = path.join(defaultDir, 'Preferences');
+
+  let prefs = {};
+  if (fs.existsSync(prefsPath)) {
+    try {
+      const rawPrefs = fs.readFileSync(prefsPath, 'utf8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(rawPrefs);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        prefs = parsed;
+      }
+    } catch {
+      prefs = {};
+    }
+  }
+
+  prefs.signin = {
+    ...(prefs.signin && typeof prefs.signin === 'object' ? prefs.signin : {}),
+    allowed: false,
+    allowed_on_next_startup: false,
+  };
+  prefs.browser = {
+    ...(prefs.browser && typeof prefs.browser === 'object' ? prefs.browser : {}),
+    has_seen_welcome_page: true,
+    signin: {
+      ...(prefs.browser?.signin && typeof prefs.browser.signin === 'object' ? prefs.browser.signin : {}),
+      allowed: false,
+    },
+  };
+  prefs.sync = {
+    ...(prefs.sync && typeof prefs.sync === 'object' ? prefs.sync : {}),
+    disabled: true,
+  };
+  prefs.credentials_enable_service = false;
+  prefs.profile = {
+    ...(prefs.profile && typeof prefs.profile === 'object' ? prefs.profile : {}),
+    password_manager_enabled: false,
+  };
+
+  fs.writeFileSync(prefsPath, JSON.stringify(prefs, null, 2), 'utf8');
+  return prefsPath;
+}
+
+function launchChromium(executablePath, profileDir, headed, startUrl, timeoutMs = 25000) {
+  ensureIsolatedProfilePreferences(profileDir);
   return new Promise((resolve, reject) => {
     const args = buildLaunchArgs(profileDir, headed, startUrl);
     const proc = spawn(executablePath, args, {
@@ -333,7 +420,8 @@ async function openIsolatedPage(cdp, allowLoopback) {
   return { targetId, sessionId, state };
 }
 
-async function navigateAndWait(cdp, page, url, timeoutMs = 20000) {
+async function navigateAndWait(cdp, page, url, timeoutMs = 20000, { domContentLoadedOnly = false, settleMs = 600 } = {}) {
+  const waitEvent = domContentLoadedOnly ? 'Page.domContentEventFired' : 'Page.loadEventFired';
   const loadPromise = new Promise((resolve) => {
     let done = false;
     const finish = () => {
@@ -342,7 +430,7 @@ async function navigateAndWait(cdp, page, url, timeoutMs = 20000) {
         resolve();
       }
     };
-    cdp.on('Page.loadEventFired', finish, page.sessionId);
+    cdp.on(waitEvent, finish, page.sessionId);
     setTimeout(finish, timeoutMs);
   });
 
@@ -354,7 +442,9 @@ async function navigateAndWait(cdp, page, url, timeoutMs = 20000) {
     return { ok: false, error_code: 'navigation_failed', error_message: navRes.errorText };
   }
   await loadPromise;
-  await sleep(600);
+  if (settleMs > 0) {
+    await sleep(settleMs);
+  }
 
   if (page.state.blockedUrl) {
     return { ok: false, error_code: 'bili_host_not_allowed', error_message: `Blocked navigation to ${page.state.blockedUrl}` };
@@ -421,13 +511,19 @@ function checkRiskResponse(httpStatus, body) {
   return null;
 }
 
-async function inPageFetchJson(cdp, sessionId, url, options = {}) {
+async function inPageFetchJson(cdp, sessionId, url, options = {}, timeoutMs = 10000) {
   const expr = `(async () => {
-    const resp = await fetch(${JSON.stringify(url)}, ${JSON.stringify({ credentials: 'include', ...options })});
-    const text = await resp.text();
-    let json = null;
-    try { json = JSON.parse(text); } catch {}
-    return { status: resp.status, json, text: text.slice(0, 500) };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ${Math.max(1000, Number(timeoutMs) || 10000)});
+    try {
+      const resp = await fetch(${JSON.stringify(url)}, { ...${JSON.stringify({ credentials: 'include', ...options })}, signal: controller.signal });
+      const text = await resp.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch {}
+      return { status: resp.status, json, text: text.slice(0, 500) };
+    } finally {
+      clearTimeout(timer);
+    }
   })()`;
   return await evalJson(cdp, sessionId, expr);
 }
@@ -447,7 +543,8 @@ function resolveApiUrl(targetUrl, allowLoopback, prodUrl, testPath) {
 }
 
 async function handleLoginStatus(cdp, page, req) {
-  const nav = await navigateAndWait(cdp, page, req.target_url);
+  // 仅等待 DOMContentLoaded（上限 8s），避免 www.bilibili.com 大量图片/外链拖慢 load 事件导致超时
+  const nav = await navigateAndWait(cdp, page, req.target_url, 8000, { domContentLoadedOnly: true, settleMs: 150 });
   if (!nav.ok) return nav;
   if (nav.http_status === 412) {
     return { ok: false, http_status: 412, error_code: 'bili_risk_control', error_message: 'HTTP 412 on home page' };
@@ -462,7 +559,7 @@ async function handleLoginStatus(cdp, page, req) {
     'https://api.bilibili.com/x/web-interface/nav',
     '/x/web-interface/nav',
   );
-  const resp = await inPageFetchJson(cdp, page.sessionId, navApiUrl);
+  const resp = await inPageFetchJson(cdp, page.sessionId, navApiUrl, {}, 6000);
   const risk = checkRiskResponse(resp.status, resp.json);
   if (risk) return risk;
 
@@ -980,12 +1077,20 @@ async function main() {
   }
   req.target_url = urlCheck.url;
 
+  const reuseWs = isLoopbackWsUrl(req.cdp_ws_url) ? req.cdp_ws_url : null;
+
+  // 轻量化 login_status 快速路径：无活跃登录窗口且无持久化 Cookie 库时，零启动浏览器直接返回未登录
+  if (action === 'login_status' && !reuseWs && !allowLoopback && !hasPersistedCookieDatabase(profileDir)) {
+    emitJson({ ok: true, logged_in: false, mid: null, username: null, fast_path: true });
+    return;
+  }
+
   fs.mkdirSync(profileDir, { recursive: true });
 
-  // login_start：弹出独立可视化持久化浏览器供主人亲手扫码登录，保持进程存活受 JobObject 托管
+  // login_start：弹出独立可视化持久化浏览器并确认 CDP 就绪开始导航后立刻返回 ok（不死等 load 事件）
   if (action === 'login_start') {
     const loginUrl = req.target_url;
-    const { proc, wsUrl } = await launchChromium(browserExe, profileDir, true, loginUrl);
+    const { proc, wsUrl } = await launchChromium(browserExe, profileDir, true, loginUrl, 25000);
     emitJson({
       ok: true,
       qr_url: loginUrl,
@@ -1011,7 +1116,6 @@ async function main() {
   let launched = null;
   let cdp = null;
   let page = null;
-  const reuseWs = isLoopbackWsUrl(req.cdp_ws_url) ? req.cdp_ws_url : null;
 
   try {
     const wsUrl = reuseWs
@@ -1091,11 +1195,16 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  emitJson({
-    ok: false,
-    error_code: 'playwright_worker_error',
-    error_message: err instanceof Error ? err.message : String(err),
+const isMainModule =
+  Boolean(process.argv[1]) && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isMainModule) {
+  main().catch((err) => {
+    emitJson({
+      ok: false,
+      error_code: 'playwright_worker_error',
+      error_message: err instanceof Error ? err.message : String(err),
+    });
+    process.exitCode = 1;
   });
-  process.exitCode = 1;
-});
+}
