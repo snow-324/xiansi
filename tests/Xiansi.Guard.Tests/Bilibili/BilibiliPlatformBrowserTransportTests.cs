@@ -518,6 +518,57 @@ public sealed class BilibiliPlatformBrowserTransportTests : IDisposable
         Assert.Equal("2", File.ReadAllText(countFile, Encoding.UTF8).Trim());
     }
 
+    [Fact]
+    public async Task WorkerScript_OnlyMarksMainFrameBlocked_AndUsesBackgroundTargetForReuse()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var workerPath = ChromiumPlaywrightTransport.ResolveWorkerScriptPath();
+        Assert.NotNull(workerPath);
+        var source = File.ReadAllText(workerPath!, Encoding.UTF8);
+
+        // 复用到活跃窗口时必须使用 background: true 且优先走已有标签静默查 nav，不抢前台弹窗
+        Assert.Contains("background: true", source, StringComparison.Ordinal);
+        Assert.Contains("tryLoginStatusOnExistingTab", source, StringComparison.Ordinal);
+
+        // 用 Node 实际执行导出函数 shouldRecordBlockedNavigation：
+        // 主文档 frameId 命中必须返回 true，子 iframe（例如 s1.hdslb.com）不同 frameId 必须返回 false
+        var workerUrl = new Uri(workerPath!).AbsoluteUri;
+        var evalScript =
+            $"import({JsonSerializer.Serialize(workerUrl)}).then(m => {{" +
+            "const out = {" +
+            "  same: m.shouldRecordBlockedNavigation('MAIN_1', 'MAIN_1')," +
+            "  subframe: m.shouldRecordBlockedNavigation('SUB_IFRAME_2', 'MAIN_1')," +
+            "  missing: m.shouldRecordBlockedNavigation(undefined, 'MAIN_1')" +
+            "};" +
+            "console.log(JSON.stringify(out));" +
+            "});";
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = "node",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        psi.ArgumentList.Add("--input-type=module");
+        psi.ArgumentList.Add("-e");
+        psi.ArgumentList.Add(evalScript);
+
+        using var proc = Process.Start(psi)!;
+        var stdout = await proc.StandardOutput.ReadToEndAsync(ct);
+        var stderr = await proc.StandardError.ReadToEndAsync(ct);
+        await proc.WaitForExitAsync(ct);
+        Assert.True(proc.ExitCode == 0, $"node exit={proc.ExitCode} stderr={stderr}");
+
+        using var doc = JsonDocument.Parse(stdout.Trim());
+        Assert.True(doc.RootElement.GetProperty("same").GetBoolean());
+        Assert.False(doc.RootElement.GetProperty("subframe").GetBoolean());
+        Assert.True(doc.RootElement.GetProperty("missing").GetBoolean());
+    }
+
     private static async Task<JsonDocument> RunNodeWorkerRawAsync(string workerPath, string reqJson, CancellationToken ct)
     {
         var psi = new ProcessStartInfo

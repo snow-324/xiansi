@@ -359,18 +359,35 @@ function launchChromium(executablePath, profileDir, headed, startUrl, timeoutMs 
   });
 }
 
+export function shouldRecordBlockedNavigation(frameId, mainFrameId) {
+  if (!frameId || !mainFrameId) return true;
+  return frameId === mainFrameId;
+}
+
 async function openIsolatedPage(cdp, allowLoopback) {
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  // background: true 确保复用到活跃扫码窗口时绝不抢焦点、不把浏览器窗弹到前台
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', background: true });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   await cdp.send('Page.enable', {}, sessionId);
   await cdp.send('Runtime.enable', {}, sessionId);
   await cdp.send('DOM.enable', {}, sessionId);
   await cdp.send('Network.enable', {}, sessionId);
 
+  let mainFrameId = targetId;
+  try {
+    const { frameTree } = await cdp.send('Page.getFrameTree', {}, sessionId);
+    if (frameTree?.frame?.id) {
+      mainFrameId = frameTree.frame.id;
+    }
+  } catch {
+    // fallback to targetId
+  }
+
   const state = {
     blockedUrl: null,
     lastDocStatus: 200,
     loadResolved: null,
+    mainFrameId,
   };
 
   await cdp.send(
@@ -392,7 +409,11 @@ async function openIsolatedPage(cdp, allowLoopback) {
           // ignore
         }
       } else {
-        state.blockedUrl = reqUrl;
+        // 仅主文档（顶级跳转）非白名单才判定页面导航被拦截；
+        // 页面内嵌的非白名单子 iframe（如 B 站官方 s1.hdslb.com 统计/组件 iframe）静默 failRequest 阻断加载，绝不误杀主流程。
+        if (shouldRecordBlockedNavigation(params?.frameId, mainFrameId)) {
+          state.blockedUrl = reqUrl;
+        }
         try {
           await cdp.send(
             'Fetch.failRequest',
@@ -410,7 +431,11 @@ async function openIsolatedPage(cdp, allowLoopback) {
   cdp.on(
     'Network.responseReceived',
     (params) => {
-      if (params?.type === 'Document' && params?.response?.status) {
+      if (
+        params?.type === 'Document' &&
+        params?.response?.status &&
+        shouldRecordBlockedNavigation(params?.frameId, mainFrameId)
+      ) {
         state.lastDocStatus = params.response.status;
       }
     },
@@ -540,6 +565,54 @@ function resolveApiUrl(targetUrl, allowLoopback, prodUrl, testPath) {
     return `${u.origin}${testPath}`;
   }
   return prodUrl;
+}
+
+async function tryLoginStatusOnExistingTab(cdp, req) {
+  try {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    const candidate = (targetInfos || []).find(
+      (t) =>
+        t?.type === 'page' &&
+        typeof t.url === 'string' &&
+        t.url.startsWith('http') &&
+        isAllowedDocumentUrl(t.url, req.allow_loopback_for_test),
+    );
+    if (!candidate) return null;
+
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: candidate.targetId, flatten: true });
+    try {
+      await cdp.send('Runtime.enable', {}, sessionId);
+      const navApiUrl = resolveApiUrl(
+        req.target_url,
+        req.allow_loopback_for_test,
+        'https://api.bilibili.com/x/web-interface/nav',
+        '/x/web-interface/nav',
+      );
+      const resp = await inPageFetchJson(cdp, sessionId, navApiUrl, {}, 6000);
+      const risk = checkRiskResponse(resp.status, resp.json);
+      if (risk) return risk;
+      if (!resp.json || typeof resp.json.code !== 'number') {
+        return null;
+      }
+      if (resp.json.code === 0 && resp.json.data?.isLogin) {
+        return {
+          ok: true,
+          logged_in: true,
+          mid: Number(resp.json.data.mid) || null,
+          username: String(resp.json.data.uname || ''),
+        };
+      }
+      return { ok: true, logged_in: false, mid: null, username: null };
+    } finally {
+      try {
+        await cdp.send('Target.detachFromTarget', { sessionId });
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    return null;
+  }
 }
 
 async function handleLoginStatus(cdp, page, req) {
@@ -1124,6 +1197,16 @@ async function main() {
 
     cdp = new CdpClient(wsUrl);
     await cdp.connect();
+
+    // 复用到活跃扫码窗口且仅查登录态时，优先附着已有 B 站标签静默查 nav 接口，零新建标签页、绝不弹前台窗口
+    if (action === 'login_status' && reuseWs) {
+      const quickRes = await tryLoginStatusOnExistingTab(cdp, req);
+      if (quickRes) {
+        emitJson(quickRes);
+        return;
+      }
+    }
+
     page = await openIsolatedPage(cdp, allowLoopback);
 
     let result;
